@@ -25,10 +25,28 @@ $Log     = Join-Path $Repo "cf_quick.log"
 $UrlFile = Join-Path $Repo "cf_quick_url.txt"
 $NtfyTopic = "local_dots-thomas8717"
 
+# Targeted stop (NOT a blanket kill): only our own quick-tunnel cloudflared
+# instances are stopped, identified by the cf_quick.log logfile marker in
+# their command line. Tunnels started by other projects (e.g. the MES
+# scan-puzzle launcher) keep running. Fail-safe: a cloudflared whose
+# command line cannot be read is never stopped (miss a stale one rather
+# than stop a foreign one).
 function Stop-Cloudflared {
-    $p = Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue
-    if ($p) {
-        $p | Stop-Process -Force -ErrorAction SilentlyContinue
+    $procs = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue
+    if ($procs) {
+        foreach ($p in $procs) {
+            $cmd = [string]$p.CommandLine
+            if ($null -eq $cmd -or $cmd -eq "") {
+                Write-Host "[..] cloudflared PID $p.ProcessId command line unreadable - NOT stopped (fail-safe)"
+                continue
+            }
+            if ($cmd -like "*cf_quick.log*") {
+                Write-Host "[..] stopping our stale cloudflared PID $p.ProcessId"
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            } else {
+                Write-Host "[..] keeping foreign cloudflared PID $p.ProcessId ($cmd)"
+            }
+        }
         Start-Sleep -Seconds 2
     }
 }
@@ -70,6 +88,24 @@ function Send-NtfyPush([string]$PushUrl) {
     }
 }
 
+# 1.5) Network-readiness probe: at boot Wi-Fi may not be up yet. One
+# outbound TCP connect to 1.1.1.1:443 (no DNS involved), 8s budget.
+function Test-NetworkReady {
+    try {
+        $client = [System.Net.Sockets.TcpClient]::new()
+        $arp = $client.BeginConnect("1.1.1.1", 443, $null, $null)
+        if ($arp.AsyncWaitHandle.WaitOne(8000)) {
+            $client.EndConnect($arp)
+            $client.Close()
+            return $true
+        }
+        $client.Close()
+        return $false
+    } catch {
+        return $false
+    }
+}
+
 Write-Host "[LocalDots] quick-tunnel autostart"
 
 if (-not (Test-Path $Cf)) {
@@ -89,7 +125,26 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 if (-not $svcUp) { Write-Host "[..] service 127.0.0.1:8000 not up yet - starting tunnel anyway" }
 
-# 2) Kill stale cloudflared + wipe log, then a fresh start (QUIC/UDP first).
+# 1.5) At boot the network may still be down: wait up to 60s (12 x 5s
+#      probes) for outbound TCP before pulling the tunnel. If it is still
+#      down, start anyway - the 600s rescue watcher below keeps
+#      cloudflared auto-reconnecting until the network comes back.
+$netUp = Test-NetworkReady
+if (-not $netUp) {
+    Write-Host "[..] network not ready - waiting up to 60s ..."
+    for ($i = 0; $i -lt 12; $i++) {
+        Start-Sleep -Seconds 5
+        $netUp = Test-NetworkReady
+        if ($netUp) { break }
+    }
+    if ($netUp) {
+        Write-Host "[..] network is up - proceeding"
+    } else {
+        Write-Host "[X] network still down after 60s - starting tunnel anyway; the 600s rescue watcher will recover it"
+    }
+}
+
+# 2) Stop our stale cloudflared (targeted) + wipe log, then a fresh start (QUIC/UDP first).
 Stop-Cloudflared
 if (Test-Path $Log) { Remove-Item $Log -Force -ErrorAction SilentlyContinue }
 if (Test-Path $UrlFile) { Remove-Item $UrlFile -Force -ErrorAction SilentlyContinue }
