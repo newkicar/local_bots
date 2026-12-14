@@ -50,7 +50,7 @@ local_dots/
 
 ### Issue tracker
 
-Issues live as local markdown files under `.scratch/<feature-slug>/` (no git remote yet; same convention as the sibling Jarvis repo). See `docs/agents/issue-tracker.md`.
+Issues live as local markdown files under `.scratch/<feature-slug>/` (repo has origin remote newkicar/local_bots; dev tickets stay local — dual-tracker split in docs/agents/issue-tracker.md; same local convention as the sibling Jarvis repo). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

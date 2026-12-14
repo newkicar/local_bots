@@ -2,6 +2,13 @@
 
 Issues and specs for this repo live as markdown files in `.scratch/`.
 
+## 双 tracker 分工（2026-12 起）
+
+- 本仓库**已有** git remote：`origin` = https://github.com/newkicar/local_bots.git（分支 master；早期 "no git remote yet" 的说法已过期）。
+- **开发期工单**：一律落本地 `.scratch/<feature-slug>/issues/`（本文件约定），不进 GitHub。
+- **工厂服务（software-factory）** 是将来向 GitHub 发布 issue 的**唯一发布方**：它管理目标仓库的 issue 生命周期（issue → PR → 评审 → 合并 → CI 验证）。其他组件与人工流程不直接向 GitHub 发 issue。
+- 上游 matt-pocock skills 保持只读，版本由 `docs/adr/0006-pin-matt-pocock-skills.md` 钉死。
+
 ## Conventions
 
 - One feature per directory: `.scratch/<feature-slug>/`
