@@ -1,7 +1,7 @@
 """FactoryScheduler T08 tests — single-issue vertical slice (TDD red → green).
 
 6 acceptance boxes (issue 08-single-issue-vertical-slice.md):
-1. Non-ready issue is NOT dispatched (flag off / CI red / CI pending / deps / state=PLANNING)
+1. Non-ready issue is NOT dispatched (flag off / CI red / CI pending / CI stale / deps / state=PLANNING)
 2. Ready issue full chain succeeds (fake runner / pilot repo, evidence left)
 3. Task/Thread/Run three-layer id separation maintained (engine_thread_id written at creation)
 4. Each issue gets exactly one independent PR
@@ -12,17 +12,15 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 from app.agents.catalog import AgentCatalog
 from app.factory.github import GhResult, GitHubGateway
+from app.factory.scheduler import FactoryScheduler, ensure_captain_identity
 from app.factory.store import FactoryStore
 from app.factory.worktrees import GitResult, WorktreeManager
 from app.task_manager import TaskManager
@@ -168,7 +166,6 @@ async def _make_flag_off_issue(store: FactoryStore, gh_no: int = 10) -> str:
     return issue["issue_id"]
 
 def _scheduler(store, gw, wtm, tm, git, **kw):
-    from app.factory.scheduler import FactoryScheduler
     return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw)
 
 
@@ -192,7 +189,6 @@ class TestNonReadyNotDispatched:
         assert not [c for c in git.calls if FakeGit._key(list(c)) == "worktree add"]
 
     async def test_state_planning_not_dispatched(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_nonready_issue(store, state="PLANNING", gh_no=20)
         gh = FakeGh()
         gw = GitHubGateway(runner=gh)
@@ -204,7 +200,6 @@ class TestNonReadyNotDispatched:
         assert "PLANNING" in result["reason"]
 
     async def test_base_ci_red(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=30)
         gh = FakeGh()
         gh.check_runs = [
@@ -220,7 +215,6 @@ class TestNonReadyNotDispatched:
         assert "failure=1" in result["reason"]
 
     async def test_base_ci_pending(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=31)
         gh = FakeGh()
         gh.check_runs = [
@@ -234,8 +228,21 @@ class TestNonReadyNotDispatched:
         assert result["dispatched"] is False
         assert "pending=1" in result["reason"]
 
+    async def test_base_ci_stale_blocks(self, store, tm, catalog, tmp_dir):
+        issue_id = await _make_ready_issue(store, gh_no=33)
+        gh = FakeGh()
+        gh.check_runs = [
+            {"check_run_id": 1, "conclusion": "stale", "name": "ci"}
+        ]
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git)
+        result = await sched.dispatch(issue_id)
+        assert result["dispatched"] is False
+        assert "pending=1" in result["reason"]
+
     async def test_dependencies_unresolved(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=32)
 
         async def _dep_check(repo_id: str, gh_issue_number: int) -> list[int]:
@@ -259,7 +266,6 @@ class TestNonReadyNotDispatched:
 class TestReadyFullChain:
 
     async def test_full_chain_success(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=40)
 
         gh = FakeGh()
@@ -275,16 +281,9 @@ class TestReadyFullChain:
         sched_holder: dict[str, Any] = {}
 
         async def _notify(event: dict):
-            if event.get("type") == "task_state" and event.get("to") == "completed":
-                tid = event.get("task_id")
-                s = sched_holder.get("sched")
-                if s and tid:
-                    iid = s._task_issue.get(tid)
-                    if iid is None:
-                        await s._recover_task_issue(tid)
-                        iid = s._task_issue.get(tid)
-                    if iid:
-                        await s.finish_dev_task(iid, tid)
+            s = sched_holder.get("sched")
+            if s:
+                await s.on_task_state(event)
 
         tm2 = TaskManager(tmp_dir / "tasks2.db", notify=_notify)
         await tm2.open()
@@ -302,12 +301,13 @@ class TestReadyFullChain:
 
         pr_calls = [c for c in gh.calls if c[0] == "pr" and c[1] == "create"]
         assert len(pr_calls) == 1
+        pr_body = pr_calls[0][pr_calls[0].index("--body") + 1]
+        assert "Closes #40" in pr_body
         push_calls = [c for c in git.calls if c[2] == "push"]
         assert len(push_calls) == 1
         await tm2.close()
 
     async def test_task_failure_marks_blocked(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=41)
         gh = FakeGh()
         gw = GitHubGateway(runner=gh)
@@ -318,16 +318,9 @@ class TestReadyFullChain:
         sched_holder: dict[str, Any] = {}
 
         async def _notify(event: dict):
-            if event.get("type") == "task_state" and event.get("to") == "failed":
-                tid = event.get("task_id")
-                s = sched_holder.get("sched")
-                if s and tid:
-                    iid = s._task_issue.get(tid)
-                    if iid is None:
-                        await s._recover_task_issue(tid)
-                        iid = s._task_issue.get(tid)
-                    if iid:
-                        await s.on_task_failed(iid, tid, event.get("error", ""))
+            s = sched_holder.get("sched")
+            if s:
+                await s.on_task_state(event)
 
         tm2 = TaskManager(tmp_dir / "tasks3.db", notify=_notify)
         await tm2.open()
@@ -351,7 +344,6 @@ class TestReadyFullChain:
 class TestThreeLayerIds:
 
     async def test_ids_distinct(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=50)
         gh = FakeGh()
         gw = GitHubGateway(runner=gh)
@@ -384,7 +376,6 @@ class TestThreeLayerIds:
 class TestOneIssueOnePr:
 
     async def test_two_issues_two_prs(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue1 = await _make_ready_issue(store, gh_no=60)
         issue2 = await _make_ready_issue(store, gh_no=61)
 
@@ -404,13 +395,9 @@ class TestOneIssueOnePr:
         sched_holder: dict[str, Any] = {}
 
         async def _notify(event: dict):
-            if event.get("type") == "task_state" and event.get("to") == "completed":
-                tid = event.get("task_id")
-                s = sched_holder.get("sched")
-                if s and tid:
-                    iid = s._task_issue.get(tid)
-                    if iid:
-                        await s.finish_dev_task(iid, tid)
+            s = sched_holder.get("sched")
+            if s:
+                await s.on_task_state(event)
 
         tm2 = TaskManager(tmp_dir / "tasks4.db", notify=_notify)
         await tm2.open()
@@ -443,7 +430,6 @@ class TestOneIssueOnePr:
 class TestSandboxConservative:
 
     async def test_dispatch_task_has_writes_authorized(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=70)
         gh = FakeGh()
         gw = GitHubGateway(runner=gh)
@@ -468,7 +454,6 @@ class TestSandboxConservative:
 class TestCodexAdapterUnchanged:
 
     async def test_agent_engine(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=80)
         gh = FakeGh()
         gw = GitHubGateway(runner=gh)
@@ -489,7 +474,6 @@ class TestCodexAdapterUnchanged:
 class TestIdempotencyAndEdges:
 
     async def test_double_dispatch_refused(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=90)
         gh = FakeGh()
         gh.pr_results = [{"url": "https://github.com/x/y/pull/200", "number": 200}] * 2
@@ -505,7 +489,6 @@ class TestIdempotencyAndEdges:
         assert r2["dispatched"] is False
 
     async def test_push_failure_marks_blocked(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=91)
         gh = FakeGh()
         gh.pr_results = [{"url": "https://github.com/x/y/pull/201", "number": 201}]
@@ -523,7 +506,6 @@ class TestIdempotencyAndEdges:
         assert got["state"] == "BLOCKED"
 
     async def test_pr_create_failure_marks_blocked(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=92)
         gh = FakeGh()
         gh.pr_fail = True
@@ -541,7 +523,6 @@ class TestIdempotencyAndEdges:
         assert got["state"] == "BLOCKED"
 
     async def test_ensure_captain_identity_idempotent(self, store, tm, catalog):
-        from app.factory.scheduler import ensure_captain_identity
         await ensure_captain_identity(catalog)
         await ensure_captain_identity(catalog)
         agent = await catalog.get_agent("codex:captain")
@@ -550,7 +531,6 @@ class TestIdempotencyAndEdges:
         assert agent["trust_state"] == "trusted"
 
     async def test_restart_recovery_via_events(self, store, tm, catalog, tmp_dir):
-        from app.factory.scheduler import FactoryScheduler
         issue_id = await _make_ready_issue(store, gh_no=93)
         gh = FakeGh()
         gh.pr_results = [{"url": "https://github.com/x/y/pull/300", "number": 300}]
@@ -574,3 +554,47 @@ class TestIdempotencyAndEdges:
         await sched2._recover_task_issue(task_id)
         assert sched2._task_issue.get(task_id) == issue_id
 
+
+
+# ============================================================
+# on_task_state 直测（测试盲区补齐 + 自守护）
+# ============================================================
+
+class TestOnTaskState:
+
+    async def test_on_task_state_unknown_task_ignored(self, store, tm, catalog, tmp_dir):
+        issue_id = await _make_ready_issue(store, gh_no=95)
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git)
+
+        await sched.on_task_state({"type": "task_state",
+                                   "task_id": "Tdeadbeef0000",
+                                   "to": "completed"})
+        got = await store.get_issue(issue_id)
+        assert got["state"] == "READY"
+
+    async def test_on_task_state_self_guard(self, store, tm, catalog, tmp_dir):
+        issue_id = await _make_ready_issue(store, gh_no=97)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/400", "number": 400}]
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git)
+        result = await sched.dispatch(issue_id)
+        task_id = result["task_id"]
+
+        class _FailingGit:
+            async def run(self, args, *, timeout=120.0):
+                raise RuntimeError("git 冒烟失败（不应外抛）")
+
+        sched._git = _FailingGit()
+        await sched.on_task_state({"type": "task_state", "task_id": task_id,
+                                   "to": "completed"})
+        got = await store.get_issue(issue_id)
+        assert got["state"] == "DEVELOPING"

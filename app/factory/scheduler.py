@@ -23,7 +23,12 @@ from typing import Any
 
 from app.factory.github import GhError, GitHubGateway, redact_secrets
 from app.factory.store import FactoryStore, IllegalTransition
-from app.factory.worktrees import SubprocessGitRunner, WorktreeError, WorktreeManager
+from app.factory.worktrees import (
+    GitRunner,
+    SubprocessGitRunner,
+    WorktreeError,
+    WorktreeManager,
+)
 from app.task_manager import TaskManager
 
 logger = logging.getLogger(__name__)
@@ -74,12 +79,16 @@ def captain_instruction(*, repo_id: str, gh_issue_number: int,
     ])
 
 
+class SchedulerError(RuntimeError):
+    """工厂调度器领域错误（项目/issue 配置缺失）。"""
+
+
 class FactoryScheduler:
     """单 issue 垂直切片调度器：检查 → 认领 → worktree → Codex 任务 → PR。"""
 
     def __init__(self, store: FactoryStore, gateway: GitHubGateway,
                  worktrees: WorktreeManager, task_manager: TaskManager, *,
-                 git_runner: Any = None, agent_id: str = CAPTAIN_AGENT_ID,
+                 git_runner: GitRunner | None = None, agent_id: str = CAPTAIN_AGENT_ID,
                  dependency_check: DependencyCheck | None = None) -> None:
         self._store = store
         self._gateway = gateway
@@ -100,7 +109,8 @@ class FactoryScheduler:
                     "checks": {}, "reason": "issue not found"}
         repo = issue["repo_id"]
         proj = await self._store.get_project(repo)
-        assert proj is not None
+        if proj is None:
+            raise SchedulerError(f"project {repo} 未登记")
 
         checks: dict[str, dict[str, Any]] = {}
         state_ok = issue["state"] == "READY"
@@ -123,7 +133,8 @@ class FactoryScheduler:
 
         runs = await self._gateway.read_checks(repo, proj["base_ref"])
         failed = [r for r in runs if r.get("conclusion") == "failure"]
-        pending = [r for r in runs if r.get("conclusion") is None]
+        # stale=检查结论失效 并入 pending（保守闸门）；neutral=跑过非失败 不拦
+        pending = [r for r in runs if r.get("conclusion") in (None, "stale")]
         ci_ok = not failed and not pending
         checks["base_ci"] = {
             "pass": ci_ok,
@@ -142,25 +153,30 @@ class FactoryScheduler:
     # ---------- 派发 ----------
 
     async def dispatch(self, issue_id: str) -> dict[str, Any]:
-        """非 ready 零副作用拒派；ready 走 认领→worktree→Codex 任务→DEVELOPING。"""
+        """非 ready 仅记 dispatch_refused 记账事件（from/to=当前态，不迁移）；ready 走 认领→worktree→Codex 任务→DEVELOPING。"""
         ev = await self.evaluate_readiness(issue_id)
         if not ev["ready"]:
             first_fail = next(
                 (n for n in CHECK_ORDER if not ev["checks"].get(n, {}).get("pass")),
                 "state")
+            cur = await self._store.get_issue(issue_id)
+            cur_state = cur["state"] if cur else "missing"
+            # 记账事件（不迁移状态）：from/to 记 issue 当前状态
             await self._store.append_event(
-                "dispatch_refused", issue_id, None, "READY",
+                "dispatch_refused", issue_id, cur_state, cur_state,
                 idem_key=f"dispatch-refused:{issue_id}:{first_fail}",
                 result=ev["reason"])
             return {"dispatched": False, "issue_id": issue_id,
                     "reason": ev["reason"]}
 
         issue = await self._store.get_issue(issue_id)
-        assert issue is not None
+        if issue is None:
+            raise SchedulerError(f"issue {issue_id} 不存在")
         repo = issue["repo_id"]
         gh_no = issue["gh_issue_number"]
         proj = await self._store.get_project(repo)
-        assert proj is not None
+        if proj is None:
+            raise SchedulerError(f"project {repo} 未登记")
 
         try:
             await self._store.transition_issue(
@@ -183,7 +199,7 @@ class FactoryScheduler:
                 idem_key=f"worktree-failed:{issue_id}",
                 result=redact_secrets(str(exc))[-120:])
             return {"dispatched": False, "issue_id": issue_id,
-                    "reason": f"worktree: {exc}"}
+                    "reason": f"worktree: {redact_secrets(str(exc))[-120:]}"}
 
         task = await self._task_manager.create_task(
             instruction=captain_instruction(
@@ -219,7 +235,8 @@ class FactoryScheduler:
         repo = issue["repo_id"]
         gh_no = issue["gh_issue_number"]
         proj = await self._store.get_project(repo)
-        assert proj is not None
+        if proj is None:
+            raise SchedulerError(f"project {repo} 未登记")
         branch = f"factory/issue-{gh_no}"
 
         push = await self._git.run(
@@ -253,8 +270,9 @@ class FactoryScheduler:
                 "pr_failed", issue_id, "PR_OPEN", "BLOCKED",
                 idem_key=f"pr-failed:{issue_id}",
                 result=redact_secrets(str(exc))[-120:])
+            pr_tail = redact_secrets(str(exc))[-120:]
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
-                    "reason": f"PR 失败: {exc}"}
+                    "reason": f"PR 失败: {pr_tail}"}
         await self._store.append_event(
             "pr_open", issue_id, "PR_OPEN", "PR_OPEN",
             idem_key=f"pr-opened:{issue_id}",
