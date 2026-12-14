@@ -90,7 +90,11 @@ class MergeController:
         pr_number = await self._pr_number(issue_id)
         if pr_number is None:
             return None, None, ("pr-number-missing", None)
-        pr = await self._gw.read_pr(issue["repo_id"], pr_number)
+        try:
+            pr = await self._gw.read_pr(issue["repo_id"], pr_number)
+        except GhError:
+            # 读 PR 失败（限流/网络/未登录）→ fail-closed 拒绝并记事件，不抛异常（验收框 2）
+            return pr_number, None, ("pr-read-failed", None)
         code, head = self._pr_gate(pr, base_ref)
         if code is not None:
             return pr_number, None, (code, None)
@@ -225,7 +229,10 @@ class MergeController:
                                 pr_number: int, head: str) -> dict[str, Any]:
         issue_id = issue["issue_id"]
         repo = issue["repo_id"]
-        post = await self._gw.read_pr(repo, pr_number)
+        try:
+            post = await self._gw.read_pr(repo, pr_number)
+        except GhError:
+            post = None  # 复读失败 = 结果不确定，走下方 uncertain 路径
         merged_sha = (post or {}).get("merge_commit_sha")
         if (post or {}).get("state") != "merged" or not merged_sha:
             # 结果不确定：不重触发，交 T15 重启核对

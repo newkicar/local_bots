@@ -561,12 +561,14 @@ class FactoryScheduler:
         to_state = "WAITING_CI" if verdict["verdict"] == "pass" else "NEEDS_FIX"
         await self._store.transition_issue(
             issue_id, to_state, idem_key=f"review-{verdict['verdict']}:{issue_id}")
+        prefix = f"head_sha={current_head};"
+        # head_sha 前缀必须保全（控制器 _HEAD_RE 依赖）；reason 超长仅截尾，总长 ≤120
+        result = prefix + redact_secrets(verdict["reason"])[: 120 - len(prefix)]
         await self._store.append_event(
             "review_passed" if to_state == "WAITING_CI" else "review_failed",
             issue_id, "REVIEWING", to_state,
             idem_key=f"review-{verdict['verdict']}:{issue_id}",
-            result=(f"head_sha={current_head};"
-                    + redact_secrets(verdict["reason"]))[-120:])
+            result=result)
         return {"finished": True, "issue_id": issue_id,
                 "task_id": review_task_id, "to_state": to_state}
 

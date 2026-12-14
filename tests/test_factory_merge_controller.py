@@ -43,6 +43,9 @@ class FakeMergeGh:
         self.check_runs_by_ref: dict[str, list[dict]] = {}
         self.prs: dict[int, dict] = {}
         self.pr_404: set[int] = set()
+        self.pr_fail: set[int] = set()
+        self.post_read_fail: bool = False
+        self.gh_missing: bool = False
 
     def _pr(self, number: int) -> dict:
         base = {"url": "https://github.com/x/y/pull/" + str(number),
@@ -68,6 +71,8 @@ class FakeMergeGh:
         return GhResult(True, 0, "{}", "")
 
     def _simple(self, a: tuple) -> GhResult:
+        if self.gh_missing and a[0] == "--version":
+            return GhResult(False, 1, "", "gh: command not found (simulated)")
         if a[0] == "--version":
             return GhResult(True, 0, "gh version 2.60.0\n", "")
         if a[0] == "auth" and a[1] == "status":
@@ -89,6 +94,10 @@ class FakeMergeGh:
                 num = int(x.split("pulls/", 1)[1])
         if num in self.pr_404:
             return GhResult(False, 1, "", "gh: Not Found (HTTP 404)")
+        if num in self.pr_fail:
+            return GhResult(False, 1, "", "gh: API rate limit exceeded (simulated)")
+        if self.post_read_fail and self.merge_calls:
+            return GhResult(False, 1, "", "gh: network unreachable (simulated)")
         data = self._pr(num)
         if self.post_read_none and not data.get("merge_commit_sha"):
             return GhResult(True, 0, json.dumps(data), "")
@@ -347,6 +356,32 @@ class TestEligibilityReread:
         assert res["merged"] is False
         assert res["reason"] == "state-merge_ready"
 
+    async def test_read_pr_failure_refused(self, store):
+        i1 = await _make_mergeable_issue(store, gh_no=123, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.pr_fail.add(PR_NUM)
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        res = await _controller(store, gh).attempt_merge(i1)
+        assert res["merged"] is False
+        assert res["reason"] == "pr-read-failed"
+        assert (await store.get_issue(i1))["state"] == "WAITING_CI"
+        evs = await store.events("merge_refused", i1)
+        assert any(e["result"].startswith("pr-read-failed") for e in evs)
+
+    async def test_gh_unavailable_refused(self, store):
+        i1 = await _make_mergeable_issue(store, gh_no=124, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.gh_missing = True
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        res = await _controller(store, gh).attempt_merge(i1)
+        assert res["merged"] is False
+        assert res["reason"] == "pr-read-failed"
+        assert (await store.get_issue(i1))["state"] == "WAITING_CI"
+        evs = await store.events("merge_refused", i1)
+        assert any(e["result"].startswith("pr-read-failed") for e in evs)
+
 
 class TestVerdictHeadMatch:
     """验收框 5：评审 verdict 与当前 head SHA 不匹配 → 拒绝合并。"""
@@ -391,6 +426,20 @@ class TestAutoMergeFailurePaths:
         i1 = await _make_mergeable_issue(store, gh_no=122, pr_number=PR_NUM)
         gh = FakeMergeGh()
         gh.post_read_none = True
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        res = await _controller(store, gh).attempt_merge(i1)
+        assert res["merged"] is False
+        assert res["reason"] == "merge-uncertain"
+        assert (await store.get_issue(i1))["state"] == "BLOCKED"
+        mrg = await store.list_merges(REPO)
+        assert len(mrg) == 1 and mrg[0]["state"] == "uncertain"
+
+    async def test_post_merge_reread_failure_blocks_issue(self, store):
+        i1 = await _make_mergeable_issue(store, gh_no=125, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.post_read_fail = True
         gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
         gh.check_runs = list(GREEN)
         await store.set_feature_flags(REPO, auto_merge=True)

@@ -1563,3 +1563,49 @@ class TestT12SchedulerHeadContract:
                 "head_sha=" + REVIEWER_SHA + ";"), evs[-1]["result"]
         finally:
             await tm2.close()
+
+    async def test_long_reason_keeps_head_sha_prefix(self, store, tm, catalog, tmp_dir):
+        # T12 dual-axis fix: when reason exceeds budget, event result preserves head_sha= prefix, total length <=120
+        i126 = await _make_ready_issue(store, gh_no=126)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/505", "number": 505}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks20.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+            long_reason = "logical error" * 60  # 120 chars, exceeds budget after prefix (104)
+            long_pass = "review passed." + json.dumps(
+                {"verdict": "pass", "reason": long_reason,
+                 "head_sha": REVIEWER_SHA})
+            r = await sched.dispatch(i126)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            assert (await store.get_issue(i126))["state"] == "REVIEWING"
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(review_task, "completed",
+                                             result=long_pass)
+            evs = await store.events("review_passed", i126)
+            assert evs, "review pass should write review_passed event"
+            res = evs[-1]["result"]
+            assert res.startswith("head_sha=" + REVIEWER_SHA + ";"), res
+            assert len(res) <= 120, res
+        finally:
+            await tm2.close()
