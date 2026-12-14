@@ -1,0 +1,198 @@
+"""工单 06 GitHub Gateway 测试：fake runner 注入 + 各出口 argv 形状/顺序 + 日志脱敏 + fail-closed。
+
+全部测试不碰真实 GitHub；FakeRunner 记录调用序列，业务调用按序取预置结果，
+--version / auth status 自动应答（可用 version= / auth= 覆盖以测 fail-closed）。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from app.factory.github import (
+    GhAuthError,
+    GhError,
+    GhMissingError,
+    GhResult,
+    GitHubGateway,
+    redact_secrets,
+)
+
+REPO = "newkicar/local-dots-factory-test"
+
+
+class FakeRunner:
+    def __init__(self, *results: GhResult, version: GhResult | None = None,
+                 auth: GhResult | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.results: list[GhResult] = list(results)
+        self._version = version
+        self._auth = auth
+
+    async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult:
+        self.calls.append(list(args))
+        if args and args[0] == "--version":
+            return self._version or GhResult(True, 0, "gh version 2.60", "")
+        if args[:2] == ["auth", "status"]:
+            return self._auth or GhResult(True, 0, "Logged in to github.com", "")
+        if self.results:
+            return self.results.pop(0)
+        return GhResult(True, 0, "", "")
+
+
+def _json(value: object) -> GhResult:
+    return GhResult(True, 0, json.dumps(value, ensure_ascii=False), "")
+
+
+# 1. fake runner 记录调用形状与顺序 ------------------------------------------------
+
+
+async def test_fake_runner_records_call_sequence():
+    fake = FakeRunner(_json({"number": 42, "title": "x"}),
+                      _json({"url": "https://github.com/o/r/pull/9", "number": 9}))
+    gw = GitHubGateway(fake)
+    await gw.read_issue(REPO, 42)
+    await gw.create_pr(REPO, title="t", head="h", base="master")
+    assert fake.calls[0] == ["--version"]
+    assert fake.calls[1] == ["auth", "status"]
+    assert fake.calls[2] == ["api", f"repos/{REPO}/issues/42"]
+    assert fake.calls[3][:2] == ["pr", "create"]
+    assert fake.calls[3].index("--repo") < fake.calls[3].index("--head")
+
+
+# 2. 读 issue ---------------------------------------------------------------------
+
+
+async def test_read_issue_parses_json():
+    issue = {"number": 42, "title": "do it", "state": "open"}
+    gw = GitHubGateway(FakeRunner(_json(issue)))
+    assert await gw.read_issue(REPO, 42) == issue
+
+
+async def test_read_issue_not_found_returns_none():
+    fake = FakeRunner(GhResult(False, 1, '{"message": "Not Found"}', ""))
+    gw = GitHubGateway(fake)
+    assert await gw.read_issue(REPO, 404) is None
+
+
+async def test_read_issue_api_error_raises():
+    fake = FakeRunner(GhResult(False, 1, "", "HTTP 500 (internal server)"))
+    with pytest.raises(GhError):
+        await GitHubGateway(fake).read_issue(REPO, 42)
+
+
+# 3. 建 issue / 建 PR --------------------------------------------------------------
+
+
+async def test_create_issue_returns_url():
+    gw = GitHubGateway(FakeRunner(_json({"url": "https://github.com/o/r/issues/9"})))
+    assert await gw.create_issue(REPO, "t", "b") == "https://github.com/o/r/issues/9"
+
+
+async def test_create_pr_builds_argv_and_parses():
+    fake = FakeRunner(_json({"url": "https://github.com/o/r/pull/9", "number": 9}))
+    gw = GitHubGateway(fake)
+    out = await gw.create_pr(REPO, title="t", head="wt/42", base="master", body="b")
+    argv = fake.calls[-1]
+    assert argv[:2] == ["pr", "create"]
+    assert argv[argv.index("--head") + 1] == "wt/42"
+    assert argv[argv.index("--base") + 1] == "master"
+    assert out == {"url": "https://github.com/o/r/pull/9", "number": 9}
+
+
+# 4. 合并（显式方法 + head 锁定，ADR-0007） ----------------------------------------
+
+
+async def test_merge_pr_argv_shape():
+    fake = FakeRunner(GhResult(True, 0, "", ""))
+    gw = GitHubGateway(fake)
+    await gw.merge_pr(REPO, 7, head_commit="deadbeef")
+    argv = fake.calls[-1]
+    assert argv[:2] == ["pr", "merge"]
+    assert "7" in argv
+    assert "--merge" in argv
+    assert argv[argv.index("--match-head-commit") + 1] == "deadbeef"
+    assert "--delete-branch" in argv
+
+
+@pytest.mark.parametrize("method", ["squash", "rebase"])
+async def test_merge_pr_explicit_methods(method):
+    fake = FakeRunner(GhResult(True, 0, "", ""))
+    await GitHubGateway(fake).merge_pr(REPO, 7, head_commit="x", method=method)
+    assert f"--{method}" in fake.calls[-1]
+
+
+async def test_merge_pr_rejects_unknown_method():
+    with pytest.raises(ValueError):
+        await GitHubGateway(FakeRunner()).merge_pr(REPO, 7, head_commit="x", method="auto")
+
+
+async def test_merge_pr_failure_raises_redacted():
+    fake = FakeRunner(GhResult(False, 1, "",
+                               "Merge failed: head commit mismatch token ghp_ABCDEFGHIJKLMNOPQR"))
+    with pytest.raises(GhError) as exc:
+        await GitHubGateway(fake).merge_pr(REPO, 7, head_commit="x")
+    assert "ghp_ABCDEFGHIJKLMNOPQR" not in str(exc.value)
+    assert "***" in str(exc.value)
+
+
+# 5. 读 checks / 仓库设置 ------------------------------------------------------------
+
+
+async def test_read_checks_returns_runs():
+    runs = [{"status": "completed", "conclusion": "success", "name": "ci"}]
+    gw = GitHubGateway(FakeRunner(_json({"total_count": 1, "check_runs": runs})))
+    assert await gw.read_checks(REPO, "master") == runs
+
+
+async def test_read_repo_settings():
+    cfg = {"private": True, "default_branch": "master", "permissions": {"admin": True}}
+    gw = GitHubGateway(FakeRunner(_json(cfg)))
+    assert await gw.read_repo_settings(REPO) == cfg
+
+
+# 6. fail-closed -------------------------------------------------------------------
+
+
+async def test_fail_closed_missing_gh():
+    fake = FakeRunner(version=GhResult(False, 127, "", "gh: command not found"))
+    gw = GitHubGateway(fake)
+    with pytest.raises(GhMissingError) as exc:
+        await gw.read_issue(REPO, 1)
+    assert "gh CLI" in str(exc.value)
+    assert fake.calls == [["--version"]]  # 未越界继续调用
+
+
+async def test_fail_closed_not_logged_in():
+    fake = FakeRunner(auth=GhResult(False, 1, "", "X (github.com) 1. Not logged in"))
+    gw = GitHubGateway(fake)
+    with pytest.raises(GhAuthError):
+        await gw.ensure_ready()
+
+
+# 7. 脱敏 --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw,masked", [
+    ("ghp_ABC123456789012345", "***"),
+    ("github_pat_XYZ_0123456789", "***"),
+    ("lsv2_ak_abcdefgh123456", "***"),
+    ("no secrets here", "no secrets here"),
+])
+def test_redact_secrets(raw, masked):
+    assert redact_secrets(raw) == masked
+
+
+# 8. 默认 runner 冒烟（本机有 gh 时） ----------------------------------------------
+
+
+async def test_default_runner_version_smoke():
+    shutil_gh = pytest.importorskip("shutil")
+    if shutil_gh.which("gh") is None:
+        pytest.skip("gh CLI 缺席，跳过默认 runner 冒烟")
+    from app.factory.github import SubprocessGhRunner
+    r = await SubprocessGhRunner().run(["--version"])
+    if not r.ok and "gh executable not found" in r.stderr:
+        pytest.skip("gh spawn 被沙箱拦截，跳过默认 runner 冒烟")
+    assert r.ok and "gh version" in r.stdout
