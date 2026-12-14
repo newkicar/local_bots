@@ -1,9 +1,10 @@
 """Factory 状态层：独立 SQLite 库（aiosqlite），工厂全部状态的事实来源。
 
-七张表：
+八张表：
 - factory_project  仓库注册 + 功能开关（默认关闭：关闭时不发生任何派发/合并行为）
 - factory_request  批次请求（幂等键去重）
 - factory_issue    issue 状态机；每次迁移写事件流水
+- factory_issue_dependency 显式依赖边（T09 DAG 校验；(repo, issue, depends_on) 唯一）
 - factory_worktree worktree 台账（path 唯一）
 - factory_merge    合并台账（(repo, pr_number, head_sha) 唯一）
 - factory_event    事件流水（幂等键 + ts + 前后状态 + 结果/重试时间，可回放可审计）
@@ -108,6 +109,12 @@ CREATE TABLE IF NOT EXISTS factory_issue(
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(repo_id, gh_issue_number)
+);
+CREATE TABLE IF NOT EXISTS factory_issue_dependency(
+    repo_id TEXT NOT NULL,
+    gh_issue_number INTEGER NOT NULL,
+    depends_on INTEGER NOT NULL,
+    PRIMARY KEY(repo_id, gh_issue_number, depends_on)
 );
 CREATE TABLE IF NOT EXISTS factory_worktree(
     worktree_id TEXT PRIMARY KEY,
@@ -411,6 +418,26 @@ class FactoryStore:
         async with self.db.execute(sql, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [dict(zip(self._ISSUE_COLS, r)) for r in rows]
+
+    async def add_dependency(self, repo_id: str, gh_issue_number: int,
+                              depends_on: int) -> None:
+        """登记显式依赖边（幂等；(repo, issue, depends_on) 唯一）。"""
+        await self.db.execute(
+            "INSERT OR IGNORE INTO factory_issue_dependency"
+            "(repo_id, gh_issue_number, depends_on) VALUES(?,?,?)",
+            (repo_id, gh_issue_number, depends_on),
+        )
+        await self.db.commit()
+
+    async def dependency_edges(self, repo_id: str) -> list[tuple[int, int]]:
+        """某仓库全量显式依赖边（(issue, depends_on)，确定性顺序）。"""
+        async with self.db.execute(
+            "SELECT gh_issue_number, depends_on FROM factory_issue_dependency "
+            "WHERE repo_id=? ORDER BY gh_issue_number, depends_on",
+            (repo_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [(r[0], r[1]) for r in rows]
 
     async def transition_issue(self, issue_id: str, to_state: str, *,
                                idem_key: str | None = None) -> dict[str, Any]:

@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from app.factory.dependency import DependencyError
 from app.factory.github import GhError, GitHubGateway, redact_secrets
 from app.factory.store import FactoryStore, IllegalTransition
 from app.factory.worktrees import (
@@ -57,7 +58,7 @@ CHECK_ORDER = ("state", "flag", "dependencies", "base_ci")
 #: task_created 事件 result 字段中的 task_id（T + 12 位小写 hex，与 TaskManager 生成格式一致）
 _TASK_CREATED_RESULT = re.compile(r"task_id=(T[0-9a-f]{12})")
 
-#: 依赖解析回调（T09 DAG 接上前的占位；None = 未接）
+#: 依赖解析回调（DependencyGate.unresolved；None = 未接，deps 检查直接放行）
 DependencyCheck = Callable[[str, int], Awaitable[list[int]]]
 
 
@@ -124,12 +125,20 @@ class FactoryScheduler:
         if self._dependency_check is None:
             checks["dependencies"] = {"pass": True, "evidence": "T09 依赖 DAG 未接"}
         else:
-            open_deps = await self._dependency_check(repo, issue["gh_issue_number"])
-            checks["dependencies"] = {
-                "pass": not open_deps,
-                "evidence": (f"unresolved dependencies: {open_deps}" if open_deps
-                             else "no unresolved dependencies"),
-            }
+            try:
+                open_deps = await self._dependency_check(repo, issue["gh_issue_number"])
+            except DependencyError as exc:
+                checks["dependencies"] = {
+                    "pass": False,
+                    "evidence": (f"dependency validation failed ({exc.reason}): "
+                                 f"{exc.detail}"),
+                }
+            else:
+                checks["dependencies"] = {
+                    "pass": not open_deps,
+                    "evidence": (f"unresolved dependencies: {open_deps}" if open_deps
+                                 else "no unresolved dependencies"),
+                }
 
         runs = await self._gateway.read_checks(repo, proj["base_ref"])
         failed = [r for r in runs if r.get("conclusion") == "failure"]

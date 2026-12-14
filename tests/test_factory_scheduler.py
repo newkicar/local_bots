@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from app.agents.catalog import AgentCatalog
+from app.factory.dependency import DependencyGate
 from app.factory.github import GhResult, GitHubGateway
 from app.factory.scheduler import FactoryScheduler, ensure_captain_identity
 from app.factory.store import FactoryStore
@@ -598,3 +599,131 @@ class TestOnTaskState:
                                    "to": "completed"})
         got = await store.get_issue(issue_id)
         assert got["state"] == "DEVELOPING"
+
+
+# ============================================================
+# T09: 依赖 DAG 校验端到端（框 4 事件流水 + 框 2 真实 gate 阻塞/放行）
+# ============================================================
+
+_T09_TO_DONE = ("READY", "CLAIMED", "DEVELOPING", "PR_OPEN", "WAITING_CI",
+                "MERGE_READY", "MERGING", "VERIFYING_BASE", "DONE")
+
+
+async def _t09_drive_to_done(store: FactoryStore, gh_no: int) -> None:
+    """登记 issue 并推到 DONE（§6.3 合法状态链）。"""
+    issue = await store.register_issue(REPO, None, gh_no)
+    for state in _T09_TO_DONE:
+        await store.transition_issue(issue["issue_id"], state)
+
+
+class TestT09DagValidation:
+
+    async def test_validation_failure_writes_refused_event(self, store, tm, catalog, tmp_dir):
+        """框 4：环校验失败 → 拒绝派发 + dispatch_refused 事件流水含失败原因。"""
+        await store.upsert_project(REPO, name="test-repo", default_branch="main",
+                                   local_clone_path=CLONE, worktree_root=WTS,
+                                   base_ref="main")
+        await store.set_feature_flags(REPO, enabled=True)
+        i100 = await store.register_issue(REPO, None, 100)
+        await store.register_issue(REPO, None, 101)
+        await store.add_dependency(REPO, 100, 101)
+        await store.add_dependency(REPO, 101, 100)
+        await store.transition_issue(i100["issue_id"], "READY")
+
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git,
+                          dependency_check=DependencyGate(store).unresolved)
+
+        result = await sched.dispatch(i100["issue_id"])
+        assert result["dispatched"] is False
+        assert "cycle" in result["reason"]
+        last = (await store.events("dispatch_refused", i100["issue_id"]))[-1]
+        assert "dependency validation failed" in last["result"]
+        assert "cycle" in last["result"]
+
+    async def test_self_dep_refused(self, store, tm, catalog, tmp_dir):
+        await store.upsert_project(REPO, name="test-repo", default_branch="main",
+                                   local_clone_path=CLONE, worktree_root=WTS,
+                                   base_ref="main")
+        await store.set_feature_flags(REPO, enabled=True)
+        i101 = await store.register_issue(REPO, None, 101)
+        await store.add_dependency(REPO, 101, 101)
+        await store.transition_issue(i101["issue_id"], "READY")
+
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git,
+                          dependency_check=DependencyGate(store).unresolved)
+
+        result = await sched.dispatch(i101["issue_id"])
+        assert result["dispatched"] is False
+        assert "self-dependency" in result["reason"]
+
+    async def test_unknown_dep_refused(self, store, tm, catalog, tmp_dir):
+        await store.upsert_project(REPO, name="test-repo", default_branch="main",
+                                   local_clone_path=CLONE, worktree_root=WTS,
+                                   base_ref="main")
+        await store.set_feature_flags(REPO, enabled=True)
+        i102 = await store.register_issue(REPO, None, 102)
+        await store.add_dependency(REPO, 102, 999)
+        await store.transition_issue(i102["issue_id"], "READY")
+
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git,
+                          dependency_check=DependencyGate(store).unresolved)
+
+        result = await sched.dispatch(i102["issue_id"])
+        assert result["dispatched"] is False
+        assert "unknown-dependency" in result["reason"]
+
+    async def test_gate_pending_dep_blocks_dispatch(self, store, tm, catalog, tmp_dir):
+        await store.upsert_project(REPO, name="test-repo", default_branch="main",
+                                   local_clone_path=CLONE, worktree_root=WTS,
+                                   base_ref="main")
+        await store.set_feature_flags(REPO, enabled=True)
+        await store.register_issue(REPO, None, 5)  # 未交付
+        i6 = await store.register_issue(REPO, None, 6)
+        await store.add_dependency(REPO, 6, 5)
+        await store.transition_issue(i6["issue_id"], "READY")
+
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git,
+                          dependency_check=DependencyGate(store).unresolved)
+
+        result = await sched.dispatch(i6["issue_id"])
+        assert result["dispatched"] is False
+        assert "unresolved dependencies" in result["reason"]
+
+    async def test_gate_delivered_dep_allows_dispatch(self, store, tm, catalog, tmp_dir):
+        await store.upsert_project(REPO, name="test-repo", default_branch="main",
+                                   local_clone_path=CLONE, worktree_root=WTS,
+                                   base_ref="main")
+        await store.set_feature_flags(REPO, enabled=True)
+        await _t09_drive_to_done(store, 5)  # 依赖 5 已交付
+        i6 = await store.register_issue(REPO, None, 6)
+        await store.add_dependency(REPO, 6, 5)
+        await store.transition_issue(i6["issue_id"], "READY")
+
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/500", "number": 500}]
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        sched = _scheduler(store, gw, wtm, tm, git,
+                          dependency_check=DependencyGate(store).unresolved)
+
+        result = await sched.dispatch(i6["issue_id"])
+        assert result["dispatched"] is True
