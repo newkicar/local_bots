@@ -151,18 +151,12 @@ class _FaultyStore:
 class TestFailClosed:
 
     @pytest.mark.parametrize("fail_on", ["issues", "edges"])
-    async def test_faulty_read_raises_incomplete(self, fail_on):
+    async def test_faulty_read_fails_closed(self, fail_on):
+        """框 2 核心：读故障时 gate 必须拒绝（incomplete-read），绝不回 []（无默认放行路径）。"""
         gate = DependencyGate(_FaultyStore(fail_on))
-        with pytest.raises(DependencyError) as ei:
+        with pytest.raises(DependencyError, match="incomplete-read") as ei:
             await gate.unresolved(REPO, 1)
         assert ei.value.reason == "incomplete-read"
-
-    @pytest.mark.parametrize("fail_on", ["issues", "edges"])
-    async def test_fault_never_returns_empty_pass(self, fail_on):
-        """框 2 核心：读故障时 gate 必须拒绝，绝不回 []（无默认放行路径）。"""
-        gate = DependencyGate(_FaultyStore(fail_on))
-        with pytest.raises(DependencyError, match="incomplete-read"):
-            await gate.unresolved(REPO, 1)
 
 
 # ============================================================
