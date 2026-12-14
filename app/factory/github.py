@@ -219,11 +219,13 @@ class GitHubGateway:
         head_commit: str,
         method: Literal["merge", "squash", "rebase"] = "merge",
         delete_branch: bool = True,
-    ) -> None:
+        dry_run: bool = False,
+    ) -> list[str] | None:
         """合并 PR：显式合并方法 + --match-head-commit 锁 head（ADR-0007 决策 2）。
 
         非交互必须显式传方法旗标（缺省被 gh 拒绝）；默认 auto_merge=false 语义由
         本方法“发起即合并”承担，平台侧 auto-merge 永不使用。
+        dry_run=True 时仅返回 argv 供记录，不调 runner；正常路径返回 None。
         """
         if method not in {"merge", "squash", "rebase"}:
             raise ValueError(f"非法合并方法：{method!r}（仅 merge/squash/rebase）")
@@ -232,6 +234,8 @@ class GitHubGateway:
                 f"--{method}", "--match-head-commit", head_commit]
         if delete_branch:
             args.append("--delete-branch")
+        if dry_run:
+            return args
         r = await self._runner.run(args)
         logger.debug("gh pr merge rc=%d", r.exit_code)
         if not r.ok:

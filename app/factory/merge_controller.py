@@ -1,0 +1,289 @@
+"""T12 合并控制器核心——(repo, base) 串行合并锁 + 合格性重读 + head 锁定。
+
+设计（交接文档 §8.2 + 工单 12 五个验收框）：
+- 按 (repo, base_ref) 串行合并锁：同目标分支一次只推进一个合并，第二个在
+  第一个 base 验证完成（T13 release_after_verify）前被拒。
+- 合并前合格性重读：PR 存在/open/非 draft/base 一致/mergeable 确认、
+  head 检查全绿（严格：仅 conclusion=="success" 计绿）、评审 verdict 为
+  pass 且 head SHA 与当前 PR head 一致。
+- 合并命令带 --match-head-commit <head>（ADR-0007 决策 2），锁评审过的 head。
+- auto_merge 默认关闭：合格性全过仅迁 MERGE_READY 并留事件，人工合并；
+  auto_merge 开启才发起合并（MERGING → VERIFYING_BASE / BLOCKED）。
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from typing import Any
+
+from app.factory.github import GhError, GitHubGateway
+
+_HEAD_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
+_PR_NUM_RE = re.compile(r"number=(\d+)")
+
+
+class MergeController:
+    """issue 合并入口（WAITING_CI 合格性重读 + head 锁定合并）。"""
+
+    def __init__(self, store: Any, gateway: GitHubGateway,
+                 merge_method: str = "merge") -> None:
+        self._store = store
+        self._gw = gateway
+        self._merge_method = merge_method
+        # (repo, base_ref) 串行合并锁（FIFO）；_held = 合并后验证期（T13 消费）
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._held: set[tuple[str, str]] = set()
+
+    # ---------- 对外 API ----------
+
+    async def attempt_merge(self, issue_id: str, *,
+                            dry_run: bool = False) -> dict[str, Any]:
+        """尝试合并：合格性重读全过才发起；默认 auto_merge 关闭停 MERGE_READY。
+
+        返回 dict：merged / reason /（dry_run 时 argv / 成功时 head_sha）。
+        所有拒绝记 merge_refused 事件（fail-closed，不抛异常）。
+        """
+        issue = await self._store.get_issue(issue_id)
+        if issue is None:
+            return {"merged": False, "reason": "issue-missing"}
+        repo = issue["repo_id"]
+        proj = await self._store.get_project(repo)
+        if proj is None:
+            return {"merged": False, "reason": "project-missing"}
+        base_ref = proj["base_ref"]
+        async with self._lock_for(repo, base_ref):
+            if (repo, base_ref) in self._held:
+                return await self._refuse(issue, "prior-base-in-progress")
+            for other in await self._store.list_issues(repo, state="MERGING"):
+                if other["issue_id"] != issue_id:
+                    return await self._refuse(issue, "prior-merge-in-progress")
+            if issue["state"] != "WAITING_CI":
+                return await self._refuse(
+                    issue, f"state-{issue['state'].lower()}")
+            pr_number, head, refused = await self._eligibility(issue, base_ref)
+            if refused is not None:
+                code, detail = refused
+                return await self._refuse(issue, code, detail)
+            return await self._perform_merge(
+                issue, base_ref, pr_number, head, dry_run)
+
+    async def release_after_verify(self, issue_id: str) -> bool:
+        """T13 base 验证完成钩子：释放该 issue 所属 (repo, base) 的合并锁。"""
+        issue = await self._store.get_issue(issue_id)
+        if issue is None:
+            return False
+        proj = await self._store.get_project(issue["repo_id"])
+        if proj is None:
+            return False
+        key = (issue["repo_id"], proj["base_ref"])
+        was = key in self._held
+        self._held.discard(key)
+        return was
+
+    # ---------- 合格性重读 ----------
+
+    async def _eligibility(self, issue: dict[str, Any],
+                          base_ref: str) -> tuple[int | None, str | None,
+                                                   tuple[str, str | None] | None]:
+        """按序重读合格性：返回 (pr_number, head, 拒绝码)；拒绝码 None 即全过。"""
+        issue_id = issue["issue_id"]
+        pr_number = await self._pr_number(issue_id)
+        if pr_number is None:
+            return None, None, ("pr-number-missing", None)
+        pr = await self._gw.read_pr(issue["repo_id"], pr_number)
+        code, head = self._pr_gate(pr, base_ref)
+        if code is not None:
+            return pr_number, None, (code, None)
+        code, detail = await self._checks_gate(issue["repo_id"], head)
+        if code is not None:
+            return pr_number, head, (code, detail)
+        code, detail = await self._verdict_gate(issue_id, head)
+        if code is not None:
+            return pr_number, head, (code, detail)
+        return pr_number, head, None
+
+    @staticmethod
+    def _pr_gate(pr: dict | None,
+                 base_ref: str) -> tuple[str | None, str | None]:
+        """PR 侧静态门：返回 (拒绝码, head)；拒绝码 None 时 head 必有。"""
+        if pr is None:
+            return "pr-missing", None
+        if pr.get("state") != "open":
+            return "pr-not-open", None
+        if pr.get("draft"):
+            return "pr-draft", None
+        if (pr.get("base") or {}).get("ref") != base_ref:
+            return "base-mismatch", None
+        if pr.get("mergeable") is not True:
+            return "mergeable-not-confirmed", None
+        head = (pr.get("head") or {}).get("sha")
+        if not head:
+            return "head-missing", None
+        return None, head
+
+    async def _checks_gate(self, repo: str,
+                           head: str) -> tuple[str | None, str | None]:
+        try:
+            runs = await self._gw.read_checks(repo, head)
+        except GhError:
+            return "checks-read-failed", None
+        if not self._checks_green(runs):
+            green = sum(1 for r in runs if r.get("conclusion") == "success")
+            return "checks-not-green", f"runs={len(runs)};green={green}"
+        return None, None
+
+    async def _verdict_gate(self, issue_id: str,
+                            head: str) -> tuple[str | None, str | None]:
+        verdict_head = await self._last_review_head(issue_id)
+        if verdict_head is None:
+            return "no-review-passed", None
+        if verdict_head != head:
+            return ("verdict-head-mismatch",
+                    f"verdict={verdict_head};current={head}")
+        return None, None
+
+    @staticmethod
+    def _checks_green(runs: list[dict]) -> bool:
+        """严格绿：至少一条检查且全部 conclusion=="success"。"""
+        if not runs:
+            return False
+        return all(r.get("conclusion") == "success" for r in runs)
+
+    # ---------- 合并执行 ----------
+
+    async def _perform_merge(self, issue: dict[str, Any], base_ref: str,
+                             pr_number: int, head: str,
+                             dry_run: bool) -> dict[str, Any]:
+        issue_id = issue["issue_id"]
+        repo = issue["repo_id"]
+        if dry_run:
+            argv = await self._gw.merge_pr(
+                repo, pr_number, head_commit=head,
+                method=self._merge_method, dry_run=True)
+            assert argv is not None
+            await self._store.append_event(
+                "merge_dry_run", issue_id, issue["state"], issue["state"],
+                idem_key=f"merge-dry-run:{issue_id}:{head}",
+                result="argv=" + " ".join(argv))
+            return {"merged": False, "reason": "dry-run", "argv": list(argv)}
+        flags = await self._store.get_feature_flags(repo)
+        if not flags.get("auto_merge"):
+            await self._store.transition_issue(
+                issue_id, "MERGE_READY",
+                idem_key=f"merge-ready:{issue_id}:{head}")
+            await self._store.append_event(
+                "merge_ready", issue_id, issue["state"], "MERGE_READY",
+                idem_key=f"merge-ready-event:{issue_id}:{head}",
+                result=f"pr={pr_number};head={head};auto-merge-disabled")
+            return {"merged": False, "reason": "auto-merge-disabled"}
+        return await self._auto_merge(issue, base_ref, pr_number, head)
+
+    async def _auto_merge(self, issue: dict[str, Any], base_ref: str,
+                          pr_number: int, head: str) -> dict[str, Any]:
+        issue_id = issue["issue_id"]
+        repo = issue["repo_id"]
+        merge = await self._store.record_merge(
+            repo, base_ref, pr_number, head,
+            idem_key=f"merge-recorded:{issue_id}:{head}")
+        # 两段迁移：状态机禁止 WAITING_CI→MERGING 直连（先 MERGE_READY 再 MERGING）
+        await self._store.transition_issue(
+            issue_id, "MERGE_READY",
+            idem_key=f"merge-ready:{issue_id}:{head}")
+        await self._store.transition_issue(
+            issue_id, "MERGING",
+            idem_key=f"merging:{issue_id}:{head}")
+        await self._store.append_event(
+            "merge_started", issue_id, "MERGE_READY", "MERGING",
+            idem_key=f"merge-started:{issue_id}:{head}",
+            result=f"pr={pr_number};head={head}")
+        try:
+            await self._gw.merge_pr(repo, pr_number, head_commit=head,
+                                    method=self._merge_method)
+        except GhError as exc:
+            return await self._merge_failed(merge, issue, head, str(exc))
+        return await self._post_merge_check(merge, issue, base_ref,
+                                            pr_number, head)
+
+    async def _merge_failed(self, merge: dict[str, Any],
+                            issue: dict[str, Any], head: str,
+                            reason: str) -> dict[str, Any]:
+        issue_id = issue["issue_id"]
+        await self._store.set_merge_state(
+            merge["merge_id"], "failed",
+            idem_key=f"merge-failed:{issue_id}:{head}")
+        await self._store.transition_issue(
+            issue_id, "BLOCKED",
+            idem_key=f"merge-failed:{issue_id}:{head}")
+        await self._store.append_event(
+            "merge_failed", issue_id, "MERGING", "BLOCKED",
+            idem_key=f"merge-failed-event:{issue_id}:{head}",
+            result=reason[-120:])
+        return {"merged": False, "reason": "merge-failed"}
+
+    async def _post_merge_check(self, merge: dict[str, Any],
+                                issue: dict[str, Any], base_ref: str,
+                                pr_number: int, head: str) -> dict[str, Any]:
+        issue_id = issue["issue_id"]
+        repo = issue["repo_id"]
+        post = await self._gw.read_pr(repo, pr_number)
+        merged_sha = (post or {}).get("merge_commit_sha")
+        if (post or {}).get("state") != "merged" or not merged_sha:
+            # 结果不确定：不重触发，交 T15 重启核对
+            await self._store.set_merge_state(
+                merge["merge_id"], "uncertain",
+                idem_key=f"merge-uncertain:{issue_id}:{head}")
+            await self._store.transition_issue(
+                issue_id, "BLOCKED",
+                idem_key=f"merge-uncertain:{issue_id}:{head}")
+            await self._store.append_event(
+                "merge_uncertain", issue_id, "MERGING", "BLOCKED",
+                idem_key=f"merge-uncertain-event:{issue_id}:{head}",
+                result=f"pr={pr_number};head={head}")
+            return {"merged": False, "reason": "merge-uncertain"}
+        await self._store.set_merge_state(
+            merge["merge_id"], "merged",
+            idem_key=f"merge-merged:{issue_id}:{head}")
+        await self._store.transition_issue(
+            issue_id, "VERIFYING_BASE",
+            idem_key=f"verifying-base:{issue_id}:{head}")
+        await self._store.append_event(
+            "merged", issue_id, "MERGING", "VERIFYING_BASE",
+            idem_key=f"merged:{issue_id}:{head}",
+            result=f"sha={merged_sha};pr={pr_number}")
+        self._held.add((repo, base_ref))
+        return {"merged": True, "head_sha": head,
+                "merge_commit_sha": merged_sha}
+
+    # ---------- 内部 ----------
+
+    def _lock_for(self, repo: str, base_ref: str) -> asyncio.Lock:
+        key = (repo, base_ref)
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    async def _refuse(self, issue: dict[str, Any], code: str,
+                      detail: str | None = None) -> dict[str, Any]:
+        await self._store.append_event(
+            "merge_refused", issue["issue_id"], issue["state"], issue["state"],
+            idem_key=f"merge-refused:{issue['issue_id']}:{code}",
+            result=code if detail is None else f"{code};{detail}")
+        return {"merged": False, "reason": code}
+
+    async def _pr_number(self, issue_id: str) -> int | None:
+        evs = await self._store.events("pr_open", issue_id)
+        for ev in reversed(evs):
+            m = _PR_NUM_RE.search(ev.get("result") or "")
+            if m:
+                return int(m.group(1))
+        return None
+
+    async def _last_review_head(self, issue_id: str) -> str | None:
+        evs = await self._store.events("review_passed", issue_id)
+        for ev in reversed(evs):
+            m = _HEAD_RE.search(ev.get("result") or "")
+            if m:
+                return m.group(1)
+        return None

@@ -636,6 +636,20 @@ class FactoryStore:
             row = await cur.fetchone()
         return dict(zip(self._MERGE_COLS, row)) if row else None
 
+    async def list_merges(
+        self, repo_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """列出合并台账行（repo 过滤可选，按 merge_id 排序；工单 12 消费）。"""
+        sql = "SELECT " + ", ".join(self._MERGE_COLS) + " FROM factory_merge"
+        params: list[Any] = []
+        if repo_id is not None:
+            sql += " WHERE repo_id=?"
+            params.append(repo_id)
+        sql += " ORDER BY merge_id"
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._MERGE_COLS, r)) for r in rows]
+
     async def set_merge_state(self, merge_id: str, state: str, *,
                               idem_key: str | None = None) -> dict[str, Any]:
         """更新合并状态；写事件流水（同幂等键重放不重复）。"""

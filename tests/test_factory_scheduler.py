@@ -1512,3 +1512,54 @@ class TestT11FailClosed:
             assert len(await store.events("review_unboundable", i106)) == 1
         finally:
             await tm2.close()
+
+
+# ============================================================
+# T12: 调度器评审事件 head SHA 契约（合并控制器合格性重读依赖）
+# ============================================================
+
+class TestT12SchedulerHeadContract:
+    """review_passed 事件 result 携带 head_sha 前缀——T12 合并控制器
+    据此核对评审 verdict 与合并时 head SHA 一致。"""
+
+    async def test_review_passed_event_carries_head_sha(self, store, tm, catalog, tmp_dir):
+        i125 = await _make_ready_issue(store, gh_no=125)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/505", "number": 505}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks19.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i125)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            assert (await store.get_issue(i125))["state"] == "REVIEWING"
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(review_task, "completed",
+                                             result=REVIEW_PASS_TEXT)
+            evs = await store.events("review_passed", i125)
+            assert evs, "评审通过应写 review_passed 事件"
+            assert evs[-1]["result"].startswith(
+                "head_sha=" + REVIEWER_SHA + ";"), evs[-1]["result"]
+        finally:
+            await tm2.close()
