@@ -6,7 +6,7 @@
 - factory_issue    issue 状态机；每次迁移写事件流水
 - factory_worktree worktree 台账（path 唯一）
 - factory_merge    合并台账（(repo, pr_number, head_sha) 唯一）
-- factory_event    事件流水（幂等键 + ts + 前后状态，可回放可审计）
+- factory_event    事件流水（幂等键 + ts + 前后状态 + 结果/重试时间，可回放可审计）
 - factory_lease    资源租约（仅持租者可释放/续期；超时可抢）
 
 issue 状态机（交接文档 §6.3）：
@@ -23,6 +23,7 @@ DONE → CLEANUP_ELIGIBLE → CLEANED
 - 幂等键是去重第一手段：同键重复写不产生重复行/重复事件。
 - 每次状态迁移必须写事件流水；PAUSED 在 prior_state 保留现场，恢复时仅可回到该现场态。
 - 租约：仅持租者可释放/续期；超时可被抢占；(repo, base) 串行合并锁依赖它。
+- CAS：状态迁移与台账更新带 WHERE 旧状态守本，并发失败抛 IllegalTransition / ConcurrentModificationError（原子状态转换）。
 """
 from __future__ import annotations
 
@@ -69,6 +70,9 @@ ISSUE_TERMINAL_STATES: frozenset[str] = frozenset(
 
 class IllegalTransition(Exception):
     """非法 issue 状态迁移（from → to 不在 §6.3 合法集合内）。"""
+
+class ConcurrentModificationError(RuntimeError):
+    """CAS 被拒：行状态已被并发写入改变（worktree/合并台账）。"""
 
 
 _SCHEMA = """
@@ -131,6 +135,8 @@ CREATE TABLE IF NOT EXISTS factory_event(
     object_id TEXT NOT NULL,
     from_state TEXT,
     to_state TEXT NOT NULL,
+    result TEXT,
+    retry_at TEXT,
     idem_key TEXT,
     ts TEXT NOT NULL
 );
@@ -165,6 +171,13 @@ class FactoryStore:
         self._db = await aiosqlite.connect(self._db_path)
         await self._db.executescript(_SCHEMA)
         await self._db.commit()
+        # 轻量迁移：旧库补齐 factory_event 的 result / retry_at 列（幂等）
+        async with self._db.execute("PRAGMA table_info(factory_event)") as cur:
+            cols = {r[1] for r in await cur.fetchall()}
+        for col in ("result", "retry_at"):
+            if col not in cols:
+                await self._db.execute(f"ALTER TABLE factory_event ADD COLUMN {col} TEXT")
+                await self._db.commit()
 
     async def close(self) -> None:
         if self._db is not None:
@@ -291,18 +304,32 @@ class FactoryStore:
                 got = await self.get_request(row[0])
                 assert got is not None
                 return got
-        request_id = "FRQ-" + uuid.uuid4().hex[:12]
-        ts = _now()
-        await self.db.execute(
-            "INSERT INTO factory_request("
-            "request_id, repo_id, kind, spec_ref, idem_key, state, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,'created',?,?)",
-            (request_id, repo_id, kind, spec_ref, idem_key, ts, ts),
-        )
-        await self.db.commit()
-        got = await self.get_request(request_id)
-        assert got is not None
-        return got
+        try:
+            request_id = "FRQ-" + uuid.uuid4().hex[:12]
+            ts = _now()
+            await self.db.execute(
+                "INSERT INTO factory_request("
+                "request_id, repo_id, kind, spec_ref, idem_key, state, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,'created',?,?)",
+                (request_id, repo_id, kind, spec_ref, idem_key, ts, ts),
+            )
+            await self.db.commit()
+            got = await self.get_request(request_id)
+            assert got is not None
+            return got
+        except aiosqlite.IntegrityError:
+            # 幂等竞态：并发写入已创建同键行，直接返回既有行
+            assert idem_key is not None
+            async with self.db.execute(
+                "SELECT request_id FROM factory_request "
+                "WHERE repo_id=? AND idem_key=?",
+                (repo_id, idem_key),
+            ) as cur2:
+                row2 = await cur2.fetchone()
+            assert row2 is not None
+            got = await self.get_request(row2[0])
+            assert got is not None
+            return got
 
     async def get_request(self, request_id: str) -> dict[str, Any] | None:
         async with self.db.execute(
@@ -332,19 +359,32 @@ class FactoryStore:
             got = await self.get_issue(row[0])
             assert got is not None
             return got
-        issue_id = "ISS-" + uuid.uuid4().hex[:12]
-        ts = _now()
-        await self.db.execute(
-            "INSERT INTO factory_issue("
-            "issue_id, repo_id, request_id, gh_issue_number, state, created_at, updated_at) "
-            "VALUES(?,?,?,?, 'PLANNING', ?, ?)",
-            (issue_id, repo_id, request_id, gh_issue_number, ts, ts),
-        )
-        await self._insert_event("issue", issue_id, None, "PLANNING", idem_key)
-        await self.db.commit()
-        got = await self.get_issue(issue_id)
-        assert got is not None
-        return got
+        try:
+            issue_id = "ISS-" + uuid.uuid4().hex[:12]
+            ts = _now()
+            await self.db.execute(
+                "INSERT INTO factory_issue("
+                "issue_id, repo_id, request_id, gh_issue_number, state, created_at, updated_at) "
+                "VALUES(?,?,?,?, 'PLANNING', ?, ?)",
+                (issue_id, repo_id, request_id, gh_issue_number, ts, ts),
+            )
+            await self._insert_event("issue", issue_id, None, "PLANNING", idem_key)
+            await self.db.commit()
+            got = await self.get_issue(issue_id)
+            assert got is not None
+            return got
+        except aiosqlite.IntegrityError:
+            # 幂等竞态：并发登记已创建该 issue，直接返回既有行
+            async with self.db.execute(
+                "SELECT issue_id FROM factory_issue "
+                "WHERE repo_id=? AND gh_issue_number=?",
+                (repo_id, gh_issue_number),
+            ) as cur2:
+                row2 = await cur2.fetchone()
+            assert row2 is not None
+            got = await self.get_issue(row2[0])
+            assert got is not None
+            return got
 
     async def get_issue(self, issue_id: str) -> dict[str, Any] | None:
         async with self.db.execute(
@@ -378,6 +418,9 @@ class FactoryStore:
 
         同幂等键重复调用是幂等重放：返回当前行，不写重复事件。
         进入 PAUSED 保留现场（prior_state）；离开 PAUSED 仅可回到现场态。
+
+        原子迁移：CAS UPDATE（WHERE 旧状态）+ rowcount 守本，并发失败抛
+        IllegalTransition（事件流水不双写）。
         """
         got = await self.get_issue(issue_id)
         if got is None:
@@ -398,10 +441,18 @@ class FactoryStore:
             prior_state = None
         else:
             prior_state = got["prior_state"]
-        await self.db.execute(
-            "UPDATE factory_issue SET state=?, prior_state=?, updated_at=? WHERE issue_id=?",
-            (to_state, prior_state, _now(), issue_id),
+        cur = await self.db.execute(
+            "UPDATE factory_issue SET state=?, prior_state=?, updated_at=? "
+            "WHERE issue_id=? AND state=?",
+            (to_state, prior_state, _now(), issue_id, from_state),
         )
+        if (cur.rowcount or 0) != 1:
+            # CAS 守本：另一执行者已改变状态，拒绝写入，
+            # 保证事件流水不双写（交接文档 §5：原子状态转换为必需项）
+            raise IllegalTransition(
+                f"concurrent transition on issue {issue_id} "
+                f"(state changed from {from_state})"
+            )
         await self._insert_event("issue", issue_id, from_state, to_state, idem_key)
         await self.db.commit()
         got2 = await self.get_issue(issue_id)
@@ -425,19 +476,31 @@ class FactoryStore:
             got = await self.get_worktree(row[0])
             assert got is not None
             return got
-        worktree_id = "WT-" + uuid.uuid4().hex[:12]
-        ts = _now()
-        await self.db.execute(
-            "INSERT INTO factory_worktree("
-            "worktree_id, issue_id, path, branch, state, created_at, updated_at) "
-            "VALUES(?,?,?,?, 'created', ?, ?)",
-            (worktree_id, issue_id, path, branch, ts, ts),
-        )
-        await self._insert_event("worktree", worktree_id, None, "created", idem_key)
-        await self.db.commit()
-        got = await self.get_worktree(worktree_id)
-        assert got is not None
-        return got
+        try:
+            worktree_id = "WT-" + uuid.uuid4().hex[:12]
+            ts = _now()
+            await self.db.execute(
+                "INSERT INTO factory_worktree("
+                "worktree_id, issue_id, path, branch, state, created_at, updated_at) "
+                "VALUES(?,?,?,?, 'created', ?, ?)",
+                (worktree_id, issue_id, path, branch, ts, ts),
+            )
+            await self._insert_event("worktree", worktree_id, None, "created", idem_key)
+            await self.db.commit()
+            got = await self.get_worktree(worktree_id)
+            assert got is not None
+            return got
+        except aiosqlite.IntegrityError:
+            # 幂等竞态：并发写入已登记该 path，直接返回既有行
+            async with self.db.execute(
+                "SELECT worktree_id FROM factory_worktree WHERE path=?",
+                (path,),
+            ) as cur2:
+                row2 = await cur2.fetchone()
+            assert row2 is not None
+            got = await self.get_worktree(row2[0])
+            assert got is not None
+            return got
 
     async def get_worktree(self, worktree_id: str) -> dict[str, Any] | None:
         async with self.db.execute(
@@ -463,10 +526,16 @@ class FactoryStore:
         assert got is not None
         if idem_key is not None and await self._event_exists("worktree", worktree_id, idem_key):
             return got
-        await self.db.execute(
-            "UPDATE factory_worktree SET state=?, updated_at=? WHERE worktree_id=?",
-            (state, _now(), worktree_id),
+        cur = await self.db.execute(
+            "UPDATE factory_worktree SET state=?, updated_at=? "
+            "WHERE worktree_id=? AND state=?",
+            (state, _now(), worktree_id, got["state"]),
         )
+        if (cur.rowcount or 0) != 1:
+            raise ConcurrentModificationError(
+                f"concurrent worktree update: {worktree_id} "
+                f"(state changed from {got['state']})"
+            )
         await self._insert_event("worktree", worktree_id, got["state"], state, idem_key)
         await self.db.commit()
         got2 = await self.get_worktree(worktree_id)
@@ -492,19 +561,32 @@ class FactoryStore:
             got = await self.get_merge(row[0])
             assert got is not None
             return got
-        merge_id = "MG-" + uuid.uuid4().hex[:12]
-        ts = _now()
-        await self.db.execute(
-            "INSERT INTO factory_merge("
-            "merge_id, repo_id, base_ref, pr_number, head_sha, state, created_at, updated_at) "
-            "VALUES(?,?,?,?,?, 'created', ?, ?)",
-            (merge_id, repo_id, base_ref, pr_number, head_sha, ts, ts),
-        )
-        await self._insert_event("merge", merge_id, None, "created", idem_key)
-        await self.db.commit()
-        got = await self.get_merge(merge_id)
-        assert got is not None
-        return got
+        try:
+            merge_id = "MG-" + uuid.uuid4().hex[:12]
+            ts = _now()
+            await self.db.execute(
+                "INSERT INTO factory_merge("
+                "merge_id, repo_id, base_ref, pr_number, head_sha, state, created_at, updated_at) "
+                "VALUES(?,?,?,?,?, 'created', ?, ?)",
+                (merge_id, repo_id, base_ref, pr_number, head_sha, ts, ts),
+            )
+            await self._insert_event("merge", merge_id, None, "created", idem_key)
+            await self.db.commit()
+            got = await self.get_merge(merge_id)
+            assert got is not None
+            return got
+        except aiosqlite.IntegrityError:
+            # 幂等竞态：并发写入已登记该合并，直接返回既有行
+            async with self.db.execute(
+                "SELECT merge_id FROM factory_merge "
+                "WHERE repo_id=? AND pr_number=? AND head_sha=?",
+                (repo_id, pr_number, head_sha),
+            ) as cur2:
+                row2 = await cur2.fetchone()
+            assert row2 is not None
+            got = await self.get_merge(row2[0])
+            assert got is not None
+            return got
 
     async def get_merge(self, merge_id: str) -> dict[str, Any] | None:
         async with self.db.execute(
@@ -523,10 +605,16 @@ class FactoryStore:
             raise KeyError(f"merge not found: {merge_id}")
         if idem_key is not None and await self._event_exists("merge", merge_id, idem_key):
             return got
-        await self.db.execute(
-            "UPDATE factory_merge SET state=?, updated_at=? WHERE merge_id=?",
-            (state, _now(), merge_id),
+        cur = await self.db.execute(
+            "UPDATE factory_merge SET state=?, updated_at=? "
+            "WHERE merge_id=? AND state=?",
+            (state, _now(), merge_id, got["state"]),
         )
+        if (cur.rowcount or 0) != 1:
+            raise ConcurrentModificationError(
+                f"concurrent merge update: {merge_id} "
+                f"(state changed from {got['state']})"
+            )
         await self._insert_event("merge", merge_id, got["state"], state, idem_key)
         await self.db.commit()
         got2 = await self.get_merge(merge_id)
@@ -535,7 +623,8 @@ class FactoryStore:
 
     # ---------- 事件流水 ----------
     _EVENT_COLS = (
-        "event_id", "kind", "object_id", "from_state", "to_state", "idem_key", "ts",
+        "event_id", "kind", "object_id", "from_state", "to_state", "idem_key",
+        "result", "retry_at", "ts",
     )
 
     async def _event_exists(self, kind: str, object_id: str, idem_key: str) -> bool:
@@ -548,20 +637,31 @@ class FactoryStore:
 
     async def _insert_event(self, kind: str, object_id: str,
                             from_state: str | None, to_state: str,
-                            idem_key: str | None) -> None:
+                            idem_key: str | None, *,
+                            result: str | None = None,
+                            retry_at: str | None = None) -> None:
         await self.db.execute(
-            "INSERT INTO factory_event(kind, object_id, from_state, to_state, idem_key, ts) "
-            "VALUES(?,?,?,?,?,?)",
-            (kind, object_id, from_state, to_state, idem_key, _now()),
+            "INSERT INTO factory_event(kind, object_id, from_state, to_state, "
+            "idem_key, result, retry_at, ts) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (kind, object_id, from_state, to_state, idem_key,
+             result, retry_at, _now()),
         )
 
     async def append_event(self, kind: str, object_id: str,
                            from_state: str | None, to_state: str, *,
-                           idem_key: str | None = None) -> bool:
-        """写事件流水；同幂等键已存在则不重写，返回 False。"""
+                           idem_key: str | None = None,
+                           result: str | None = None,
+                           retry_at: str | None = None) -> bool:
+        """写事件流水；同幂等键已存在则不重写，返回 False。
+
+        result=结果标记（不存密钥）；retry_at=下次重试时间（ISO 字符串，
+        由调度器工单消费）。
+        """
         if idem_key is not None and await self._event_exists(kind, object_id, idem_key):
             return False
-        await self._insert_event(kind, object_id, from_state, to_state, idem_key)
+        await self._insert_event(kind, object_id, from_state, to_state, idem_key,
+                                 result=result, retry_at=retry_at)
         await self.db.commit()
         return True
 
@@ -589,6 +689,8 @@ class FactoryStore:
                   OR factory_lease.expires_at <= ?""",
             (resource, holder, now + ttl_seconds, now),
         )
+        # SQLite rowcount 语义：DO UPDATE ... WHERE 分支无操作（他人持租且未过期）报 0；
+        # 新获取 / 自续期 / 抢占过期租约实际写入，报 >= 1。
         await self.db.commit()
         return (cur.rowcount or 0) >= 1
 

@@ -9,9 +9,6 @@ tests/tmp_workspace/
 
 # local_dots 构建/运行产物
 *.egg-info/
-tests/tmp_workspace/
-data/
-workspace/
 
 # Cloudflare tunnel client binary (ticket 09, deferred)
 /cloudflared.exe

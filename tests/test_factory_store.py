@@ -1,8 +1,9 @@
-"""工单 05 Factory Store 测试：6 表状态层 + 租约 + 幂等 + issue 状态机 + 功能开关。
+"""工单 05 Factory Store 测试：7 表状态层 + 租约 + 幂等 + issue 状态机 + 功能开关。
 
 接缝：FactoryStore 公共 async API（TDD 预约定接缝，不测内部实现）。
 按项目约定禁用 tmp_path / tempfile.mkdtemp（WinError 5 中毒），
 使用 tests/tmp_workspace/factory_store/ 下真实 SQLite 库（gitignore）。
+全部测试共享同一 factory.db，必须串行执行（不支持 pytest-xdist 并行）。
 """
 from __future__ import annotations
 
@@ -12,7 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from app.factory.store import FactoryStore, IllegalTransition
+from app.factory.store import (
+    ConcurrentModificationError,
+    FactoryStore,
+    IllegalTransition,
+)
 
 REPO = "newkicar/local-dots-factory-test"
 BASE = Path(__file__).parent / "tmp_workspace" / "factory_store"
@@ -219,3 +224,38 @@ async def test_event_append_idempotent_and_ordered(store):
     assert len(ev) == 1
     assert ev[0]["from_state"] == "A" and ev[0]["to_state"] == "B"
     assert ev[0]["ts"]
+
+
+# 9. 原子迁移（CAS）与事件 result/retry 字段
+
+async def test_transition_issue_atomic_under_concurrent_writers(store):
+    i = await _new_issue(store)
+    s2 = FactoryStore(BASE / "factory.db")
+    await s2.init()
+    results: list[tuple[str, str, str | None]] = []
+
+    async def go(target: str, s: FactoryStore) -> None:
+        try:
+            row = await s.transition_issue(
+                i["issue_id"], target, idem_key=f"cc:{target}")
+            results.append(("ok", target, row["state"]))
+        except (IllegalTransition, ConcurrentModificationError):
+            results.append(("fail", target, None))
+
+    await asyncio.gather(go("BLOCKED", store), go("PAUSED", s2))
+    await s2.close()
+    ok = [r for r in results if r[0] == "ok"]
+    assert len(ok) == 1, results
+    assert (await store.get_issue(i["issue_id"]))["state"] == ok[0][2]
+    ev = [e for e in await store.events("issue", i["issue_id"])
+          if e["from_state"] == "PLANNING"]
+    assert len(ev) == 1
+
+
+async def test_event_carry_result_and_retry_fields(store):
+    assert await store.append_event(
+        "request", "i-y", None, "created", idem_key="e:rr",
+        result="ok", retry_at="2026-12-15T00:00:00+00:00") is True
+    ev = await store.events("request", "i-y")
+    assert ev[0]["result"] == "ok"
+    assert ev[0]["retry_at"] == "2026-12-15T00:00:00+00:00"
