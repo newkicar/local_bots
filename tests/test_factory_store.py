@@ -1,0 +1,221 @@
+"""工单 05 Factory Store 测试：6 表状态层 + 租约 + 幂等 + issue 状态机 + 功能开关。
+
+接缝：FactoryStore 公共 async API（TDD 预约定接缝，不测内部实现）。
+按项目约定禁用 tmp_path / tempfile.mkdtemp（WinError 5 中毒），
+使用 tests/tmp_workspace/factory_store/ 下真实 SQLite 库（gitignore）。
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+
+from app.factory.store import FactoryStore, IllegalTransition
+
+REPO = "newkicar/local-dots-factory-test"
+BASE = Path(__file__).parent / "tmp_workspace" / "factory_store"
+
+LEGAL_FULL_PATH = [
+    "READY", "CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING", "WAITING_CI",
+    "MERGE_READY", "MERGING", "VERIFYING_BASE", "DONE", "CLEANUP_ELIGIBLE", "CLEANED",
+]
+
+
+@pytest.fixture
+async def store() -> FactoryStore:
+    os.makedirs(BASE, exist_ok=True)
+    db = BASE / "factory.db"
+    if db.exists():
+        db.unlink()
+    s = FactoryStore(db)
+    await s.init()
+    yield s
+    await s.close()
+
+
+async def _project(s: FactoryStore) -> dict:
+    return await s.upsert_project(
+        repo_id=REPO, name="factory-test", default_branch="master",
+        local_clone_path="D:/clone", worktree_root="D:/wt", base_ref="master",
+    )
+
+
+async def _new_issue(s: FactoryStore, gh: int = 42) -> dict:
+    await _project(s)
+    req = await s.create_request(REPO, "batch", spec_ref="spec.md", idem_key=f"req:{gh}")
+    return await s.register_issue(REPO, req["request_id"], gh, idem_key=f"issue:{gh}")
+
+
+# 1. 建库 / 迁移幂等
+
+async def test_init_idempotent(store):
+    await store.init()
+    await store.init()
+    names = await store.table_names()
+    for t in ("factory_project", "factory_request", "factory_issue",
+              "factory_worktree", "factory_merge", "factory_event", "factory_lease"):
+        assert t in names
+
+
+# 2. 项目与功能开关（默认关闭）
+
+async def test_project_upsert_idempotent_and_flags_off_by_default(store):
+    p1 = await _project(store)
+    p2 = await _project(store)
+    assert p1["repo_id"] == p2["repo_id"]
+    rows = await store.list_projects()
+    assert [r["repo_id"] for r in rows] == [REPO]
+    assert await store.is_factory_enabled(REPO) is False
+    assert await store.is_factory_enabled("other/repo") is False
+
+
+async def test_set_feature_flags(store):
+    await _project(store)
+    await store.set_feature_flags(REPO, enabled=True)
+    assert await store.is_factory_enabled(REPO) is True
+    flags = await store.get_feature_flags(REPO)
+    assert flags["enabled"] is True
+    assert flags["auto_merge"] is False
+
+
+# 3. 请求 / issue 幂等去重
+
+async def test_create_request_idempotent_by_key(store):
+    await _project(store)
+    r1 = await store.create_request(REPO, "batch", idem_key="req:1")
+    r2 = await store.create_request(REPO, "batch", idem_key="req:1")
+    assert r1["request_id"] == r2["request_id"]
+
+
+async def test_register_issue_dedup_by_repo_and_number(store):
+    i1 = await _new_issue(store, gh=42)
+    i2 = await _new_issue(store, gh=42)
+    assert i1["issue_id"] == i2["issue_id"]
+    assert (await store.get_issue(i1["issue_id"]))["gh_issue_number"] == 42
+
+
+# 4. issue 状态机
+
+async def test_issue_legal_full_path_with_event_log(store):
+    i = await _new_issue(store)
+    for st in LEGAL_FULL_PATH:
+        row = await store.transition_issue(i["issue_id"], st, idem_key=f"t:{st}")
+        assert row["state"] == st
+    ev = await store.events("issue", i["issue_id"])
+    pairs = [(e["from_state"], e["to_state"]) for e in ev]
+    expect_from = [None, "PLANNING"] + LEGAL_FULL_PATH[:-1]
+    expect_to = ["PLANNING"] + LEGAL_FULL_PATH
+    assert pairs == list(zip(expect_from, expect_to))
+
+
+async def test_issue_illegal_transitions_raise(store):
+    i = await _new_issue(store)
+    await store.transition_issue(i["issue_id"], "READY", idem_key="x1")
+    with pytest.raises(IllegalTransition):
+        await store.transition_issue(i["issue_id"], "DONE", idem_key="x2")
+    with pytest.raises(IllegalTransition):
+        await store.transition_issue(i["issue_id"], "PLANNING", idem_key="x3")
+
+
+async def test_blocked_reachable_from_nonterminal_and_terminal(store):
+    i = await _new_issue(store)
+    await store.transition_issue(i["issue_id"], "BLOCKED", idem_key="b1")
+    assert (await store.get_issue(i["issue_id"]))["state"] == "BLOCKED"
+    with pytest.raises(IllegalTransition):
+        await store.transition_issue(i["issue_id"], "READY", idem_key="b2")
+
+
+async def test_integration_failed_is_terminal(store):
+    i = await _new_issue(store)
+    for st in ("READY", "CLAIMED", "DEVELOPING", "PR_OPEN", "WAITING_CI",
+               "MERGE_READY", "MERGING", "VERIFYING_BASE"):
+        await store.transition_issue(i["issue_id"], st, idem_key=f"f:{st}")
+    await store.transition_issue(i["issue_id"], "INTEGRATION_FAILED", idem_key="f:if")
+    with pytest.raises(IllegalTransition):
+        await store.transition_issue(i["issue_id"], "DONE", idem_key="f:done")
+
+
+async def test_pause_preserves_scene_and_resumes(store):
+    i = await _new_issue(store)
+    for st in ("READY", "CLAIMED", "DEVELOPING"):
+        await store.transition_issue(i["issue_id"], st, idem_key=f"p:{st}")
+    await store.transition_issue(i["issue_id"], "PAUSED", idem_key="p:pause")
+    assert (await store.get_issue(i["issue_id"]))["prior_state"] == "DEVELOPING"
+    await store.transition_issue(i["issue_id"], "DEVELOPING", idem_key="p:resume")
+    assert (await store.get_issue(i["issue_id"]))["state"] == "DEVELOPING"
+    await store.transition_issue(i["issue_id"], "PAUSED", idem_key="p:pause2")
+    with pytest.raises(IllegalTransition):
+        await store.transition_issue(i["issue_id"], "DONE", idem_key="p:bad")
+
+
+# 5. 迁移幂等键去重（事件流水不产生重复行）
+
+async def test_transition_same_idem_key_no_duplicate_event(store):
+    i = await _new_issue(store)
+    await store.transition_issue(i["issue_id"], "READY", idem_key="c1")
+    row1 = await store.transition_issue(i["issue_id"], "CLAIMED", idem_key="c2")
+    row2 = await store.transition_issue(i["issue_id"], "CLAIMED", idem_key="c2")
+    assert row1["state"] == row2["state"] == "CLAIMED"
+    ev = await store.events("issue", i["issue_id"])
+    assert sum(1 for e in ev if e["idem_key"] == "c2") == 1
+
+
+# 6. 租约（lease）
+
+async def test_lease_only_holder_can_release(store):
+    assert await store.acquire_lease("worktree:D:/wt/1", "run-a", 60) is True
+    assert await store.acquire_lease("worktree:D:/wt/1", "run-b", 60) is False
+    assert await store.release_lease("worktree:D:/wt/1", "run-b") is False
+    assert await store.acquire_lease("worktree:D:/wt/1", "run-b", 60) is False
+    assert await store.release_lease("worktree:D:/wt/1", "run-a") is True
+    assert await store.acquire_lease("worktree:D:/wt/1", "run-b", 60) is True
+    assert await store.lease_holder("worktree:D:/wt/1") == "run-b"
+
+
+async def test_lease_timeout_stealable(store):
+    assert await store.acquire_lease("merge:repo:master", "a", 0.02) is True
+    await asyncio.sleep(0.06)
+    assert await store.acquire_lease("merge:repo:master", "b", 60) is True
+    assert await store.lease_holder("merge:repo:master") == "b"
+
+
+async def test_lease_reacquire_same_holder_extends(store):
+    assert await store.acquire_lease("worktree:X", "a", 0.02) is True
+    await asyncio.sleep(0.06)
+    assert await store.acquire_lease("worktree:X", "a", 3600) is True
+    assert await store.acquire_lease("worktree:X", "b", 3600) is False
+
+
+# 7. worktree / 合并台账
+
+async def test_record_worktree_dedup_and_state_event(store):
+    i = await _new_issue(store)
+    w1 = await store.record_worktree(i["issue_id"], "D:/wt/i42", "factory/batch/42", idem_key="w:42")
+    w2 = await store.record_worktree(i["issue_id"], "D:/wt/i42", "factory/batch/42", idem_key="w:42")
+    assert w1["worktree_id"] == w2["worktree_id"]
+    await store.set_worktree_state(i["issue_id"], "D:/wt/i42", "active", idem_key="ws:42")
+    ev = await store.events("worktree", w1["worktree_id"])
+    assert [e["to_state"] for e in ev] == ["created", "active"]
+
+
+async def test_record_merge_dedup_and_state_event(store):
+    await _project(store)
+    m1 = await store.record_merge(REPO, "master", 3, "abc123", idem_key="m:3")
+    m2 = await store.record_merge(REPO, "master", 3, "abc123", idem_key="m:3")
+    assert m1["merge_id"] == m2["merge_id"]
+    await store.set_merge_state(m1["merge_id"], "MERGED", idem_key="ms:3")
+    ev = await store.events("merge", m1["merge_id"])
+    assert ev and ev[-1]["to_state"] == "MERGED"
+
+
+# 8. 事件流水（可回放 / 可审计）
+
+async def test_event_append_idempotent_and_ordered(store):
+    assert await store.append_event("issue", "i-x", "A", "B", idem_key="e1") is True
+    assert await store.append_event("issue", "i-x", "A", "B", idem_key="e1") is False
+    ev = await store.events("issue", "i-x")
+    assert len(ev) == 1
+    assert ev[0]["from_state"] == "A" and ev[0]["to_state"] == "B"
+    assert ev[0]["ts"]

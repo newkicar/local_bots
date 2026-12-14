@@ -1,0 +1,611 @@
+"""Factory 状态层：独立 SQLite 库（aiosqlite），工厂全部状态的事实来源。
+
+七张表：
+- factory_project  仓库注册 + 功能开关（默认关闭：关闭时不发生任何派发/合并行为）
+- factory_request  批次请求（幂等键去重）
+- factory_issue    issue 状态机；每次迁移写事件流水
+- factory_worktree worktree 台账（path 唯一）
+- factory_merge    合并台账（(repo, pr_number, head_sha) 唯一）
+- factory_event    事件流水（幂等键 + ts + 前后状态，可回放可审计）
+- factory_lease    资源租约（仅持租者可释放/续期；超时可抢）
+
+issue 状态机（交接文档 §6.3）：
+PLANNING → WAITING_DEPENDENCY / READY
+READY → CLAIMED → DEVELOPING → PR_OPEN → REVIEWING / WAITING_CI
+REVIEWING / WAITING_CI → NEEDS_FIX → DEVELOPING
+WAITING_CI → MERGE_READY → NEEDS_REBASE → WAITING_CI
+MERGE_READY → MERGING → VERIFYING_BASE → DONE
+任意非终态 → BLOCKED / PAUSED / CANCELLED（保留现场）
+VERIFYING_BASE 失败 → INTEGRATION_FAILED（终态：分支熔断，禁止继续合并）
+DONE → CLEANUP_ELIGIBLE → CLEANED
+
+纪律：
+- 幂等键是去重第一手段：同键重复写不产生重复行/重复事件。
+- 每次状态迁移必须写事件流水；PAUSED 在 prior_state 保留现场，恢复时仅可回到该现场态。
+- 租约：仅持租者可释放/续期；超时可被抢占；(repo, base) 串行合并锁依赖它。
+"""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False}
+
+# §6.3 合法迁移集合。PAUSED 额外 +1：可回到 prior_state 记录的现场态。
+_ISSUE_TRANSITIONS: dict[str, frozenset[str]] = {
+    "PLANNING": frozenset({"WAITING_DEPENDENCY", "READY", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "WAITING_DEPENDENCY": frozenset({"READY", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "READY": frozenset({"CLAIMED", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "CLAIMED": frozenset({"DEVELOPING", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "DEVELOPING": frozenset({"PR_OPEN", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "PR_OPEN": frozenset({"REVIEWING", "WAITING_CI", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "REVIEWING": frozenset({"WAITING_CI", "NEEDS_FIX", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "WAITING_CI": frozenset({"NEEDS_FIX", "MERGE_READY", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "NEEDS_FIX": frozenset({"DEVELOPING", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "MERGE_READY": frozenset({"MERGING", "NEEDS_REBASE", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "NEEDS_REBASE": frozenset({"WAITING_CI", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "MERGING": frozenset({"VERIFYING_BASE", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "VERIFYING_BASE": frozenset({"DONE", "INTEGRATION_FAILED", "BLOCKED", "PAUSED", "CANCELLED"}),
+    "DONE": frozenset({"CLEANUP_ELIGIBLE"}),
+    "CLEANUP_ELIGIBLE": frozenset({"CLEANED"}),
+    "PAUSED": frozenset({"BLOCKED", "CANCELLED"}),
+    "BLOCKED": frozenset(),
+    "CANCELLED": frozenset(),
+    "INTEGRATION_FAILED": frozenset(),
+    "CLEANED": frozenset(),
+}
+
+# 终态：不再允许任何迁出（PAUSED 保留现场不算终态，可恢复/取消/阻塞）
+ISSUE_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"BLOCKED", "CANCELLED", "INTEGRATION_FAILED", "CLEANED"}
+)
+
+
+class IllegalTransition(Exception):
+    """非法 issue 状态迁移（from → to 不在 §6.3 合法集合内）。"""
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS factory_project(
+    repo_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    default_branch TEXT NOT NULL,
+    local_clone_path TEXT NOT NULL,
+    worktree_root TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    feature_flags TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS factory_request(
+    request_id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    spec_ref TEXT,
+    idem_key TEXT,
+    state TEXT NOT NULL DEFAULT 'created',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(repo_id, idem_key)
+);
+CREATE TABLE IF NOT EXISTS factory_issue(
+    issue_id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    request_id TEXT,
+    gh_issue_number INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'PLANNING',
+    prior_state TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(repo_id, gh_issue_number)
+);
+CREATE TABLE IF NOT EXISTS factory_worktree(
+    worktree_id TEXT PRIMARY KEY,
+    issue_id TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    branch TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'created',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS factory_merge(
+    merge_id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'created',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(repo_id, pr_number, head_sha)
+);
+CREATE TABLE IF NOT EXISTS factory_event(
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    idem_key TEXT,
+    ts TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_event_idem
+    ON factory_event(kind, object_id, idem_key);
+CREATE INDEX IF NOT EXISTS idx_factory_event_kind
+    ON factory_event(kind, object_id, event_id);
+CREATE TABLE IF NOT EXISTS factory_lease(
+    resource TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
+"""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class FactoryStore:
+    """工厂状态层：全部状态在此库；事件流水可回放、可审计。"""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._db_path = str(db_path)
+        self._db: aiosqlite.Connection | None = None
+
+    # ---------- 生命周期 ----------
+    async def init(self) -> None:
+        """建库建表；幂等（重复执行无副作用）。"""
+        if self._db is not None:
+            return
+        self._db = await aiosqlite.connect(self._db_path)
+        await self._db.executescript(_SCHEMA)
+        await self._db.commit()
+
+    async def close(self) -> None:
+        if self._db is not None:
+            await self._db.close()
+            self._db = None
+
+    @property
+    def db(self) -> aiosqlite.Connection:
+        if self._db is None:
+            raise RuntimeError("FactoryStore 尚未 init()")
+        return self._db
+
+    async def table_names(self) -> list[str]:
+        async with self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'factory%' "
+            "ORDER BY name"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [r[0] for r in rows]
+
+    # ---------- 项目与功能开关 ----------
+    _PROJECT_COLS = (
+        "repo_id", "name", "default_branch", "local_clone_path",
+        "worktree_root", "base_ref", "feature_flags", "created_at", "updated_at",
+    )
+
+    async def upsert_project(self, repo_id: str, *, name: str, default_branch: str,
+                             local_clone_path: str, worktree_root: str,
+                             base_ref: str) -> dict[str, Any]:
+        ts = _now()
+        flags_json = json.dumps(DEFAULT_FLAGS, sort_keys=True)
+        await self.db.execute(
+            """INSERT INTO factory_project(
+                   repo_id, name, default_branch, local_clone_path,
+                   worktree_root, base_ref, feature_flags, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(repo_id) DO UPDATE SET
+                   name=excluded.name,
+                   default_branch=excluded.default_branch,
+                   local_clone_path=excluded.local_clone_path,
+                   worktree_root=excluded.worktree_root,
+                   base_ref=excluded.base_ref,
+                   updated_at=excluded.updated_at""",
+            (repo_id, name, default_branch, local_clone_path,
+             worktree_root, base_ref, flags_json, ts, ts),
+        )
+        await self.db.commit()
+        row = await self.get_project(repo_id)
+        assert row is not None
+        return row
+
+    async def get_project(self, repo_id: str) -> dict[str, Any] | None:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._PROJECT_COLS)} "
+            "FROM factory_project WHERE repo_id=?",
+            (repo_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        d = dict(zip(self._PROJECT_COLS, row))
+        d["feature_flags"] = json.loads(d["feature_flags"] or "{}")
+        return d
+
+    async def list_projects(self) -> list[dict[str, Any]]:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._PROJECT_COLS)} FROM factory_project ORDER BY repo_id"
+        ) as cur:
+            rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(zip(self._PROJECT_COLS, row))
+            d["feature_flags"] = json.loads(d["feature_flags"] or "{}")
+            out.append(d)
+        return out
+
+    async def get_feature_flags(self, repo_id: str) -> dict[str, Any]:
+        """未注册的仓库返回默认关闭的开关。"""
+        p = await self.get_project(repo_id)
+        if p is None:
+            return dict(DEFAULT_FLAGS)
+        merged = dict(DEFAULT_FLAGS)
+        merged.update(p["feature_flags"])
+        return merged
+
+    async def set_feature_flags(self, repo_id: str, *, enabled: bool | None = None,
+                                auto_merge: bool | None = None) -> dict[str, Any]:
+        p = await self.get_project(repo_id)
+        if p is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        flags = dict(DEFAULT_FLAGS)
+        flags.update(p["feature_flags"])
+        if enabled is not None:
+            flags["enabled"] = enabled
+        if auto_merge is not None:
+            flags["auto_merge"] = auto_merge
+        await self.db.execute(
+            "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
+            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+        )
+        await self.db.commit()
+        return flags
+
+    async def is_factory_enabled(self, repo_id: str) -> bool:
+        """功能开关：关闭时工厂对该仓库不发生任何派发/合并行为。"""
+        return (await self.get_feature_flags(repo_id))["enabled"] is True
+
+    # ---------- 请求（幂等键去重） ----------
+    _REQUEST_COLS = (
+        "request_id", "repo_id", "kind", "spec_ref", "idem_key",
+        "state", "created_at", "updated_at",
+    )
+
+    async def create_request(self, repo_id: str, kind: str, *,
+                             spec_ref: str | None = None,
+                             idem_key: str | None = None) -> dict[str, Any]:
+        if idem_key is not None:
+            async with self.db.execute(
+                "SELECT request_id FROM factory_request WHERE repo_id=? AND idem_key=?",
+                (repo_id, idem_key),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                got = await self.get_request(row[0])
+                assert got is not None
+                return got
+        request_id = "FRQ-" + uuid.uuid4().hex[:12]
+        ts = _now()
+        await self.db.execute(
+            "INSERT INTO factory_request("
+            "request_id, repo_id, kind, spec_ref, idem_key, state, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,'created',?,?)",
+            (request_id, repo_id, kind, spec_ref, idem_key, ts, ts),
+        )
+        await self.db.commit()
+        got = await self.get_request(request_id)
+        assert got is not None
+        return got
+
+    async def get_request(self, request_id: str) -> dict[str, Any] | None:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._REQUEST_COLS)} "
+            "FROM factory_request WHERE request_id=?",
+            (request_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._REQUEST_COLS, row)) if row else None
+
+    # ---------- issue 状态机 ----------
+    _ISSUE_COLS = (
+        "issue_id", "repo_id", "request_id", "gh_issue_number",
+        "state", "prior_state", "created_at", "updated_at",
+    )
+
+    async def register_issue(self, repo_id: str, request_id: str | None,
+                             gh_issue_number: int, *,
+                             idem_key: str | None = None) -> dict[str, Any]:
+        """登记 issue（repo+gh 号唯一去重）；首次登记写 None→PLANNING 事件。"""
+        async with self.db.execute(
+            "SELECT issue_id FROM factory_issue WHERE repo_id=? AND gh_issue_number=?",
+            (repo_id, gh_issue_number),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            got = await self.get_issue(row[0])
+            assert got is not None
+            return got
+        issue_id = "ISS-" + uuid.uuid4().hex[:12]
+        ts = _now()
+        await self.db.execute(
+            "INSERT INTO factory_issue("
+            "issue_id, repo_id, request_id, gh_issue_number, state, created_at, updated_at) "
+            "VALUES(?,?,?,?, 'PLANNING', ?, ?)",
+            (issue_id, repo_id, request_id, gh_issue_number, ts, ts),
+        )
+        await self._insert_event("issue", issue_id, None, "PLANNING", idem_key)
+        await self.db.commit()
+        got = await self.get_issue(issue_id)
+        assert got is not None
+        return got
+
+    async def get_issue(self, issue_id: str) -> dict[str, Any] | None:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._ISSUE_COLS)} "
+            "FROM factory_issue WHERE issue_id=?",
+            (issue_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._ISSUE_COLS, row)) if row else None
+
+    async def list_issues(self, repo_id: str | None = None, *,
+                           state: str | None = None) -> list[dict[str, Any]]:
+        sql = (
+            f"SELECT {', '.join(self._ISSUE_COLS)} FROM factory_issue"
+            + (" WHERE repo_id=?" if repo_id is not None else "")
+            + (" AND state=?" if state is not None else "")
+            + " ORDER BY gh_issue_number"
+        )
+        params: list[Any] = []
+        if repo_id is not None:
+            params.append(repo_id)
+        if state is not None:
+            params.append(state)
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._ISSUE_COLS, r)) for r in rows]
+
+    async def transition_issue(self, issue_id: str, to_state: str, *,
+                               idem_key: str | None = None) -> dict[str, Any]:
+        """迁移 issue 状态；非法迁移抛 IllegalTransition。
+
+        同幂等键重复调用是幂等重放：返回当前行，不写重复事件。
+        进入 PAUSED 保留现场（prior_state）；离开 PAUSED 仅可回到现场态。
+        """
+        got = await self.get_issue(issue_id)
+        if got is None:
+            raise KeyError(f"issue not found: {issue_id}")
+        if idem_key is not None and await self._event_exists("issue", issue_id, idem_key):
+            return got
+        from_state = got["state"]
+        allowed = set(_ISSUE_TRANSITIONS.get(from_state, frozenset()))
+        if from_state == "PAUSED" and got["prior_state"] is not None:
+            allowed.add(got["prior_state"])
+        if to_state not in allowed:
+            raise IllegalTransition(
+                f"illegal transition {from_state} -> {to_state} (issue {issue_id})"
+            )
+        if to_state == "PAUSED":
+            prior_state: str | None = from_state
+        elif from_state == "PAUSED":
+            prior_state = None
+        else:
+            prior_state = got["prior_state"]
+        await self.db.execute(
+            "UPDATE factory_issue SET state=?, prior_state=?, updated_at=? WHERE issue_id=?",
+            (to_state, prior_state, _now(), issue_id),
+        )
+        await self._insert_event("issue", issue_id, from_state, to_state, idem_key)
+        await self.db.commit()
+        got2 = await self.get_issue(issue_id)
+        assert got2 is not None
+        return got2
+
+    # ---------- worktree 台账 ----------
+    _WORKTREE_COLS = (
+        "worktree_id", "issue_id", "path", "branch", "state",
+        "created_at", "updated_at",
+    )
+
+    async def record_worktree(self, issue_id: str, path: str, branch: str, *,
+                              idem_key: str | None = None) -> dict[str, Any]:
+        """登记 worktree（path 唯一去重）；首次登记写 created 事件。"""
+        async with self.db.execute(
+            "SELECT worktree_id FROM factory_worktree WHERE path=?", (path,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            got = await self.get_worktree(row[0])
+            assert got is not None
+            return got
+        worktree_id = "WT-" + uuid.uuid4().hex[:12]
+        ts = _now()
+        await self.db.execute(
+            "INSERT INTO factory_worktree("
+            "worktree_id, issue_id, path, branch, state, created_at, updated_at) "
+            "VALUES(?,?,?,?, 'created', ?, ?)",
+            (worktree_id, issue_id, path, branch, ts, ts),
+        )
+        await self._insert_event("worktree", worktree_id, None, "created", idem_key)
+        await self.db.commit()
+        got = await self.get_worktree(worktree_id)
+        assert got is not None
+        return got
+
+    async def get_worktree(self, worktree_id: str) -> dict[str, Any] | None:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._WORKTREE_COLS)} "
+            "FROM factory_worktree WHERE worktree_id=?",
+            (worktree_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._WORKTREE_COLS, row)) if row else None
+
+    async def set_worktree_state(self, issue_id: str, path: str, state: str, *,
+                                 idem_key: str | None = None) -> dict[str, Any]:
+        """更新 worktree 状态（issue+path 定位）；写事件流水。"""
+        async with self.db.execute(
+            "SELECT worktree_id FROM factory_worktree WHERE issue_id=? AND path=?",
+            (issue_id, path),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            raise KeyError(f"worktree not found: {issue_id} / {path}")
+        worktree_id = row[0]
+        got = await self.get_worktree(worktree_id)
+        assert got is not None
+        if idem_key is not None and await self._event_exists("worktree", worktree_id, idem_key):
+            return got
+        await self.db.execute(
+            "UPDATE factory_worktree SET state=?, updated_at=? WHERE worktree_id=?",
+            (state, _now(), worktree_id),
+        )
+        await self._insert_event("worktree", worktree_id, got["state"], state, idem_key)
+        await self.db.commit()
+        got2 = await self.get_worktree(worktree_id)
+        assert got2 is not None
+        return got2
+
+    # ---------- 合并台账 ----------
+    _MERGE_COLS = (
+        "merge_id", "repo_id", "base_ref", "pr_number", "head_sha",
+        "state", "created_at", "updated_at",
+    )
+
+    async def record_merge(self, repo_id: str, base_ref: str, pr_number: int,
+                           head_sha: str, *, idem_key: str | None = None) -> dict[str, Any]:
+        """登记合并（repo+pr+head_sha 唯一去重）；首次登记写 created 事件。"""
+        async with self.db.execute(
+            "SELECT merge_id FROM factory_merge "
+            "WHERE repo_id=? AND pr_number=? AND head_sha=?",
+            (repo_id, pr_number, head_sha),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            got = await self.get_merge(row[0])
+            assert got is not None
+            return got
+        merge_id = "MG-" + uuid.uuid4().hex[:12]
+        ts = _now()
+        await self.db.execute(
+            "INSERT INTO factory_merge("
+            "merge_id, repo_id, base_ref, pr_number, head_sha, state, created_at, updated_at) "
+            "VALUES(?,?,?,?,?, 'created', ?, ?)",
+            (merge_id, repo_id, base_ref, pr_number, head_sha, ts, ts),
+        )
+        await self._insert_event("merge", merge_id, None, "created", idem_key)
+        await self.db.commit()
+        got = await self.get_merge(merge_id)
+        assert got is not None
+        return got
+
+    async def get_merge(self, merge_id: str) -> dict[str, Any] | None:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._MERGE_COLS)} "
+            "FROM factory_merge WHERE merge_id=?",
+            (merge_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._MERGE_COLS, row)) if row else None
+
+    async def set_merge_state(self, merge_id: str, state: str, *,
+                              idem_key: str | None = None) -> dict[str, Any]:
+        """更新合并状态；写事件流水（同幂等键重放不重复）。"""
+        got = await self.get_merge(merge_id)
+        if got is None:
+            raise KeyError(f"merge not found: {merge_id}")
+        if idem_key is not None and await self._event_exists("merge", merge_id, idem_key):
+            return got
+        await self.db.execute(
+            "UPDATE factory_merge SET state=?, updated_at=? WHERE merge_id=?",
+            (state, _now(), merge_id),
+        )
+        await self._insert_event("merge", merge_id, got["state"], state, idem_key)
+        await self.db.commit()
+        got2 = await self.get_merge(merge_id)
+        assert got2 is not None
+        return got2
+
+    # ---------- 事件流水 ----------
+    _EVENT_COLS = (
+        "event_id", "kind", "object_id", "from_state", "to_state", "idem_key", "ts",
+    )
+
+    async def _event_exists(self, kind: str, object_id: str, idem_key: str) -> bool:
+        async with self.db.execute(
+            "SELECT 1 FROM factory_event "
+            "WHERE kind=? AND object_id=? AND idem_key=? LIMIT 1",
+            (kind, object_id, idem_key),
+        ) as cur:
+            return (await cur.fetchone()) is not None
+
+    async def _insert_event(self, kind: str, object_id: str,
+                            from_state: str | None, to_state: str,
+                            idem_key: str | None) -> None:
+        await self.db.execute(
+            "INSERT INTO factory_event(kind, object_id, from_state, to_state, idem_key, ts) "
+            "VALUES(?,?,?,?,?,?)",
+            (kind, object_id, from_state, to_state, idem_key, _now()),
+        )
+
+    async def append_event(self, kind: str, object_id: str,
+                           from_state: str | None, to_state: str, *,
+                           idem_key: str | None = None) -> bool:
+        """写事件流水；同幂等键已存在则不重写，返回 False。"""
+        if idem_key is not None and await self._event_exists(kind, object_id, idem_key):
+            return False
+        await self._insert_event(kind, object_id, from_state, to_state, idem_key)
+        await self.db.commit()
+        return True
+
+    async def events(self, kind: str, object_id: str) -> list[dict[str, Any]]:
+        """按写入顺序回放事件流水（审计）。"""
+        async with self.db.execute(
+            f"SELECT {', '.join(self._EVENT_COLS)} "
+            "FROM factory_event WHERE kind=? AND object_id=? ORDER BY event_id",
+            (kind, object_id),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._EVENT_COLS, r)) for r in rows]
+
+    # ---------- 租约（lease） ----------
+    async def acquire_lease(self, resource: str, holder: str,
+                            ttl_seconds: float) -> bool:
+        """获取/续期租约：无租约则创建；本持租者续期；过期租约可抢占；否则拒绝。"""
+        now = time.time()
+        cur = await self.db.execute(
+            """INSERT INTO factory_lease(resource, holder, expires_at) VALUES(?,?,?)
+               ON CONFLICT(resource) DO UPDATE SET
+                   holder=excluded.holder,
+                   expires_at=excluded.expires_at
+               WHERE factory_lease.holder = excluded.holder
+                  OR factory_lease.expires_at <= ?""",
+            (resource, holder, now + ttl_seconds, now),
+        )
+        await self.db.commit()
+        return (cur.rowcount or 0) >= 1
+
+    async def release_lease(self, resource: str, holder: str) -> bool:
+        """仅持租者可释放自己的租约。"""
+        cur = await self.db.execute(
+            "DELETE FROM factory_lease WHERE resource=? AND holder=?",
+            (resource, holder),
+        )
+        await self.db.commit()
+        return (cur.rowcount or 0) >= 1
+
+    async def lease_holder(self, resource: str) -> str | None:
+        """当前有效租约的持有者；无租约或已过期返回 None。"""
+        async with self.db.execute(
+            "SELECT holder FROM factory_lease WHERE resource=? AND expires_at > ?",
+            (resource, time.time()),
+        ) as cur:
+            row = await cur.fetchone()
+        return row[0] if row else None
