@@ -428,7 +428,16 @@ class FactoryScheduler:
             idem_key=f"pr-opened:{issue_id}",
             result=f"pr={pr['url']};number={pr['number']}")
         # T11：PR head 稳定后自动派发独立评审任务
-        review = await self._dispatch_review(issue_id, task_id, pr["number"])
+        try:
+            review = await self._dispatch_review(issue_id, task_id, pr["number"])
+        except GhError as exc:
+            await self._store.append_event(
+                "review_dispatch_read_failed", issue_id, "PR_OPEN", "PR_OPEN",
+                idem_key=(f"review-dispatch-read-failed:{issue_id}"
+                         f":{pr['number']}"),
+                result=redact_secrets(str(exc))[-120:])
+            review = {"review_task_id": None,
+                     "reason": "PR head 读取失败，评审未派发"}
         return {"finished": True, "issue_id": issue_id, "task_id": task_id,
                 "pr_url": pr["url"], "pr_number": pr["number"],
                 "review_task_id": review["review_task_id"]}
@@ -470,6 +479,10 @@ class FactoryScheduler:
             cur = await self._store.get_issue(issue_id)
             if cur is None or cur["state"] != "REVIEWING":
                 state = cur["state"] if cur else "missing"
+                await self._store.append_event(
+                    "review_dispatch_skipped", issue_id, state, state,
+                    idem_key=f"review-skip:{issue_id}:{pr_number}",
+                    result=f"issue state={state}，评审派发跳过")
                 return {"review_task_id": None,
                         "reason": f"issue state={state}，评审派发跳过"}
         branch = f"factory/issue-{gh_no}"
@@ -537,8 +550,12 @@ class FactoryScheduler:
                 result=(f"verdict_invalid={verdict is None};"
                        f"verdict_head={verdict['head_sha'] if verdict else '-'};"
                        f"current_head={current_head}"))
-            await self._dispatch_review(issue_id, ctx["dev_task"],
-                                       ctx["pr_number"])
+            re_review = await self._dispatch_review(
+                issue_id, ctx["dev_task"], ctx["pr_number"])
+            if re_review.get("review_task_id") is None:
+                return {"finished": False, "issue_id": issue_id,
+                        "reason": "verdict 无效或 head 已移动，"
+                                  "重评未派发（head 不可读）"}
             return {"finished": False, "issue_id": issue_id,
                     "reason": "verdict 无效或 head 已移动，已派发重评"}
         to_state = "WAITING_CI" if verdict["verdict"] == "pass" else "NEEDS_FIX"

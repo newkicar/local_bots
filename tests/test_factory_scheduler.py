@@ -1071,7 +1071,7 @@ class TestT11ReviewerIdentity:
 class TestT11HeadShaBinding:
     """验收框 1：head 移动后旧 verdict 作废，必须重评。"""
 
-    async def test_head_moved_invalidates_old_verdict(self, store, tm, catalog, tmp_dir):
+    async def test_matching_head_pass_verdict_advances(self, store, tm, catalog, tmp_dir):
         i97 = await _make_ready_issue(store, gh_no=97)
         gh = FakeGh()
         gh.pr_results = [{"url": "https://github.com/x/y/pull/503", "number": 503}]
@@ -1383,5 +1383,132 @@ class TestT11DispatchViaExistingTaskManager:
             # 开发任务与评审任务 ID 不同
             assert review_task != dev_task
             assert await tm2.get_task(dev_task) is not None
+        finally:
+            await tm2.close()
+
+
+class TestT11FailClosed:
+    """T11 评审 fail-closed 分支：任务失败 / PR 缺失 / head 不可读（双轴评审补测）。"""
+
+    async def test_review_task_failed_blocks_issue(self, store, tm, catalog, tmp_dir):
+        i104 = await _make_ready_issue(store, gh_no=104)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/506", "number": 506}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks16.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i104)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None, "评审任务未派发"
+
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(
+                review_task, "failed", error="评审者进程异常退出")
+            got = await store.get_issue(i104)
+            assert got["state"] == "BLOCKED", (
+                f"评审任务失败后 issue 应 BLOCKED，实际 {got['state']}")
+            assert len(await store.events("review_task_failed", i104)) == 1
+        finally:
+            await tm2.close()
+
+    async def test_pr_missing_blocks_issue(self, store, tm, catalog, tmp_dir):
+        i105 = await _make_ready_issue(store, gh_no=105)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/507", "number": 507}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks17.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i105)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None, "评审任务未派发"
+
+            # 模拟 PR 缺失：verdict 复读时 head 不可读
+            gh.pr_head_sha = None
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(
+                review_task, "completed", result=REVIEW_PASS_TEXT)
+            got = await store.get_issue(i105)
+            assert got["state"] == "BLOCKED", (
+                f"PR 缺失时 issue 应 BLOCKED（不放行），实际 {got['state']}")
+            assert len(await store.events("pr_missing", i105)) == 1
+        finally:
+            await tm2.close()
+
+    async def test_head_unreadable_review_not_dispatched(self, store, tm, catalog, tmp_dir):
+        i106 = await _make_ready_issue(store, gh_no=106)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/508", "number": 508}]
+        gh.pr_head_sha = None  # PR head 始终不可读
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks18.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i106)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            got = await store.get_issue(i106)
+            assert got["state"] == "PR_OPEN", (
+                f"head 不可读时评审不派发，issue 应留 PR_OPEN，实际 {got['state']}")
+            assert sched._review_tasks.get(dev_task) is None
+            assert len(await store.events("review_unboundable", i106)) == 1
         finally:
             await tm2.close()
