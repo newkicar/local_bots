@@ -542,6 +542,16 @@ class FactoryStore:
         assert got2 is not None
         return got2
 
+    async def list_worktrees(self, issue_id: str) -> list[dict[str, Any]]:
+        """列出某 issue 的 worktree 台账（对账/接管/审计；不写新事件）。"""
+        async with self.db.execute(
+            f"SELECT {', '.join(self._WORKTREE_COLS)} "
+            "FROM factory_worktree WHERE issue_id=? ORDER BY worktree_id",
+            (issue_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._WORKTREE_COLS, r)) for r in rows]
+
     # ---------- 合并台账 ----------
     _MERGE_COLS = (
         "merge_id", "repo_id", "base_ref", "pr_number", "head_sha",
