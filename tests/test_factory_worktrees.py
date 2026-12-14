@@ -78,7 +78,7 @@ class FakeGitRunner:
 def test_canonicalize_case_fold_and_dots():
     a = canonicalize_windows_path(r"C:\Wt\..\.\\WT\w1")
     b = canonicalize_windows_path(r"c:\wt\w1")
-    assert a == b and (a == b) is True
+    assert a == b
     assert a.endswith(r"\wt\w1")
 
 
@@ -111,10 +111,6 @@ async def store():
     await st.close()
 
 
-@pytest.fixture
-def mgr(store):
-    return WorktreeManager(store, FakeGitRunner())
-
 
 async def test_create_happy_path(fake, store):
     fake.queues = {"worktree list": [GitResult(True, 0, _list_result([]), "")]}
@@ -128,6 +124,8 @@ async def test_create_happy_path(fake, store):
     ev = await store.events("worktree", rec["worktree_id"])
     assert [e["to_state"] for e in ev] == ["created", "ready"]
     assert await store.lease_holder(f"wt:{ISSUE}") is None
+    lists = [c for c in fake.calls if c[2:4] == ("worktree", "list")]
+    assert lists == [("-C", CLONE, "worktree", "list", "--porcelain")]
 
 
 # ---------- S3 并发双开 ----------
@@ -147,6 +145,8 @@ async def test_concurrent_create_single_winner(store):
     assert len(busy) == 1
     adds = [c for c in fake.calls if c[2:4] == ("worktree", "add")]
     assert len(adds) == 1
+    lists = [c for c in fake.calls if c[2:4] == ("worktree", "list")]
+    assert lists and all(lst == ("-C", CLONE, "worktree", "list", "--porcelain") for lst in lists)
 
 
 # ---------- S4 幂等接管 ----------
@@ -189,6 +189,8 @@ async def test_create_add_failure_cleanup(fake, store):
     assert "--force" not in rem
     assert ("worktree", "prune") in seq
     assert ("branch", "-D") in seq
+    branch_rm = next(c for c in fake.calls if c[2:4] == ("branch", "-D"))
+    assert branch_rm == ("-C", CLONE, "branch", "-D", BRANCH)
     assert await store.list_worktrees(ISSUE) == []
     ev = await store.events("worktree", ISSUE)
     tail = ev[-1]
@@ -271,9 +273,17 @@ async def test_prune_idempotent(fake, store):
     }
     m = WorktreeManager(store, fake)
     r1 = await m.prune(CLONE, [ISSUE])
+    ev_rows = {r["path"]: r["worktree_id"] for r in await store.list_worktrees(ISSUE)}
+    ev_before = 0
+    for wid in ev_rows.values():
+        ev_before += len(await store.events("worktree", wid))
     r2 = await m.prune(CLONE, [ISSUE])
+    ev_after = 0
+    for wid in ev_rows.values():
+        ev_after += len(await store.events("worktree", wid))
     assert r1 == {"pruned": 1}
     assert r2 == {"pruned": 0}
+    assert ev_after == ev_before  # 二次幂等 prune：零状态写
     rows = {r["path"]: r["state"] for r in await store.list_worktrees(ISSUE)}
     assert rows[gone] == "pruned"
     assert rows[kept] == "running"

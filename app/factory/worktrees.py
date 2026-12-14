@@ -134,7 +134,7 @@ class WorktreeManager:
     # ---------- 内部 ----------
 
     async def _git_facts(self, clone_path: str) -> dict[str, dict[str, Any]]:
-        r = await self._runner.run(["-C", clone_path, "worktree", "list"])
+        r = await self._runner.run(["-C", clone_path, "worktree", "list", "--porcelain"])
         if not r.ok:
             raise WorktreeError(f"git worktree list failed: {self._tail(r)}")
         return parse_worktree_list(r.stdout)
@@ -154,6 +154,18 @@ class WorktreeManager:
             if rec["path"] == cp and cp in facts:
                 return rec
         return None
+
+    async def _reload(self, worktree_id: str) -> dict[str, Any]:
+        """从 store 重读记录；丢失即显式报错（不静默返回 None）。"""
+        got = await self._store.get_worktree(worktree_id)
+        if got is None:
+            raise WorktreeError(f"worktree record {worktree_id} vanished from store")
+        return got
+
+    async def _raise_busy(self, resource: str, issue_id: str) -> None:
+        holder = await self._store.lease_holder(resource)
+        raise WorktreeBusyError(
+            f"worktree lease for {issue_id} held by {holder!r}")
 
     async def _mark_drifted(self, rec: dict[str, Any], idem_key: str) -> None:
         try:
@@ -185,9 +197,7 @@ class WorktreeManager:
             takeover = await self._find_takeover(issue_id, cp, facts)
             if takeover is not None:
                 return takeover
-            holder = await self._store.lease_holder(resource)
-            raise WorktreeBusyError(
-                f"worktree lease for {issue_id} held by {holder!r}")
+            await self._raise_busy(resource, issue_id)
         try:
             active = await self._active_records(issue_id)
             facts = await self._git_facts(clone_path)
@@ -254,9 +264,7 @@ class WorktreeManager:
         cp = canonicalize_windows_path(path)
         resource = f"wt:{issue_id}"
         if not await self._store.acquire_lease(resource, self._holder, self._lease_ttl):
-            raise WorktreeBusyError(
-                f"worktree lease for {issue_id} held by "
-                f"{await self._store.lease_holder(resource)!r}")
+            await self._raise_busy(resource, issue_id)
         try:
             rec = next((r for r in await self._active_records(issue_id)
                         if r["path"] == cp), None)
@@ -266,9 +274,7 @@ class WorktreeManager:
             if r.ok:
                 await self._store.set_worktree_state(
                     issue_id, cp, "removed", idem_key=f"wt-remove:{issue_id}")
-                got = await self._store.get_worktree(rec["worktree_id"])
-                assert got is not None
-                return got
+                return await self._reload(rec["worktree_id"])
             tail = self._tail(r)
             retry_at = datetime.fromtimestamp(
                 time.time() + retry_seconds, tz=UTC).isoformat()
