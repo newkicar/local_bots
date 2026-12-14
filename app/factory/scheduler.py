@@ -12,9 +12,12 @@ finish_dev_task（push → 一 issue 一 PR → PR_OPEN）；任务 failed /
 push 或 PR 失败 → BLOCKED。所有状态迁移 CAS + 事件幂等键；重启后
 _recover_task_issue 从 task_created 事件流水回填 task→issue 映射
 （正式核对留 T15）。
+T10 滚动并发 ≤ rolling_limit（默认 2）：任务终态后 poll 自动补位 +
+容量门（工厂在飞额度只数工厂 issue，独立于平台 Dispatcher 任务池上限）。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -58,6 +61,9 @@ CHECK_ORDER = ("state", "flag", "dependencies", "base_ci")
 #: task_created 事件 result 字段中的 task_id（T + 12 位小写 hex，与 TaskManager 生成格式一致）
 _TASK_CREATED_RESULT = re.compile(r"task_id=(T[0-9a-f]{12})")
 
+#: T10 滚动并发：在飞状态集合（容量只数工厂 issue，不数 Dispatcher 任务池）
+_INFLIGHT_STATES = ("CLAIMED", "DEVELOPING")
+
 #: 依赖解析回调（DependencyGate.unresolved；None = 未接，deps 检查直接放行）
 DependencyCheck = Callable[[str, int], Awaitable[list[int]]]
 
@@ -90,7 +96,8 @@ class FactoryScheduler:
     def __init__(self, store: FactoryStore, gateway: GitHubGateway,
                  worktrees: WorktreeManager, task_manager: TaskManager, *,
                  git_runner: GitRunner | None = None, agent_id: str = CAPTAIN_AGENT_ID,
-                 dependency_check: DependencyCheck | None = None) -> None:
+                 dependency_check: DependencyCheck | None = None,
+                 rolling_limit: int = 2) -> None:
         self._store = store
         self._gateway = gateway
         self._worktrees = worktrees
@@ -99,6 +106,8 @@ class FactoryScheduler:
         self._agent_id = agent_id
         self._dependency_check = dependency_check
         self._task_issue: dict[str, str] = {}
+        self._rolling_limit = max(1, int(rolling_limit))
+        self._poll_lock = asyncio.Lock()
 
     # ---------- 就绪判定 ----------
 
@@ -161,8 +170,32 @@ class FactoryScheduler:
 
     # ---------- 派发 ----------
 
+    async def _rolling_gate(self, issue_id: str) -> dict[str, Any] | None:
+        """T10 容量门：在飞 ≥ 上限 → 记 dispatch_refused 记账事件并返回拒绝结果；None=放行。"""
+        inflight = await self.inflight_count()
+        if inflight < self._rolling_limit:
+            return None
+        cur = await self._store.get_issue(issue_id)
+        cur_state = cur["state"] if cur else "missing"
+        reason = (f"rolling limit {self._rolling_limit} reached "
+                  f"(in-flight={inflight})")
+        await self._store.append_event(
+            "dispatch_refused", issue_id, cur_state, cur_state,
+            idem_key=f"dispatch-refused:{issue_id}:rolling-limit",
+            result=reason)
+        return {"dispatched": False, "issue_id": issue_id, "reason": reason}
+
     async def dispatch(self, issue_id: str) -> dict[str, Any]:
-        """非 ready 仅记 dispatch_refused 记账事件（from/to=当前态，不迁移）；ready 走 认领→worktree→Codex 任务→DEVELOPING。"""
+        """公开派发入口：滚动并发锁下串行，委托 _dispatch_locked。"""
+        async with self._poll_lock:
+            return await self._dispatch_locked(issue_id)
+
+    async def _dispatch_locked(self, issue_id: str) -> dict[str, Any]:
+        """容量门先于 ready 判定；非 ready 仅记 dispatch_refused 记账事件（不迁移）；
+        ready 走 认领→worktree→Codex 任务→DEVELOPING。"""
+        gated = await self._rolling_gate(issue_id)
+        if gated is not None:
+            return gated
         ev = await self.evaluate_readiness(issue_id)
         if not ev["ready"]:
             first_fail = next(
@@ -231,6 +264,40 @@ class FactoryScheduler:
         self._task_issue[task_id] = issue_id
         return {"dispatched": True, "issue_id": issue_id, "task_id": task_id,
                 "run_id": run_id, "branch": branch, "worktree_path": rec["path"]}
+
+    # ---------- 滚动并发（T10） ----------
+
+    async def inflight_count(self) -> int:
+        """在飞工厂 issue 数（CLAIMED + DEVELOPING），与 Dispatcher 任务池独立。
+
+        显式 for 循环（不用 sum + 含 await 的生成器表达式）：后者会被 CPython
+        编译为 async 生成器表达式，sum() 无法同步迭代而报
+        'async_generator' object is not iterable。
+        """
+        total = 0
+        for st in _INFLIGHT_STATES:
+            total += len(await self._store.list_issues(state=st))
+        return total
+
+    async def poll(self) -> list[dict[str, Any]]:
+        """稳定顺序扫描 + 容量门补位派发（唯一自动补位入口）。
+
+        按 enabled 仓库 × READY issue（gh_issue_number 升序）扫描；任务终态
+        （on_task_state）后调用，工厂任务结束释放额度即补位下一个。
+        """
+        async with self._poll_lock:
+            results: list[dict[str, Any]] = []
+            for project in await self._store.list_projects():
+                repo_id = project["repo_id"]
+                if not await self._store.is_factory_enabled(repo_id):
+                    continue
+                for issue in await self._store.list_issues(
+                        repo_id, state="READY"):
+                    r = await self._dispatch_locked(issue["issue_id"])
+                    results.append(r)
+                    if not r["dispatched"] and "rolling limit" in r.get("reason", ""):
+                        break
+            return results
 
     # ---------- 收尾（一 issue 一 PR） ----------
 
@@ -325,6 +392,8 @@ class FactoryScheduler:
             else:
                 await self.on_task_failed(issue_id, task_id,
                                           event.get("error", ""))
+            # T10：终态释放额度 → 自动补位（持锁期无再入：嵌套 notify 均为非终态早退）
+            await self.poll()
         except Exception:
             logger.exception("factory 调度器处理任务状态失败 task_id=%s", task_id)
 

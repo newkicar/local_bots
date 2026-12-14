@@ -259,3 +259,13 @@ async def test_event_carry_result_and_retry_fields(store):
     ev = await store.events("request", "i-y")
     assert ev[0]["result"] == "ok"
     assert ev[0]["retry_at"] == "2026-12-15T00:00:00+00:00"
+
+# T10 回归：state-only 查询（repo_id=None）必须生成合法 SQL（WHERE 不能缺）
+async def test_list_issues_state_only_filter(store):
+    await _new_issue(store, 42)
+    i43 = await _new_issue(store, 43)
+    await store.transition_issue(i43["issue_id"], "READY")
+    planning = await store.list_issues(state="PLANNING")
+    ready = await store.list_issues(state="READY")
+    assert [i["gh_issue_number"] for i in planning] == [42]
+    assert [i["gh_issue_number"] for i in ready] == [43]

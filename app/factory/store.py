@@ -404,17 +404,19 @@ class FactoryStore:
 
     async def list_issues(self, repo_id: str | None = None, *,
                            state: str | None = None) -> list[dict[str, Any]]:
-        sql = (
-            f"SELECT {', '.join(self._ISSUE_COLS)} FROM factory_issue"
-            + (" WHERE repo_id=?" if repo_id is not None else "")
-            + (" AND state=?" if state is not None else "")
-            + " ORDER BY gh_issue_number"
-        )
+        clauses: list[str] = []
         params: list[Any] = []
         if repo_id is not None:
+            clauses.append("repo_id=?")
             params.append(repo_id)
         if state is not None:
+            clauses.append("state=?")
             params.append(state)
+        sql = (
+            f"SELECT {', '.join(self._ISSUE_COLS)} FROM factory_issue"
+            + ((" WHERE " + " AND ".join(clauses)) if clauses else "")
+            + " ORDER BY gh_issue_number"
+        )
         async with self.db.execute(sql, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [dict(zip(self._ISSUE_COLS, r)) for r in rows]

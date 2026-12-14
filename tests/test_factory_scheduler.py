@@ -10,8 +10,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -19,12 +21,14 @@ from typing import Any
 import pytest
 
 from app.agents.catalog import AgentCatalog
+from app.dispatcher import Dispatcher
 from app.factory.dependency import DependencyGate
 from app.factory.github import GhResult, GitHubGateway
 from app.factory.scheduler import FactoryScheduler, ensure_captain_identity
 from app.factory.store import FactoryStore
 from app.factory.worktrees import GitResult, WorktreeManager
 from app.task_manager import TaskManager
+from tests.fakes import FakeEngine
 
 REPO = "newkicar/local-dots-factory-test"
 CLONE = r"C:\clones\test"
@@ -727,3 +731,248 @@ class TestT09DagValidation:
 
         result = await sched.dispatch(i6["issue_id"])
         assert result["dispatched"] is True
+# ============================================================
+# T10: 滚动并发 ≤2（poll 补位 + 容量门 + 稳定顺序）
+# ============================================================
+
+
+def _gh_prs(count: int) -> FakeGh:
+    """pr create 队列逐条返回不同编号的 FakeGh。"""
+    gh = FakeGh()
+    gh.pr_results = [
+        {"url": f"https://github.com/x/y/pull/{3000 + i}", "number": 3000 + i}
+        for i in range(count)
+    ]
+    return gh
+
+
+class TestT10RollingConcurrency:
+
+    async def test_rolling_limit_two_and_backfill(self, store, catalog, tmp_dir):
+        """框 1：滚动 ≤2——第 3 个 READY issue 只有在前两者之一结束后才启动。"""
+        i1 = await _make_ready_issue(store, gh_no=1)
+        i2 = await _make_ready_issue(store, gh_no=2)
+        i3 = await _make_ready_issue(store, gh_no=3)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict[str, Any]) -> None:
+            sched = holder.get("sched")
+            if sched is not None:
+                await sched.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks4.db", notify=_notify)
+        await tm2.open()
+        try:
+            gh = _gh_prs(5)
+            gw = GitHubGateway(runner=gh)
+            git = FakeGit()
+            wtm = WorktreeManager(store, git)
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+
+            res = await sched.poll()
+            dispatched = [r["issue_id"] for r in res if r["dispatched"]]
+            assert dispatched == [i1, i2]
+            assert (await store.get_issue(i3))["state"] == "READY"
+            evs = await store.events("dispatch_refused", i3)
+            assert evs and "rolling limit" in evs[-1]["result"]
+
+            task1 = res[0]["task_id"]
+            assert await tm2.transition_task(task1, "running")
+            assert await tm2.transition_task(task1, "completed")
+            # task1 completed → on_task_state → poll 自动补位
+            assert (await store.get_issue(i1))["state"] == "PR_OPEN"
+            assert (await store.get_issue(i2))["state"] == "DEVELOPING"
+            assert (await store.get_issue(i3))["state"] == "DEVELOPING"
+        finally:
+            await tm2.close()
+
+    async def _record_dispatch_sequence(self, tmp_dir, suffix: str) -> list[int]:
+        """全新 DB：gh 4..7 READY → poll → 完 4 补位 → 完 5 补位；
+        记录 issue 进入 DEVELOPING 的首现顺序。"""
+        store2 = FactoryStore(tmp_dir / f"t10b_{suffix}.db")
+        await store2.init()
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict[str, Any]) -> None:
+            sched = holder.get("sched")
+            if sched is not None:
+                await sched.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / f"t10b_{suffix}.tasks.db", notify=_notify)
+        await tm2.open()
+        try:
+            i4 = await _make_ready_issue(store2, gh_no=4)
+            i5 = await _make_ready_issue(store2, gh_no=5)
+            i6 = await _make_ready_issue(store2, gh_no=6)
+            i7 = await _make_ready_issue(store2, gh_no=7)
+            gh = _gh_prs(4)
+            gw = GitHubGateway(runner=gh)
+            git = FakeGit()
+            wtm = WorktreeManager(store2, git)
+            sched = _scheduler(store2, gw, wtm, tm2, git)
+            holder["sched"] = sched
+
+            by_no = {i4: 4, i5: 5, i6: 6, i7: 7}
+            res = await sched.poll()
+            tasks: dict[int, str] = {}
+            seq: list[int] = []
+            for r in res:
+                if r["dispatched"]:
+                    no = by_no[r["issue_id"]]
+                    seq.append(no)
+                    tasks[no] = r["task_id"]
+            assert seq == [4, 5]
+
+            assert await tm2.transition_task(tasks[4], "running")
+            assert await tm2.transition_task(tasks[4], "completed")
+            assert (await store2.get_issue(i6))["state"] == "DEVELOPING"
+            seq.append(6)
+
+            assert await tm2.transition_task(tasks[5], "running")
+            assert await tm2.transition_task(tasks[5], "completed")
+            assert (await store2.get_issue(i7))["state"] == "DEVELOPING"
+            seq.append(7)
+            return seq
+        finally:
+            await tm2.close()
+            await store2.close()
+
+    async def test_stable_dispatch_order_deterministic(self, catalog, tmp_dir):
+        """框 2：同输入 → 同派发顺序（两轮全新 DB 结果必须一致）。"""
+        a = await self._record_dispatch_sequence(tmp_dir, "a")
+        b = await self._record_dispatch_sequence(tmp_dir, "b")
+        assert a == b == [4, 5, 6, 7]
+
+    async def test_normal_tasks_do_not_squeeze_factory_quota(self, store, catalog, tmp_dir):
+        """框 3：普通任务不挤占工厂额度——inflight 只数工厂 issue。"""
+        i1 = await _make_ready_issue(store, gh_no=1)
+        i2 = await _make_ready_issue(store, gh_no=2)
+
+        tm2 = TaskManager(tmp_dir / "tasks5.db")
+        await tm2.open()
+        try:
+            gh = _gh_prs(4)
+            gw = GitHubGateway(runner=gh)
+            git = FakeGit()
+            wtm = WorktreeManager(store, git)
+            sched = _scheduler(store, gw, wtm, tm2, git)
+
+            res = await sched.dispatch(i1)
+            assert res["dispatched"] is True
+
+            for k in range(8):
+                t = await tm2.create_task(instruction=f"普通任务 {k}",
+                                           engine="codex",
+                                           workspace=str(tmp_dir))
+                assert await tm2.transition_task(t["task_id"], "running")
+            assert await sched.inflight_count() == 1
+
+            res2 = await sched.poll()
+            dispatched = [r["issue_id"] for r in res2 if r["dispatched"]]
+            assert dispatched == [i2]
+        finally:
+            await tm2.close()
+
+    async def test_factory_tasks_share_dispatcher_pool(self, store, catalog, tmp_dir):
+        """框 3：工厂任务与普通任务共享 Dispatcher 池，两边额度各自独立计数。"""
+        i1 = await _make_ready_issue(store, gh_no=1)
+        i2 = await _make_ready_issue(store, gh_no=2)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict[str, Any]) -> None:
+            sched = holder.get("sched")
+            if sched is not None:
+                await sched.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks6.db", notify=_notify)
+        await tm2.open()
+        try:
+            gh = _gh_prs(4)
+            gw = GitHubGateway(runner=gh)
+            git = FakeGit()
+            wtm = WorktreeManager(store, git)
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+
+            eng = FakeEngine(delay=0.05)
+            # 全部 10 个任务先入队再启动 Dispatcher：首个 _pump 一次看到全部 10 个，
+            # 避免首个空泵之后的 0.2s 睡眠导致分批取件
+            normal = []
+            for k in range(8):
+                normal.append(
+                    await tm2.create_task(
+                        instruction=f"普通任务 {k}",
+                        engine="codex",
+                        workspace=str(tmp_dir)))
+            res = await sched.poll()
+            dispatched = [r["issue_id"] for r in res if r["dispatched"]]
+            assert dispatched == [i1, i2]
+            all_ids = ([r["task_id"] for r in res if r["dispatched"]]
+                       + [t["task_id"] for t in normal])
+
+            disp = Dispatcher(tm2, {"codex": eng}, max_concurrent=10)
+            disp.start()
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    rows = [await tm2.get_task(t) for t in all_ids]
+                    if all(r["status"] == "completed" for r in rows):
+                        break
+                    await asyncio.sleep(0.05)
+                rows = [await tm2.get_task(t) for t in all_ids]
+                assert [r["status"] for r in rows] == ["completed"] * 10
+                # 共享池语义（确定性断言）：8 普通 + 2 工厂任务全部由同一 Dispatcher
+                # 与单一引擎实例执行，工厂没有独立执行池。引擎 high_water 受机器 DB
+                # 争用的时序扩散影响（引擎启动时刻差可能超过 50ms 窗口），不作断言；
+                # 工厂侧额度独立性由 test_rolling_limit_two_and_backfill 覆盖
+                # （inflight_count 只数工厂 issue，与 Dispatcher 任务池独立）。
+                assert len(eng.executed) == 10
+                assert (await store.get_issue(i1))["state"] == "PR_OPEN"
+                assert (await store.get_issue(i2))["state"] == "PR_OPEN"
+                pr_creates = [c for c in gh.calls
+                              if len(c) > 1 and c[0] == "pr" and c[1] == "create"]
+                assert len(pr_creates) == 2
+            finally:
+                await disp.stop()
+        finally:
+            await tm2.close()
+
+    async def test_rolling_limit_one_configurable(self, store, catalog, tmp_dir):
+        """rolling_limit 可配置：=1 时同一时刻仅 1 个工厂任务在飞。"""
+        i1 = await _make_ready_issue(store, gh_no=1)
+        i2 = await _make_ready_issue(store, gh_no=2)
+        i3 = await _make_ready_issue(store, gh_no=3)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict[str, Any]) -> None:
+            sched = holder.get("sched")
+            if sched is not None:
+                await sched.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks7.db", notify=_notify)
+        await tm2.open()
+        try:
+            gh = _gh_prs(3)
+            gw = GitHubGateway(runner=gh)
+            git = FakeGit()
+            wtm = WorktreeManager(store, git)
+            sched = _scheduler(store, gw, wtm, tm2, git, rolling_limit=1)
+            holder["sched"] = sched
+
+            res = await sched.poll()
+            dispatched = [r["issue_id"] for r in res if r["dispatched"]]
+            assert dispatched == [i1]
+            assert (await store.get_issue(i2))["state"] == "READY"
+
+            task1 = res[0]["task_id"]
+            assert await tm2.transition_task(task1, "running")
+            assert await tm2.transition_task(task1, "completed")
+            assert (await store.get_issue(i1))["state"] == "PR_OPEN"
+            assert (await store.get_issue(i2))["state"] == "DEVELOPING"
+            assert (await store.get_issue(i3))["state"] == "READY"
+        finally:
+            await tm2.close()
