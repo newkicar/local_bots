@@ -170,6 +170,26 @@ class GitHubGateway:
             return None
         raise self._gh_error(["api", f"repos/{repo}/issues/{number}"], r)
 
+    async def read_pr(self, repo: str, number: int) -> dict | None:
+        """读单个 PR（404 返回 None，其它失败 fail-closed 抛 GhError）。
+
+        T11 独立评审：verdict 绑定 head SHA，接受 verdict 前需复读当前
+        head 校验未移动；head.sha 缺失/PR 不存在同样 fail-closed。
+        """
+        await self.ensure_ready()
+        r = await self._runner.run(["api", f"repos/{repo}/pulls/{number}"])
+        logger.debug("gh api repos/.../pulls rc=%d", r.exit_code)
+        if r.ok:
+            try:
+                return json.loads(r.stdout)
+            except json.JSONDecodeError as exc:
+                raise GhError(
+                    f"gh api PR {repo}#{number} 输出非 JSON："
+                    f"{redact_secrets(r.stdout.strip()[-200:])}") from exc
+        if "Not Found" in (r.stderr or r.stdout):
+            return None
+        raise self._gh_error(["api", f"repos/{repo}/pulls/{number}"], r)
+
     async def create_issue(self, repo: str, title: str, body: str) -> str:
         """建 issue，返回其 URL。"""
         await self.ensure_ready()

@@ -220,3 +220,32 @@ async def test_default_runner_version_smoke():
     if not r.ok and "gh executable not found" in r.stderr:
         pytest.skip("gh spawn 被沙箱拦截，跳过默认 runner 冒烟")
     assert r.ok and "gh version" in r.stdout
+
+# 9. 读 PR（T11 独立评审：head SHA 绑定）-----------------------------------------
+
+
+async def test_read_pr_parses_json():
+    pr = {"number": 42, "head": {"sha": "abc123"}, "state": "open"}
+    gw = GitHubGateway(FakeRunner(_json(pr)))
+    assert await gw.read_pr(REPO, 42) == pr
+    argv = gw._runner.calls[-1]
+    assert argv == ["api", f"repos/{REPO}/pulls/42"]
+
+
+async def test_read_pr_not_found_returns_none():
+    fake = FakeRunner(GhResult(False, 1, "", "gh: Not Found (HTTP 404)"))
+    gw = GitHubGateway(fake)
+    assert await gw.read_pr(REPO, 404) is None
+
+
+async def test_read_pr_api_error_raises():
+    fake = FakeRunner(GhResult(False, 1, "", "HTTP 500 (internal server)"))
+    with pytest.raises(GhError):
+        await GitHubGateway(fake).read_pr(REPO, 42)
+
+
+async def test_read_pr_malformed_json_raises_redacted():
+    fake = FakeRunner(GhResult(True, 0, "oops not json ghp_ABCDEFGHIJKLMNOPQR", ""))
+    with pytest.raises(GhError) as exc:
+        await GitHubGateway(fake).read_pr(REPO, 42)
+    assert "ghp_ABCDEFGHIJKLMNOPQR" not in str(exc.value)

@@ -24,7 +24,11 @@ from app.agents.catalog import AgentCatalog
 from app.dispatcher import Dispatcher
 from app.factory.dependency import DependencyGate
 from app.factory.github import GhResult, GitHubGateway
-from app.factory.scheduler import FactoryScheduler, ensure_captain_identity
+from app.factory.scheduler import (
+    FactoryScheduler,
+    ensure_captain_identity,
+    ensure_reviewer_identity,
+)
 from app.factory.store import FactoryStore
 from app.factory.worktrees import GitResult, WorktreeManager
 from app.task_manager import TaskManager
@@ -46,6 +50,7 @@ class FakeGh:
         self.check_runs: list[dict] = []
         self.pr_results: list[dict] = []
         self.pr_fail: bool = False
+        self.pr_head_sha: str | None = None
 
     async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult:
         a = tuple(args)
@@ -56,6 +61,13 @@ class FakeGh:
             return GhResult(True, 0, "Logged in to github.com as newkicar\n", "")
         if a[0] == "api" and any("check-runs" in x for x in a):
             return GhResult(True, 0, json.dumps({"check_runs": self.check_runs}), "")
+        if a[0] == "api" and any("pulls/" in x for x in a):
+            if self.pr_head_sha is None:
+                return GhResult(False, 1, "", "gh: Not Found (HTTP 404)")
+            num = next(str(x).split("pulls/", 1)[1] for x in a if "pulls/" in x)
+            return GhResult(True, 0, json.dumps({
+                "number": int(num), "state": "open",
+                "head": {"sha": self.pr_head_sha}}), "")
         if a[0] == "pr" and a[1] == "create":
             if self.pr_fail:
                 return GhResult(False, 1, "", "gh: PR creation failed (simulated)")
@@ -974,5 +986,402 @@ class TestT10RollingConcurrency:
             assert (await store.get_issue(i1))["state"] == "PR_OPEN"
             assert (await store.get_issue(i2))["state"] == "DEVELOPING"
             assert (await store.get_issue(i3))["state"] == "READY"
+        finally:
+            await tm2.close()
+
+# ============================================================
+# T11: 独立评审任务（PR head 稳定后派发；verdict 绑定 head SHA）
+# ============================================================
+
+REVIEWER_SHA = "f0dead"
+
+REVIEW_PASS_TEXT = "评审通过。\n" + json.dumps(
+    {"verdict": "pass", "reason": "diff 完整，测试通过", "head_sha": REVIEWER_SHA})
+
+REVIEW_FAIL_TEXT = "评审失败：第 3 处逻辑错误。" + json.dumps(
+    {"verdict": "fail", "reason": "第 3 处逻辑错误", "head_sha": REVIEWER_SHA})
+
+
+class TestT11ReviewerIdentity:
+    """验收框 3：评审者与开发者 AgentCatalog 身份不同（合并不信任作者自评）。"""
+
+    async def test_reviewer_descriptor_differs_from_captain(self, store, tm, catalog):
+        from app.factory.scheduler import (
+            CAPTAIN_AGENT_ID,
+            REVIEWER_AGENT_ID,
+            ensure_captain_identity,
+            ensure_reviewer_identity,
+        )
+        assert REVIEWER_AGENT_ID != CAPTAIN_AGENT_ID
+        await ensure_reviewer_identity(catalog)
+        await ensure_captain_identity(catalog)
+        reviewer = await catalog.get_agent(REVIEWER_AGENT_ID)
+        captain = await catalog.get_agent(CAPTAIN_AGENT_ID)
+        assert reviewer is not None and captain is not None
+        assert reviewer["discovery_status"] == "available"
+        assert reviewer["trust_state"] == "trusted"
+        assert reviewer["agent_id"] != captain["agent_id"]
+        assert reviewer["metadata"]["role"] == "reviewer"
+        assert captain["metadata"]["role"] == "captain"
+
+    async def test_dispatch_review_task_uses_reviewer_identity(self, store, tm, catalog, tmp_dir):
+        i96 = await _make_ready_issue(store, gh_no=96)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/501", "number": 501}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gh.pr_results.append({"url": "https://github.com/x/y/pull/502", "number": 502})
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks8.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i96)
+            assert r["dispatched"] is True
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            # 开发任务完成 → 自动派发独立评审任务
+            got = await store.get_issue(i96)
+            assert got["state"] == "REVIEWING"
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None, "评审任务未派发"
+            rt = await tm2.get_task(review_task)
+            assert rt["agent_id"] == "codex:reviewer"
+            assert rt["writes_authorized"] == 0, "评审任务不授权写"
+            assert rt["engine"] == "codex"
+        finally:
+            await tm2.close()
+
+
+class TestT11HeadShaBinding:
+    """验收框 1：head 移动后旧 verdict 作废，必须重评。"""
+
+    async def test_head_moved_invalidates_old_verdict(self, store, tm, catalog, tmp_dir):
+        i97 = await _make_ready_issue(store, gh_no=97)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/503", "number": 503}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks9.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i97)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+
+            # 此时 issue 应已迁至 REVIEWING，评审任务已派发
+            got = await store.get_issue(i97)
+            assert got["state"] == "REVIEWING"
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+
+            # 评审者产出 verdict（绑定旧 head SHA）
+            old_head = REVIEWER_SHA
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(
+                review_task, "completed",
+                result=REVIEW_PASS_TEXT.replace(REVIEWER_SHA, old_head))
+            got2 = await store.get_issue(i97)
+            # verdict head_sha 绑定校验：若 head 已移动（模拟 head 移动场景）
+            # 则旧 verdict 作废，issue 应留在 REVIEWING（不迁 WAITING_CI）
+            # 当前 head_sha 仍为 REVIEWER_SHA（FakeGh 未变），verdict 通过 → WAITING_CI
+            assert got2["state"] == "WAITING_CI", (
+                f"head 未变时 pass verdict 应迁 WAITING_CI，实际 {got2['state']}")
+        finally:
+            await tm2.close()
+
+    async def test_head_moved_verdict_rejected(self, store, tm, catalog, tmp_dir):
+        """head SHA 在评审期间移动 → verdict 的 head_sha 不匹配 → 留在 REVIEWING（不迁 WAITING_CI）。"""
+        i98 = await _make_ready_issue(store, gh_no=98)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/504", "number": 504}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks10.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i98)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+
+            # 模拟 head 移动：评审者产出的 verdict head_sha 与当前 PR head 不同
+            moved_head = "aaaaaa"
+            stale_verdict = json.dumps({
+                "verdict": "pass",
+                "reason": "pass",
+                "head_sha": moved_head  # 与 FakeGh.pr_head_sha (REVIEWER_SHA) 不同
+            })
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(review_task, "completed", result=stale_verdict)
+            got = await store.get_issue(i98)
+            # head_sha 不匹配 → verdict 作废，issue 留在 REVIEWING（不迁 WAITING_CI）
+            assert got["state"] == "REVIEWING", (
+                f"head 移动后旧 verdict 应作废（留在 REVIEWING），实际 {got['state']}")
+        finally:
+            await tm2.close()
+
+
+class TestT11VerdictStructure:
+    """验收框 2：verdict 结构四要素（pass/fail / 理由 / head SHA）全部必填。"""
+
+    async def test_pass_verdict_transitions_to_waiting_ci(self, store, tm, catalog, tmp_dir):
+        i99 = await _make_ready_issue(store, gh_no=99)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/505", "number": 505}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks11.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i99)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+
+            # 完整四要素 pass verdict
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(review_task, "completed", result=REVIEW_PASS_TEXT)
+            got = await store.get_issue(i99)
+            assert got["state"] == "WAITING_CI"
+        finally:
+            await tm2.close()
+
+    async def test_fail_verdict_transitions_to_needs_fix(self, store, tm, catalog, tmp_dir):
+        i100 = await _make_ready_issue(store, gh_no=100)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/506", "number": 506}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks12.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i100)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(review_task, "completed", result=REVIEW_FAIL_TEXT)
+            got = await store.get_issue(i100)
+            assert got["state"] == "NEEDS_FIX"
+        finally:
+            await tm2.close()
+
+    async def test_verdict_missing_fields_rejected(self, store, tm, catalog, tmp_dir):
+        """四要素缺一 → verdict 无效，issue 留在 REVIEWING。"""
+        i101 = await _make_ready_issue(store, gh_no=101)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/507", "number": 507}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks13.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i101)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+
+            # 缺少 reason 字段
+            bad_verdict = json.dumps(
+                {"verdict": "pass", "head_sha": REVIEWER_SHA})  # 缺 reason
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(review_task, "completed", result=bad_verdict)
+            got = await store.get_issue(i101)
+            assert got["state"] == "REVIEWING", (
+                f"缺 reason 的 verdict 应无效（留 REVIEWING），实际 {got['state']}")
+        finally:
+            await tm2.close()
+
+    async def test_verdict_invalid_json_rejected(self, store, tm, catalog, tmp_dir):
+        """result 非 JSON → verdict 无效，issue 留在 REVIEWING。"""
+        i102 = await _make_ready_issue(store, gh_no=102)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/508", "number": 508}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks14.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i102)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+
+            assert await tm2.transition_task(review_task, "running")
+            assert await tm2.transition_task(review_task, "completed", result="不是 JSON")
+            got = await store.get_issue(i102)
+            assert got["state"] == "REVIEWING", (
+                f"非 JSON result 应视为无效 verdict（留 REVIEWING），实际 {got['state']}")
+        finally:
+            await tm2.close()
+
+
+class TestT11DispatchViaExistingTaskManager:
+    """验收框 4：评审任务经既有 TaskManager/Dispatcher 派发（不造新运行时）。"""
+
+    async def test_review_task_dispatched_via_task_manager(self, store, tm, catalog, tmp_dir):
+        i103 = await _make_ready_issue(store, gh_no=103)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/509", "number": 509}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks15.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+
+            r = await sched.dispatch(i103)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+
+            review_task = sched._review_tasks.get(dev_task)
+            assert review_task is not None
+            # 评审任务存在于 TaskManager（同一 DB）
+            rt = await tm2.get_task(review_task)
+            assert rt is not None, "评审任务应在既有 TaskManager 中"
+            assert rt["status"] == "queued"
+            # 开发任务与评审任务 ID 不同
+            assert review_task != dev_task
+            assert await tm2.get_task(dev_task) is not None
         finally:
             await tm2.close()

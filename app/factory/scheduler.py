@@ -18,6 +18,7 @@ T10 滚动并发 ≤ rolling_limit（默认 2）：任务终态后 poll 自动�
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -55,6 +56,26 @@ CAPTAIN_DESCRIPTOR: dict[str, Any] = {
     "source_path": None,
 }
 
+#: T11 内置 Reviewer 身份（与开发者/ Captain 不同身份，合并不信任作者自评）
+REVIEWER_AGENT_ID = "codex:reviewer"
+REVIEWER_DESCRIPTOR: dict[str, Any] = {
+    "agent_id": REVIEWER_AGENT_ID,
+    "engine": "codex",
+    "engine_profile_id": "default",
+    "name": "Codex Reviewer",
+    "description": ("软件工厂独立评审：只读评审 PR 分支 diff，"
+                    "不 push / 不合并 / 不修改；产出结构化 verdict"
+                    "（pass/fail + 理由 + head SHA）"),
+    "source_scope": "builtin",
+    "source_id": "reviewer",
+    "invocation_mode": "direct",
+    "profile_version": "builtin",
+    "profile_hash": "builtin",
+    "capabilities": {},
+    "metadata": {"role": "reviewer"},
+    "source_path": None,
+}
+
 #: 四项就绪检查的顺序（reason 取第一个失败项的 evidence）
 CHECK_ORDER = ("state", "flag", "dependencies", "base_ci")
 
@@ -73,6 +94,11 @@ async def ensure_captain_identity(catalog: Any) -> dict[str, Any]:
     return await catalog.upsert_agent(CAPTAIN_DESCRIPTOR, change_kind="metadata")
 
 
+async def ensure_reviewer_identity(catalog: Any) -> dict[str, Any]:
+    """T11 幂等把内置 Reviewer 登记进 AgentCatalog（builtin → trusted+available）。"""
+    return await catalog.upsert_agent(REVIEWER_DESCRIPTOR, change_kind="metadata")
+
+
 def captain_instruction(*, repo_id: str, gh_issue_number: int,
                         branch: str, worktree_path: str) -> str:
     """Captain 任务的工作单提示词（执行面严格限定在 issue worktree 内）。"""
@@ -84,6 +110,50 @@ def captain_instruction(*, repo_id: str, gh_issue_number: int,
         ("3. 完成后本地 commit：Conventional Commits + 中文描述"
         "（例：feat(factory): T08 单 issue 垂直切片——ready 判定 → 派发 → 独立 PR）。"),
     ])
+
+
+def review_instruction(*, repo_id: str, gh_issue_number: int, pr_number: int,
+                      head_sha: str, branch: str,
+                      worktree_path: str) -> str:
+    """T11 独立评审任务工作单提示词（严格只读，verdict 绑定 head SHA）。"""
+    return "\n".join([
+        (f"独立评审 {repo_id}#{gh_issue_number} 的 PR #{pr_number}"
+        "（软件工厂 Reviewer 工作单）："),
+        (f"1. 在 {worktree_path} 中只读评审分支 {branch} 的 diff："
+        "不写文件、不 push、不合并、不做任何修改。"),
+        f"2. 评审基于当前 head {head_sha}；若 head 移动，结论作废需重评。",
+        ("3. 回复末尾给出一行 JSON verdict（四要素必填）："
+        f'{{"verdict": "pass|fail", "reason": "<非空理由>", '
+        f'"head_sha": "{head_sha}"}}'),
+    ])
+
+
+def parse_verdict(text: str | None) -> dict[str, str] | None:
+    """T11 从评审任务结果文本提取结构化 verdict。
+
+    四要素必填：verdict ∈ {pass, fail}、reason 非空、head_sha 非空；
+    缺任一要素 → None（verdict 无效，fail-closed，issue 留在 REVIEWING）。
+    """
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text[idx:])
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        verdict = obj.get("verdict")
+        reason = obj.get("reason")
+        head = obj.get("head_sha")
+        if (verdict in ("pass", "fail")
+                and isinstance(reason, str) and reason.strip()
+                and isinstance(head, str) and head.strip()):
+            return {"verdict": verdict, "reason": reason, "head_sha": head}
+    return None
 
 
 class SchedulerError(RuntimeError):
@@ -106,6 +176,10 @@ class FactoryScheduler:
         self._agent_id = agent_id
         self._dependency_check = dependency_check
         self._task_issue: dict[str, str] = {}
+        # T11 独立评审：dev_task→review_task 映射 + 评审任务上下文
+        # （评审走既有 TaskManager/Dispatcher，不造新运行时）
+        self._review_tasks: dict[str, str] = {}
+        self._review_context: dict[str, dict[str, Any]] = {}
         self._rolling_limit = max(1, int(rolling_limit))
         self._poll_lock = asyncio.Lock()
 
@@ -353,8 +427,149 @@ class FactoryScheduler:
             "pr_open", issue_id, "PR_OPEN", "PR_OPEN",
             idem_key=f"pr-opened:{issue_id}",
             result=f"pr={pr['url']};number={pr['number']}")
+        # T11：PR head 稳定后自动派发独立评审任务
+        review = await self._dispatch_review(issue_id, task_id, pr["number"])
         return {"finished": True, "issue_id": issue_id, "task_id": task_id,
-                "pr_url": pr["url"], "pr_number": pr["number"]}
+                "pr_url": pr["url"], "pr_number": pr["number"],
+                "review_task_id": review["review_task_id"]}
+
+    # ---------- T11 独立评审 ----------
+
+    async def _dispatch_review(self, issue_id: str, dev_task_id: str,
+                              pr_number: int) -> dict[str, Any]:
+        """T11 PR head 稳定后派发独立评审任务（fail-closed）。
+
+        评审任务走既有 TaskManager/Dispatcher（不造新运行时）：评审者身份与
+        开发者不同、不授权写、verdict 绑定当前 head SHA。head 读不到时不派发、
+        记 review_unboundable 事件（issue 留在 PR_OPEN，合入门 T12 fail-closed）。
+        重复调用（重评）时 issue 已处 REVIEWING，迁移 CAS 被拒属预期路径。
+        """
+        issue = await self._store.get_issue(issue_id)
+        if issue is None:
+            return {"review_task_id": None, "reason": f"issue {issue_id} 不存在"}
+        repo = issue["repo_id"]
+        gh_no = issue["gh_issue_number"]
+        proj = await self._store.get_project(repo)
+        if proj is None:
+            raise SchedulerError(f"project {repo} 未登记")
+        pr = await self._gateway.read_pr(repo, pr_number)
+        head_sha = (pr or {}).get("head", {}).get("sha")
+        if not head_sha:
+            await self._store.append_event(
+                "review_unboundable", issue_id, issue["state"], issue["state"],
+                idem_key=f"review-unboundable:{issue_id}:{pr_number}",
+                result=f"无法读取 PR #{pr_number} head SHA，评审未派发")
+            return {"review_task_id": None,
+                    "reason": "PR head 不可读，评审未派发"}
+
+        from_state = issue["state"]
+        try:
+            await self._store.transition_issue(
+                issue_id, "REVIEWING", idem_key=f"reviewing:{issue_id}")
+        except IllegalTransition:
+            cur = await self._store.get_issue(issue_id)
+            if cur is None or cur["state"] != "REVIEWING":
+                state = cur["state"] if cur else "missing"
+                return {"review_task_id": None,
+                        "reason": f"issue state={state}，评审派发跳过"}
+        branch = f"factory/issue-{gh_no}"
+        worktree = str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
+        task = await self._task_manager.create_task(
+            instruction=review_instruction(
+                repo_id=repo, gh_issue_number=gh_no, pr_number=pr_number,
+                head_sha=head_sha, branch=branch, worktree_path=worktree),
+            engine="codex",
+            workspace=worktree,
+            writes_authorized=False,
+            agent_id=REVIEWER_AGENT_ID,
+        )
+        review_task_id = task["task_id"]
+        self._review_tasks[dev_task_id] = review_task_id
+        self._review_context[review_task_id] = {
+            "issue_id": issue_id, "dev_task": dev_task_id,
+            "pr_number": pr_number, "worktree": worktree, "branch": branch,
+        }
+        await self._store.append_event(
+            "review_task_created", issue_id, from_state, "REVIEWING",
+            idem_key=f"review-created:{issue_id}:{review_task_id}",
+            result=(f"review_task_id={review_task_id};pr_number={pr_number};"
+                    f"head_sha={head_sha}"))
+        return {"review_task_id": review_task_id}
+
+    async def finish_review_task(self, review_task_id: str) -> dict[str, Any] | None:
+        """T11 评审任务 completed：verdict 四要素校验 + head SHA 绑定。
+
+        pass → WAITING_CI；fail → NEEDS_FIX；verdict 无效或 head 已移动 →
+        旧 verdict 作废（issue 留 REVIEWING）并自动重评。
+        """
+        ctx = self._review_context.get(review_task_id)
+        if ctx is None:
+            return None
+        issue_id = ctx["issue_id"]
+        issue = await self._store.get_issue(issue_id)
+        if issue is None or issue["state"] != "REVIEWING":
+            return None
+        task = await self._task_manager.get_task(review_task_id)
+        verdict = parse_verdict((task or {}).get("result"))
+        try:
+            pr = await self._gateway.read_pr(issue["repo_id"], ctx["pr_number"])
+        except GhError as exc:
+            await self._store.append_event(
+                "review_read_failed", issue_id, "REVIEWING", "REVIEWING",
+                idem_key=f"review-read-failed:{issue_id}:{review_task_id}",
+                result=redact_secrets(str(exc))[-120:])
+            return {"finished": False, "issue_id": issue_id,
+                    "reason": "PR 复读失败，verdict 未接受"}
+        current_head = (pr or {}).get("head", {}).get("sha")
+        if not current_head:
+            await self._store.transition_issue(
+                issue_id, "BLOCKED", idem_key=f"pr-missing:{issue_id}")
+            await self._store.append_event(
+                "pr_missing", issue_id, "REVIEWING", "BLOCKED",
+                idem_key=f"pr-missing:{issue_id}",
+                result=f"PR #{ctx['pr_number']} 不存在，评审受阻")
+            return {"finished": False, "issue_id": issue_id,
+                    "reason": "PR 不存在"}
+        if verdict is None or verdict["head_sha"] != current_head:
+            await self._store.append_event(
+                "review_verdict_stale", issue_id, "REVIEWING", "REVIEWING",
+                idem_key=f"review-stale:{issue_id}:{review_task_id}",
+                result=(f"verdict_invalid={verdict is None};"
+                       f"verdict_head={verdict['head_sha'] if verdict else '-'};"
+                       f"current_head={current_head}"))
+            await self._dispatch_review(issue_id, ctx["dev_task"],
+                                       ctx["pr_number"])
+            return {"finished": False, "issue_id": issue_id,
+                    "reason": "verdict 无效或 head 已移动，已派发重评"}
+        to_state = "WAITING_CI" if verdict["verdict"] == "pass" else "NEEDS_FIX"
+        await self._store.transition_issue(
+            issue_id, to_state, idem_key=f"review-{verdict['verdict']}:{issue_id}")
+        await self._store.append_event(
+            "review_passed" if to_state == "WAITING_CI" else "review_failed",
+            issue_id, "REVIEWING", to_state,
+            idem_key=f"review-{verdict['verdict']}:{issue_id}",
+            result=redact_secrets(verdict["reason"])[-120:])
+        return {"finished": True, "issue_id": issue_id,
+                "task_id": review_task_id, "to_state": to_state}
+
+    async def on_review_task_failed(self, review_task_id: str, error: str) -> None:
+        """T11 评审任务失败：REVIEWING → BLOCKED（fail-closed，审计事件）。"""
+        ctx = self._review_context.get(review_task_id)
+        if ctx is None:
+            return
+        issue_id = ctx["issue_id"]
+        issue = await self._store.get_issue(issue_id)
+        if issue is None or issue["state"] != "REVIEWING":
+            return
+        try:
+            await self._store.transition_issue(
+                issue_id, "BLOCKED", idem_key=f"review-task-failed:{issue_id}")
+        except IllegalTransition:
+            return
+        await self._store.append_event(
+            "review_task_failed", issue_id, "REVIEWING", "BLOCKED",
+            idem_key=f"review-task-failed:{issue_id}",
+            result=redact_secrets(error)[-120:])
 
     # ---------- 失败与通知 ----------
 
@@ -379,6 +594,14 @@ class FactoryScheduler:
         try:
             to = event.get("to")
             if to not in ("completed", "failed") or not task_id:
+                return
+            # T11：独立评审任务终态（与开发任务分开路由，评审不释放滚动额度）
+            if task_id in self._review_context:
+                if to == "completed":
+                    await self.finish_review_task(task_id)
+                else:
+                    await self.on_review_task_failed(task_id,
+                                                    event.get("error", ""))
                 return
             issue_id = self._task_issue.get(task_id)
             if issue_id is None:
