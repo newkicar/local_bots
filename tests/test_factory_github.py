@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import shutil
 
 import pytest
 
@@ -71,7 +73,7 @@ async def test_read_issue_parses_json():
 
 
 async def test_read_issue_not_found_returns_none():
-    fake = FakeRunner(GhResult(False, 1, '{"message": "Not Found"}', ""))
+    fake = FakeRunner(GhResult(False, 1, "", "gh: Not Found (HTTP 404)"))
     gw = GitHubGateway(fake)
     assert await gw.read_issue(REPO, 404) is None
 
@@ -80,6 +82,13 @@ async def test_read_issue_api_error_raises():
     fake = FakeRunner(GhResult(False, 1, "", "HTTP 500 (internal server)"))
     with pytest.raises(GhError):
         await GitHubGateway(fake).read_issue(REPO, 42)
+
+
+async def test_read_issue_malformed_json_raises():
+    fake = FakeRunner(GhResult(True, 0, "oops not json ghp_ABCDEFGHIJKLMNOPQR", ""))
+    with pytest.raises(GhError) as exc:
+        await GitHubGateway(fake).read_issue(REPO, 42)
+    assert "ghp_ABCDEFGHIJKLMNOPQR" not in str(exc.value)
 
 
 # 3. 建 issue / 建 PR --------------------------------------------------------------
@@ -137,6 +146,14 @@ async def test_merge_pr_failure_raises_redacted():
     assert "***" in str(exc.value)
 
 
+async def test_merge_failure_logs_are_redacted(caplog):
+    token = "ghp_ABCDEFGHIJKLMNOPQR"
+    fake = FakeRunner(GhResult(False, 1, "", f"merge failed: {token}"))
+    with caplog.at_level(logging.DEBUG, logger="app.factory.github"), pytest.raises(GhError):
+        await GitHubGateway(fake).merge_pr(REPO, 7, head_commit="x")
+    assert token not in caplog.text
+
+
 # 5. 读 checks / 仓库设置 ------------------------------------------------------------
 
 
@@ -144,6 +161,14 @@ async def test_read_checks_returns_runs():
     runs = [{"status": "completed", "conclusion": "success", "name": "ci"}]
     gw = GitHubGateway(FakeRunner(_json({"total_count": 1, "check_runs": runs})))
     assert await gw.read_checks(REPO, "master") == runs
+
+
+async def test_read_checks_multi_page_merge():
+    doc1 = json.dumps({"total_count": 2, "check_runs": [{"name": "a"}]})
+    doc2 = json.dumps({"total_count": 2, "check_runs": [{"name": "b"}]})
+    fake = FakeRunner(GhResult(True, 0, doc1 + "\n" + doc2, ""))
+    runs = await GitHubGateway(fake).read_checks(REPO, "master")
+    assert [r["name"] for r in runs] == ["a", "b"]
 
 
 async def test_read_repo_settings():
@@ -188,8 +213,7 @@ def test_redact_secrets(raw, masked):
 
 
 async def test_default_runner_version_smoke():
-    shutil_gh = pytest.importorskip("shutil")
-    if shutil_gh.which("gh") is None:
+    if shutil.which("gh") is None:
         pytest.skip("gh CLI 缺席，跳过默认 runner 冒烟")
     from app.factory.github import SubprocessGhRunner
     r = await SubprocessGhRunner().run(["--version"])

@@ -7,6 +7,10 @@
 - 日志只输出子命令名与退出码，不输出任何参数值；异常消息对 stderr/stdout 尾段统一
   redact_secrets 脱敏（ghp_/gho_/ghu_/ghs_/ghr_/github_pat_/lsv2_ 形态 token → ***）。
 - fail-closed：gh 缺失或未登录时 ensure_ready() 分别抛 GhMissingError / GhAuthError。
+
+已知边界（本工单不覆盖，承接方见下）：
+- 能力探测/合并门拦（如 --match-head-commit 合格性重读）属工单 12（合并控制器核心）；网络重试/限流退避属服务层（工单 08 起）。
+- ensure_ready 成功后 _ready 缓存，会话中凭据失效仅报通用 GhError（fail-closed 仍成立）。
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import asyncio
 import json
 import logging
 import re
+from typing import Literal, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +32,7 @@ def redact_secrets(text: str) -> str:
 
 
 class GhResult:
-    """一次 gh 子进程调用的结果。"""
+    """一次 gh 子过程调用的结果。"""
 
     __slots__ = ("exit_code", "ok", "stderr", "stdout")
 
@@ -53,8 +58,29 @@ class GhAuthError(GhError):
     """gh 未登录（fail-closed）。"""
 
 
+class GhRunner(Protocol):
+    """gh 调用契约：运行命令并返回 GhResult；注入点，默认实现 SubprocessGhRunner。"""
+
+    async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult: ...
+
+
+def _parse_json_docs(raw: str) -> list[object]:
+    """解析拼接的 JSON 文档（gh api --paginate 多页 stdout 为多个 JSON 拼在一起）。"""
+    decoder = json.JSONDecoder()
+    docs: list[object] = []
+    idx = 0
+    while True:
+        while idx < len(raw) and raw[idx].isspace():
+            idx += 1
+        if idx >= len(raw):
+            break
+        doc, idx = decoder.raw_decode(raw, idx)
+        docs.append(doc)
+    return docs
+
+
 class SubprocessGhRunner:
-    """默认 runner：本机 gh 子进程（凭据由 gh keyring 持有，本进程不注入任何 token）。"""
+    """默认 runner：本机 gh 子过程（凭据由 gh keyring 持有，本过程不注入任何 token）。"""
 
     async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult:
         try:
@@ -69,6 +95,10 @@ class SubprocessGhRunner:
             out, err = await asyncio.wait_for(proc.communicate(), timeout)
         except TimeoutError:
             proc.kill()
+            try:
+                await proc.wait()
+            except ProcessLookupError:
+                pass
             return GhResult(False, -1, "", f"gh timeout after {timeout:.0f}s")
         out = out.decode("utf-8", errors="replace") if out else ""
         err = err.decode("utf-8", errors="replace") if err else ""
@@ -78,7 +108,7 @@ class SubprocessGhRunner:
 class GitHubGateway:
     """工厂访问 GitHub 的唯一出口；所有 gh 调用收敛在此模块。"""
 
-    def __init__(self, runner: SubprocessGhRunner | None = None) -> None:
+    def __init__(self, runner: GhRunner | None = None) -> None:
         self._runner = runner or SubprocessGhRunner()
         self._ready: bool | None = None
 
@@ -100,6 +130,12 @@ class GitHubGateway:
 
     # ---- 内部 -------------------------------------------------------------
 
+    @staticmethod
+    def _gh_error(args: list[str], r: GhResult) -> GhError:
+        """失败分支共享：取 stderr（空则 stdout）末 200 字符并脱敏，包成 GhError。"""
+        tail = (r.stderr or r.stdout).strip()[-200:]
+        return GhError(f"gh {' '.join(args[:2])} 失败（exit {r.exit_code}）：{redact_secrets(tail)}")
+
     async def _run_json(self, args: list[str]) -> object:
         r = await self._runner.run(args)
         head = args[1] if len(args) > 1 else args[0]
@@ -110,23 +146,29 @@ class GitHubGateway:
             except json.JSONDecodeError as exc:
                 raise GhError(
                     f"gh {head} 输出非 JSON：{redact_secrets(r.stdout.strip()[-200:])}") from exc
-        tail = (r.stderr or r.stdout).strip()[-200:]
-        raise GhError(f"gh {' '.join(args[:2])} 失败（exit {r.exit_code}）：{redact_secrets(tail)}")
+        raise self._gh_error(args, r)
 
     # ---- 读 issue -----------------------------------------------------------
 
     async def read_issue(self, repo: str, number: int) -> dict | None:
-        """读单个 issue（404 返回 None，其它失败 fail-closed 抛 GhError）。"""
+        """读单个 issue（404 返回 None，其它失败 fail-closed 抛 GhError）。
+
+        404 判断：真实 gh api 404 时 stdout 为空、消息 gh: Not Found (HTTP 404)
+        在 stderr，故查 (stderr or stdout)。
+        """
         await self.ensure_ready()
         r = await self._runner.run(["api", f"repos/{repo}/issues/{number}"])
         logger.debug("gh api repos/.../issues rc=%d", r.exit_code)
         if r.ok:
-            return json.loads(r.stdout)
-        if "Not Found" in r.stdout:
+            try:
+                return json.loads(r.stdout)
+            except json.JSONDecodeError as exc:
+                raise GhError(
+                    f"gh api issue {repo}#{number} 输出非 JSON："
+                    f"{redact_secrets(r.stdout.strip()[-200:])}") from exc
+        if "Not Found" in (r.stderr or r.stdout):
             return None
-        raise GhError(
-            f"gh api issue {repo}#{number} 失败（exit {r.exit_code}）："
-            f"{redact_secrets((r.stderr or r.stdout).strip()[-200:])}")
+        raise self._gh_error(["api", f"repos/{repo}/issues/{number}"], r)
 
     async def create_issue(self, repo: str, title: str, body: str) -> str:
         """建 issue，返回其 URL。"""
@@ -155,7 +197,7 @@ class GitHubGateway:
         number: int,
         *,
         head_commit: str,
-        method: str = "merge",
+        method: Literal["merge", "squash", "rebase"] = "merge",
         delete_branch: bool = True,
     ) -> None:
         """合并 PR：显式合并方法 + --match-head-commit 锁 head（ADR-0007 决策 2）。
@@ -173,21 +215,31 @@ class GitHubGateway:
         r = await self._runner.run(args)
         logger.debug("gh pr merge rc=%d", r.exit_code)
         if not r.ok:
-            raise GhError(
-                f"gh pr merge {repo}#{number} 失败（exit {r.exit_code}）："
-                f"{redact_secrets((r.stderr or r.stdout).strip()[-200:])}")
+            raise self._gh_error(args, r)
 
     # ---- 读 checks / 仓库设置 -------------------------------------------------
 
     async def read_checks(self, repo: str, ref: str) -> list[dict]:
-        """读某 commit 的 check runs（ADR-0007 p6：Actions 读可用）。"""
+        """读某 commit 的 check runs（ADR-0007 p6：Actions 读可用）。
+
+        --paginate 多页 stdout 为拼接 JSON 文档，逐文档解析并合并 check_runs。
+        """
         await self.ensure_ready()
-        data = await self._run_json([
-            "api", f"/repos/{repo}/commits/{ref}/check-runs", "--paginate"])
-        runs = data.get("check_runs") if isinstance(data, dict) else data
-        return list(runs or [])
+        args = ["api", f"/repos/{repo}/commits/{ref}/check-runs", "--paginate"]
+        r = await self._runner.run(args)
+        logger.debug("gh api .../check-runs rc=%d", r.exit_code)
+        if r.ok:
+            runs: list[dict] = []
+            for doc in _parse_json_docs(r.stdout):
+                if isinstance(doc, dict):
+                    runs.extend(doc.get("check_runs") or [])
+                elif isinstance(doc, list):
+                    runs.extend(doc)
+            return runs
+        raise self._gh_error(args, r)
 
     async def read_repo_settings(self, repo: str) -> dict:
         """读仓库设置（permissions / private / default_branch，ADR-0007 p2）。"""
         await self.ensure_ready()
         return await self._run_json(["api", f"/repos/{repo}"])  # type: ignore[return-value]
+

@@ -6,3 +6,5 @@ date	phase	rule_id	decision	why	evidence	result
 2026-12-14	factory-store	t05-state-ext	REVIEWING 允许 →WAITING_CI；PAUSED 恢复仅回 prior_state 现场态	双轴评审：REVIEW 通过后常需等 CI 才进 MERGE_READY；PAUSED 盲回原态会丢中间进度	已验证（_ISSUE_TRANSITIONS + transition_issue 用例）
 2026-12-14	factory-store	t05-cas-atomic	CAS UPDATE（WHERE 旧状态）+ rowcount 守本；IntegrityError 幂等回退；factory_event 增 result/retry_at 列	双轴评审：交接文档 §5 要求原子状态转换，旧实现读-改-写非原子，并发下事件双写/状态漂移；result/retry_at 供调度器消费	已验证（并发 writer 测试 19/19）
 2026-12-14	factory-store	t05-rowdict-defer	接受 dict(zip(COLS, row)) 重复 8 处，不抽 helper	行数少且每列语义随表变化，helper 反而增加间接层	记录在案（评审建议项，暂不处理）
+2026-12-14	factory-github	t06-delete-branch-default	merge_pr 缺省保留 delete_branch=True，不做 --delete-branch 能力探测	ADR-0007 p8 证据用 -d；删除分支的合并前校验属工单 12 合并闸门	记录在案（评审建议项，工单 12 承接）
+2026-12-14	factory-github	t06-capability-retry-defer	Gateway 保持单次调用 fail-closed：能力探测/合并闸门（--match-head-commit 合格性重读）归工单 12；网络重试/限流退避归服务层（工单 08 起）；_ready 缓存后凭据失效仅报通用 GhError	双轴评审：网关层做闸门会越权到合并控制器；重试语义属服务层	记录在案（模块 docstring 已注明已知边界）
