@@ -95,6 +95,9 @@ CREATE TABLE IF NOT EXISTS factory_request(
     spec_ref TEXT,
     idem_key TEXT,
     state TEXT NOT NULL DEFAULT 'created',
+    planner_task_id TEXT,
+    plan_json TEXT,
+    issues_created TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(repo_id, idem_key)
@@ -184,6 +187,14 @@ class FactoryStore:
         for col in ("result", "retry_at"):
             if col not in cols:
                 await self._db.execute(f"ALTER TABLE factory_event ADD COLUMN {col} TEXT")
+                await self._db.commit()
+        # 票 20：旧库补齐 factory_request 的 planner 三列（幂等）
+        async with self._db.execute("PRAGMA table_info(factory_request)") as cur:
+            req_cols = {r[1] for r in await cur.fetchall()}
+        for col in ("planner_task_id", "plan_json", "issues_created"):
+            if col not in req_cols:
+                await self._db.execute(
+                    f"ALTER TABLE factory_request ADD COLUMN {col} TEXT")
                 await self._db.commit()
 
     async def close(self) -> None:
@@ -338,7 +349,8 @@ class FactoryStore:
     # ---------- 请求（幂等键去重） ----------
     _REQUEST_COLS = (
         "request_id", "repo_id", "kind", "spec_ref", "idem_key",
-        "state", "created_at", "updated_at",
+        "state", "planner_task_id", "plan_json", "issues_created",
+        "created_at", "updated_at",
     )
 
     async def create_request(self, repo_id: str, kind: str, *,
@@ -389,6 +401,80 @@ class FactoryStore:
         ) as cur:
             row = await cur.fetchone()
         return dict(zip(self._REQUEST_COLS, row)) if row else None
+
+    # ---------- intake 请求 planner 状态（票 20） ----------
+    async def attach_planner(self, request_id: str,
+                             planner_task_id: str) -> bool:
+        """created → planning：CAS 挂 planner 任务（同任务重放幂等通过）。
+
+        WHERE planner_task_id IS NULL OR =? —— 不同 planner 任务的并发挂接被
+        拒绝（False）：调用方须自行取消刚创建的孤儿任务，库内不留孤儿指针。
+        """
+        cur = await self.db.execute(
+            "UPDATE factory_request SET planner_task_id=?, state='planning', "
+            "updated_at=? WHERE request_id=? "
+            "AND state='created' AND (planner_task_id IS NULL OR planner_task_id=?)",
+            (planner_task_id, _now(), request_id, planner_task_id),
+        )
+        accepted = cur.rowcount > 0
+        if accepted:
+            await self._insert_event(
+                "request", request_id, "created", "planning",
+                f"planner-attach:{request_id}:{planner_task_id}")
+            await self.db.commit()
+        return accepted
+
+    async def save_request_plan(self, request_id: str,
+                                plan_json: str | None, to_state: str,
+                                *, result: str | None = None) -> bool:
+        """planning → planned / plan_failed（CAS；事件幂等键去重）。"""
+        cur = await self.db.execute(
+            "UPDATE factory_request SET plan_json=?, state=?, updated_at=? "
+            "WHERE request_id=? AND state='planning'",
+            (plan_json, to_state, _now(), request_id),
+        )
+        accepted = cur.rowcount > 0
+        if accepted:
+            await self.append_event(
+                "request", request_id, "planning", to_state,
+                idem_key=f"request-{to_state}:{request_id}", result=result)
+            await self.db.commit()
+        return accepted
+
+    async def append_issue_created(self, request_id: str,
+                                   gh_number: int) -> list[int]:
+        """把 gh 号追加进请求已建清单（JSON 列表，去重，立即落账）。"""
+        row = await self.get_request(request_id)
+        assert row is not None
+        nums = json.loads(row["issues_created"] or "[]")
+        if gh_number not in nums:
+            nums.append(gh_number)
+        await self.db.execute(
+            "UPDATE factory_request SET issues_created=?, updated_at=? "
+            "WHERE request_id=?",
+            (json.dumps(nums), _now(), request_id),
+        )
+        await self.db.commit()
+        return nums
+
+    async def request_by_planner_task(self, task_id: str) -> dict[str, Any] | None:
+        """planner 任务 → intake 请求（事件回调路由，重启后映射可从事件回填）。"""
+        async with self.db.execute(
+            f"SELECT {', '.join(self._REQUEST_COLS)} FROM factory_request "
+            "WHERE planner_task_id=?",
+            (task_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._REQUEST_COLS, row)) if row else None
+
+    async def list_planner_requests(self) -> list[dict[str, Any]]:
+        """已挂 planner 任务的请求（重启恢复扫描）。"""
+        async with self.db.execute(
+            f"SELECT {', '.join(self._REQUEST_COLS)} FROM factory_request "
+            "WHERE planner_task_id IS NOT NULL ORDER BY request_id"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._REQUEST_COLS, r)) for r in rows]
 
     # ---------- issue 状态机 ----------
     _ISSUE_COLS = (

@@ -120,6 +120,7 @@ class Secretary:
         self._caps = {**DEFAULT_CAPS, **(caps or {})}
         self._model = model
         self._agent = None
+        self._factory_intake = None  # 票 20：工厂 intake（set_factory_intake 注入；None=未接线）
         self._engine_names: set[str] = set(getattr(dispatcher, "_engines", {}))
         # 授权目录根（normcase + resolve；Windows 大小写不敏感的包含判定）
         self._roots: list[Path] = [
@@ -128,6 +129,12 @@ class Secretary:
         self._roots_display: list[Path] = [
             Path(str(p)).resolve() for p in settings.authorized_dirs
         ]
+
+    def set_factory_intake(self, intake: Any) -> None:
+        """票 20：接入工厂 intake 入口（Secretary 与 API 共用同一 IntakeService）；
+        下次使用时重建 agent。"""
+        self._factory_intake = intake
+        self._agent = None
 
     # ---------- 对话入口 ----------
 
@@ -175,6 +182,11 @@ class Secretary:
         """本实例的完整系统提示词：基础纪律 + 授权目录列表 + 跨对话共享记忆（若配置）。"""
         prompt = SYSTEM_PROMPT + self._authorized_roots_note()
         prompt += self._memory_note()
+        if self._factory_intake is not None:
+            prompt += (
+                "\n【开发任务】用户要求对已登记仓库做开发任务（加功能、修 bug）"
+                "时，用 factory_intake 工具异步提交；它返回请求状态 JSON，"
+                "进度/结果在工厂面板查看；勿用 submit_task 直接对仓库开发工作建任务。")
         return prompt
 
     def _memory_note(self) -> str:
@@ -573,4 +585,16 @@ class Secretary:
                     return _jerr(f"记忆保存失败: {exc}")
 
             tools.append(save_memory)
+        if self._factory_intake is not None:
+            @tool
+            async def factory_intake(repo_id: str, description: str) -> str:
+                """对已登记仓库提交开发任务（软件工厂 intake，异步）。
+                repo_id：已登记仓库 id；description：自然语言需求或 bug 描述。"""
+                try:
+                    out = await self._factory_intake.submit(repo_id, description)
+                    return json.dumps(out, ensure_ascii=False)
+                except Exception as exc:  # 工具永不向 LLM 抛异常
+                    return _jerr(f"工厂任务提交失败: {exc}")
+
+            tools.append(factory_intake)
         return tools

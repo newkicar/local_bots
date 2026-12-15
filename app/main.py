@@ -33,12 +33,14 @@ from app.auto_approve import MODES, AutoApprover
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
 from app.factory.github import GhError, GitHubGateway
+from app.factory.intake import IntakeService
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.janitor import Janitor
 from app.factory.merge_controller import MergeController
 from app.factory.scheduler import (
     FactoryScheduler,
     ensure_captain_identity,
+    ensure_planner_identity,
     ensure_reviewer_identity,
 )
 from app.factory.store import FactoryStore
@@ -120,6 +122,11 @@ class FactoryBreakerClear(BaseModel):
     repo_id: str
 
 
+class FactoryIntakeRequest(BaseModel):
+    repo_id: str
+    description: str
+
+
 class FactoryJanitorRequest(BaseModel):
     repo_id: str
     confirm: bool = False
@@ -164,10 +171,12 @@ def create_app(
 
         票 19：终态事件转发工厂调度器（非终态早退、无锁、无递归；
         嵌套 create_task 仅产生 queued 事件即终止）。
+        票 20：终态事件转发 intake 服务（planner 任务 → 应用规划 / fail-closed）。
         """
         await hub.publish(event)
         await handle_task_event(event, tm, conv_store, hub)
         await scheduler.on_task_state(event)
+        await intake.on_task_state(event)
 
     tm = TaskManager(settings.tasks_db_path, notify=_notify)
     catalog = AgentCatalog(settings.tasks_db_path,
@@ -214,6 +223,13 @@ def create_app(
     scheduler = FactoryScheduler(
         factory_store, gateway, wt, tm, git_runner=git, merge_controller=mc
     )
+    # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
+    # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
+    intake = IntakeService(
+        store=factory_store, gateway=gateway,
+        task_manager=tm, dispatcher=dispatcher)
+    if hasattr(sec, "set_factory_intake"):
+        sec.set_factory_intake(intake)
     factory_stop = asyncio.Event()
     # 注意：FastAPI 实例 app 在下方 lifespan 定义后才创建，app.state.factory_*
     # 注入统一放在 create_app 尾部（见 app.state.factory_scheduler 段）
@@ -317,9 +333,11 @@ def create_app(
         try:
             await ensure_captain_identity(catalog)
             await ensure_reviewer_identity(catalog)
+            await ensure_planner_identity(catalog)
         except Exception:
             logger.exception(
-                "工厂调度器：captain/reviewer 身份登记失败（工厂派发保持 fail-closed）")
+                "工厂调度器：captain/reviewer/planner 身份登记失败"
+                "（工厂派发保持 fail-closed）")
         if settings.ld_factory_scheduler_enabled:
             try:
                 await gateway.ensure_ready()
@@ -347,6 +365,7 @@ def create_app(
                 while True:
                     try:
                         await scheduler.poll()
+                        await intake.retry_pending()
                         for project in await factory_store.list_projects():
                             repo_id = project["repo_id"]
                             flags = await factory_store.get_feature_flags(
@@ -371,6 +390,13 @@ def create_app(
             factory_task = asyncio.create_task(_factory_loop())
             app.state._bg_tasks.add(factory_task)
             factory_task.add_done_callback(app.state._bg_tasks.discard)
+        # 票 20：intake 重启恢复（planner 任务核对；不受调度器开关约束，
+        # 不阻断启动；周期补建由循环内 retry_pending 完成）
+        try:
+            await intake.recover()
+        except Exception:
+            logger.exception(
+                "intake 重启恢复失败（调度循环将 retry_pending 补建未完成 issue）")
         try:
             yield
         finally:
@@ -408,6 +434,7 @@ def create_app(
     app.state.factory_merge_controller = mc
     app.state.factory_scheduler = scheduler
     app.state.factory_stop = factory_stop
+    app.state.factory_intake = intake
 
     async def _auth(request: Request) -> None:
         header = request.headers.get("authorization", "")
@@ -698,6 +725,12 @@ def create_app(
                 await factory_store.is_integration_breaker_active(
                     body.repo_id),
         }
+
+    @app.post("/api/factory/intake", status_code=202, dependencies=[auth])
+    async def factory_intake_submit(body: FactoryIntakeRequest) -> dict[str, Any]:
+        """票 20：intake 统一入口（与 Secretary 对话入口共用同一 IntakeService）。"""
+        return await app.state.factory_intake.submit(
+            body.repo_id, body.description)
 
     @app.post("/api/factory/janitor", dependencies=[auth])
     async def factory_janitor(body: FactoryJanitorRequest) -> dict[str, Any]:

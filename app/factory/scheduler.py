@@ -78,6 +78,27 @@ REVIEWER_DESCRIPTOR: dict[str, Any] = {
     "source_path": None,
 }
 
+#: T20 内置 Planner 身份（只读规划任务；与 captain/reviewer 不同身份，
+#: 规划侧永不写文件——codex 沙箱 read-only）
+PLANNER_AGENT_ID = "codex:planner"
+PLANNER_DESCRIPTOR: dict[str, Any] = {
+    "agent_id": PLANNER_AGENT_ID,
+    "engine": "codex",
+    "engine_profile_id": "default",
+    "name": "Codex Planner",
+    "description": ("软件工厂 Planner：只读分析 intake 请求，按任务复杂度选用 "
+                   "Matt Pocock skills（to-spec/to-tickets/ask-matt/prototype），"
+                   "产出结构化 issue 规划 JSON；不写文件、不 push、不建 issue"),
+    "source_scope": "builtin",
+    "source_id": "planner",
+    "invocation_mode": "direct",
+    "profile_version": "builtin",
+    "profile_hash": "builtin",
+    "capabilities": {},
+    "metadata": {"role": "planner"},
+    "source_path": None,
+}
+
 #: 五项就绪检查的顺序（reason 取第一个失败项的 evidence）
 CHECK_ORDER = ("state", "flag", "breaker", "dependencies", "base_ci")
 
@@ -112,6 +133,11 @@ async def ensure_reviewer_identity(catalog: Any) -> dict[str, Any]:
     return await catalog.upsert_agent(REVIEWER_DESCRIPTOR, change_kind="metadata")
 
 
+async def ensure_planner_identity(catalog: Any) -> dict[str, Any]:
+    """T20 幂等把内置 Planner 登记进 AgentCatalog（builtin → trusted+available）。"""
+    return await catalog.upsert_agent(PLANNER_DESCRIPTOR, change_kind="metadata")
+
+
 def captain_instruction(*, repo_id: str, gh_issue_number: int,
                         branch: str, worktree_path: str) -> str:
     """Captain 任务的工作单提示词（执行面严格限定在 issue worktree 内）。"""
@@ -138,6 +164,33 @@ def review_instruction(*, repo_id: str, gh_issue_number: int, pr_number: int,
         ("3. 回复末尾给出一行 JSON verdict（四要素必填）："
         f'{{"verdict": "pass|fail", "reason": "<非空理由>", '
         f'"head_sha": "{head_sha}"}}'),
+    ])
+
+
+def planner_instruction(*, repo_id: str, request_id: str,
+                        description: str, clone_path: str) -> str:
+    """T20 Planner 只读规划任务工作单（Matt Pocock skills 按复杂度分流）。
+
+    产出契约：回复末尾一个 JSON 对象（schema 见下），由 IntakeService.parse_plan
+    校验；schema 不合 → 请求转 plan_failed（fail-closed）。
+    """
+    return "\n".join([
+        f"规划 {repo_id} 的 intake 请求 {request_id}（软件工厂 Planner 工作单）：",
+        (f"1. 在 {clone_path} 中只读分析需求（可用 gh 只读命令查仓库/已有 issue）："
+         "不写文件、不改代码、不 push、不创建 issue / PR。"),
+        f"2. 需求描述：{description}",
+        ("3. 按任务复杂度选用 skills：简单 bug 修复 → 直接产出单 issue 方案；"
+         "复杂功能 → to-spec / to-tickets（推荐粒度拆分）；拿不准 → ask-matt；"
+         "需要原型验证 → prototype。只记录实际调用的 skill。"),
+        ("4. 回复末尾给出一个 JSON 对象（整段合法 JSON，不要包裹在代码块外再写说明）："),
+        ("{\"issues\":[{\"title\": \"...（唯一、≤120字）\",\n"
+         "  \"body\": \"...（非空）\",\n"
+         "  \"depends_on\": [ \"issue 标题\" 或正整数 gh 号 ]}],\n"
+         " \"plan_summary\": \"...\",\n"
+         " \"skills_used\": [\"实际调用的 skill 名\"]},"),
+        ("   规则：issues 1..12 条；title 在批次内唯一；body 非空；"
+         "depends_on 可省略（无依赖），字符串必须是本批内其它 issue 的 title，"
+         "整数必须是仓库已存在的 gh issue 号；skills_used 可省略。"),
     ])
 
 

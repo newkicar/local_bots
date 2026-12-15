@@ -1,4 +1,4 @@
-"""票 02 验收：Agent 管理 API（HTTP 外部行为，假引擎驱动；不 import 任何真实引擎模块）。
+﻿"""票 02 验收：Agent 管理 API（HTTP 外部行为，假引擎驱动；不 import 任何真实引擎模块）。
 
 锚点模式复用 tests/test_api_skeleton.py（_settings/_headers 自建 tmp_workspace，禁 tmp_path）。
 """
@@ -49,10 +49,11 @@ def test_agent_api_auth_and_builtins():
         r = c.get("/api/agents", headers=_headers())
         assert r.status_code == 200, r.text
         agents = {a["agent_id"]: a for a in r.json()["agents"]}
-        # 票 19：服务 lifespan 幂等登记工厂内建身份（codex:captain / codex:reviewer），
-        # API 级可见 4 个目录内建 + 2 个工厂内建 = 6
+        # 票 19/20：服务 lifespan 幂等登记工厂内建身份（codex:captain / codex:reviewer / codex:planner），
+        # API 级可见 4 个目录内建 + 3 个工厂内建 = 7
         assert set(agents) == {"jarvis:default", "codex:default", "codex:worker",
-                               "codex:explorer", "codex:captain", "codex:reviewer"}
+                               "codex:explorer", "codex:captain", "codex:reviewer",
+                               "codex:planner"}
         assert agents["codex:worker"]["invocation_mode"] == "delegated_only"
         assert agents["jarvis:default"]["discovery_status"] == "available"
         got = c.get("/api/agents/codex:default", headers=_headers())
