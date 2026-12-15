@@ -11,7 +11,7 @@ app/adapters/，CodexAdapter 调用方式零差异）。
 finish_dev_task（push → 一 issue 一 PR → PR_OPEN）；任务 failed /
 push 或 PR 失败 → BLOCKED。所有状态迁移 CAS + 事件幂等键；重启后
 _recover_task_issue 从 task_created 事件流水回填 task→issue 映射
-（正式核对留 T15）。
+（reconcile_on_restart 做完整在途核对）。
 T10 滚动并发 ≤ rolling_limit（默认 2）：任务终态后 poll 自动补位 +
 容量门（工厂在飞额度只数工厂 issue，独立于平台 Dispatcher 任务池上限）。
 """
@@ -85,6 +85,17 @@ _TASK_CREATED_RESULT = re.compile(r"task_id=(T[0-9a-f]{12})")
 
 #: T10 滚动并发：在飞状态集合（容量只数工厂 issue，不数 Dispatcher 任务池）
 _INFLIGHT_STATES = ("CLAIMED", "DEVELOPING")
+
+
+#: T15 重启核对：开发任务自动重试上限（超限 BLOCKED + 事件）
+_MAX_DEV_RETRIES = 3
+
+#: T15 重启核对：在途状态集合（开发侧 + 评审侧）
+_RECONCILE_STATES = ("CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING")
+
+#: T15 重启核对：事件 result 字段正则（评审任务 ID + PR 号 / PR 号）
+_REVIEW_CREATED_RESULT = re.compile(r"review_task_id=(T[0-9a-f]{12});pr_number=(\d+)")
+_PR_OPEN_NUMBER = re.compile(r"number=(\d+)")
 
 #: 依赖解析回调（DependencyGate.unresolved；None = 未接，deps 检查直接放行）
 DependencyCheck = Callable[[str, int], Awaitable[list[int]]]
@@ -378,6 +389,9 @@ class FactoryScheduler:
                 repo_id = project["repo_id"]
                 if not await self._store.is_factory_enabled(repo_id):
                     continue
+                # T15 暂停标志门——暂停仓库跳过派发
+                if await self._store.is_repo_paused(repo_id):
+                    continue
                 for issue in await self._store.list_issues(
                         repo_id, state="READY"):
                     r = await self._dispatch_locked(issue["issue_id"])
@@ -405,6 +419,9 @@ class FactoryScheduler:
         for project in await self._store.list_projects():
             repo_id = project["repo_id"]
             if not await self._store.is_factory_enabled(repo_id):
+                continue
+            # T15 暂停标志门——暂停仓库跳过基线复核
+            if await self._store.is_repo_paused(repo_id):
                 continue
             for issue in await self._store.list_issues(
                     repo_id, state="VERIFYING_BASE"):
@@ -682,7 +699,7 @@ class FactoryScheduler:
     # ---------- 重启核对 ----------
 
     async def _recover_task_issue(self, task_id: str) -> None:
-        """从 task_created 事件流水回填 task→issue 映射（正式核对留 T15）。"""
+        """从 task_created 事件流水回填 task→issue 映射（reconcile_on_restart 复用）。"""
         if self._task_issue.get(task_id):
             return
         for row in await self._store.list_issues():
@@ -691,3 +708,274 @@ class FactoryScheduler:
                 if match and match.group(1) == task_id:
                     self._task_issue[task_id] = row["issue_id"]
                     return
+
+
+    # ---------- 重启核对（T15） ----------
+
+    async def reconcile_on_restart(self) -> dict[str, Any]:
+        """T15 重启核对：不恢复易失执行线程，按事件流水把在途 issue 对账到一致状态。
+
+        开发侧：任务 completed → 收尾（push+PR+评审）；failed → 自动重试 ≤3 次，
+        耗尽 BLOCKED + 事件；仍在跑 → 不动（无幽灵运行）。
+        评审侧：PR_OPEN → 重新派发评审；REVIEWING → 按评审任务状态推进。
+        每 issue 记 restart_reconciled 事件（幂等键去重，重复调用仅留 1 行）。
+        """
+        await self._rebuild_task_maps()
+        actions: dict[str, int] = {}
+        total = 0
+        for st in _RECONCILE_STATES:
+            for row in await self._store.list_issues(state=st):
+                action = await self._reconcile_issue(row)
+                actions[action] = actions.get(action, 0) + 1
+                total += 1
+                cur = await self._store.get_issue(row["issue_id"])
+                await self._store.append_event(
+                    "restart_reconciled", row["issue_id"], row["state"],
+                    cur["state"] if cur else "missing",
+                    idem_key=f"restart-reconciled:{row['issue_id']}",
+                    result=f"action={action}")
+        return {"issues": total, "actions": actions}
+
+    async def _reconcile_issue(self, row: dict[str, Any]) -> str:
+        """单 issue 核对路由：PR_OPEN/REVIEWING 走评审侧，其余走开发侧。"""
+        if row["state"] in ("PR_OPEN", "REVIEWING"):
+            return await self._reconcile_review_side(row)
+        return await self._reconcile_dev_task(row)
+
+    async def _reconcile_dev_task(self, row: dict[str, Any]) -> str:
+        """开发侧核对：completed 收尾 / failed 重试或阻断 / 在途不动。"""
+        issue_id = row["issue_id"]
+        task = await self._last_dev_task(issue_id)
+        if task is None:
+            return await self._block_issue(
+                row, "task-missing", "task_missing", "开发任务不可读，BLOCKED")
+        status = task.get("status")
+        if status == "completed":
+            if row["state"] == "CLAIMED":
+                try:
+                    await self._store.transition_issue(
+                        issue_id, "DEVELOPING",
+                        idem_key=f"dispatch-developing:{issue_id}")
+                except IllegalTransition:
+                    pass
+            await self.finish_dev_task(issue_id, task["task_id"])
+            return "completed-finished"
+        if status == "failed":
+            retries = len(await self._store.events("task_retry", issue_id))
+            if retries < _MAX_DEV_RETRIES:
+                return await self._retry_dev_task(row, task)
+            return await self._block_issue(
+                row, "task-retry-exhausted", "task_retry_exhausted",
+                (f"开发任务失败且 {_MAX_DEV_RETRIES} 次自动重试耗尽，BLOCKED"))
+        return "inflight-no-action"
+
+    async def _last_dev_task(self, issue_id: str) -> dict[str, Any] | None:
+        """issue 最新开发任务：task_retry 流水优先，task_created 流水兜底。"""
+        for kind in ("task_retry", "task_created"):
+            for ev in reversed(await self._store.events(kind, issue_id)):
+                match = _TASK_CREATED_RESULT.search(ev.get("result") or "")
+                if not match:
+                    continue
+                task = await self._task_manager.get_task(match.group(1))
+                if task:
+                    return task
+        return None
+
+    async def _retry_dev_task(self, row: dict[str, Any],
+                              task: dict[str, Any]) -> str:
+        """自动重试：新建开发任务（复用既有 worktree 路径），记 task_retry 事件。"""
+        issue_id = row["issue_id"]
+        gh_no = row["gh_issue_number"]
+        repo = row["repo_id"]
+        retries = len(await self._store.events("task_retry", issue_id)) + 1
+        if row["state"] == "CLAIMED":
+            try:
+                await self._store.transition_issue(
+                    issue_id, "DEVELOPING",
+                    idem_key=f"dispatch-developing:{issue_id}")
+            except IllegalTransition:
+                pass
+        proj = await self._store.get_project(repo)
+        worktree = (str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
+                    if proj else f"issue-{gh_no}")
+        new_task = await self._task_manager.create_task(
+            instruction=captain_instruction(
+                repo_id=repo, gh_issue_number=gh_no,
+                branch=f"factory/issue-{gh_no}", worktree_path=worktree),
+            engine="codex",
+            workspace=worktree,
+            writes_authorized=True,
+            agent_id=self._agent_id,
+        )
+        self._task_issue[new_task["task_id"]] = issue_id
+        await self._store.append_event(
+            "task_retry", issue_id, row["state"], row["state"],
+            idem_key=f"task-retry:{issue_id}:{retries}",
+            result=(f"task_id={new_task['task_id']};retry={retries};"
+                    f"prev_error={redact_secrets(str(task.get('error') or 'unknown'))[:80]}"))
+        return f"retry-{retries}"
+
+    async def _reconcile_review_side(self, row: dict[str, Any]) -> str:
+        """评审侧核对：PR_OPEN 重新派发评审；REVIEWING 按评审任务状态推进。"""
+        issue_id = row["issue_id"]
+        if row["state"] == "PR_OPEN":
+            return await self._redispatch_review(row)
+        review_id = await self._last_review_task(issue_id)
+        if review_id is None:
+            return await self._redispatch_review(row)
+        task = await self._task_manager.get_task(review_id)
+        if task is None:
+            return await self._block_issue(
+                row, "review-task-missing", "task_missing", "评审任务不可读，BLOCKED")
+        status = task.get("status")
+        if status == "failed":
+            await self.on_review_task_failed(
+                review_id, task.get("error") or "unknown")
+            return "review-failed-blocked"
+        if status == "completed":
+            await self.finish_review_task(review_id)
+            return "review-finished"
+        return "inflight-no-action"
+
+    async def _last_review_task(self, issue_id: str) -> str | None:
+        """issue 最新评审任务 ID（review_task_created 流水逆读）。"""
+        for ev in reversed(await self._store.events(
+                "review_task_created", issue_id)):
+            match = _REVIEW_CREATED_RESULT.search(ev.get("result") or "")
+            if match:
+                return match.group(1)
+        return None
+
+    async def _redispatch_review(self, row: dict[str, Any]) -> str:
+        """按 pr_open 流水重新派发评审；PR 号缺失或读取失败 fail-closed。"""
+        issue_id = row["issue_id"]
+        pr_number: int | None = None
+        for ev in reversed(await self._store.events("pr_open", issue_id)):
+            match = _PR_OPEN_NUMBER.search(ev.get("result") or "")
+            if match:
+                pr_number = int(match.group(1))
+                break
+        if pr_number is None:
+            return await self._block_issue(
+                row, "pr-number-missing", "task_missing", "无法读取 PR 编号，BLOCKED")
+        last = await self._last_dev_task(issue_id)
+        dev_task = last["task_id"] if last else "-"
+        try:
+            review = await self._dispatch_review(issue_id, dev_task, pr_number)
+        except GhError:
+            await self._store.append_event(
+                "review_dispatch_read_failed", issue_id, row["state"], row["state"],
+                idem_key=f"restart-reconciled:{issue_id}:read",
+                result=f"PR #{pr_number} 读取失败，评审重派暂缓")
+            return "review-redispatch-failed"
+        if review.get("review_task_id"):
+            return "review-redispatched"
+        return "review-unboundable"
+
+    async def _block_issue(self, row: dict[str, Any], idem: str,
+                           kind: str, result: str) -> str:
+        """fail-closed：issue → BLOCKED + 独立审计事件（各自幂等键去重）。"""
+        issue_id = row["issue_id"]
+        try:
+            await self._store.transition_issue(
+                issue_id, "BLOCKED", idem_key=f"{idem}:{issue_id}")
+        except IllegalTransition:
+            pass
+        cur = await self._store.get_issue(issue_id)
+        await self._store.append_event(
+            kind, issue_id, row["state"], cur["state"] if cur else "BLOCKED",
+            idem_key=f"{idem}:{issue_id}", result=result)
+        return "blocked"
+
+    async def _rebuild_task_maps(self) -> None:
+        """重启核对入口：从事件流水回填 task→issue 与评审映射。"""
+        for row in await self._store.list_issues():
+            last_dev = await self._rebuild_issue_task_map(row)
+            await self._rebuild_review_maps(row, last_dev)
+
+    async def _rebuild_issue_task_map(self, row: dict[str, Any]) -> str | None:
+        """回填单 issue 的 task_created + task_retry 流水到 _task_issue。"""
+        last_dev: str | None = None
+        for kind in ("task_created", "task_retry"):
+            for ev in await self._store.events(kind, row["issue_id"]):
+                match = _TASK_CREATED_RESULT.search(ev.get("result") or "")
+                if not match:
+                    continue
+                self._task_issue[match.group(1)] = row["issue_id"]
+                last_dev = match.group(1)
+        return last_dev
+
+    async def _rebuild_review_maps(self, row: dict[str, Any],
+                                   last_dev: str | None) -> None:
+        """回填 review_task_created 流水到 _review_tasks / _review_context。"""
+        issue_id = row["issue_id"]
+        gh_no = row["gh_issue_number"]
+        proj = await self._store.get_project(row["repo_id"])
+        for ev in await self._store.events("review_task_created", issue_id):
+            match = _REVIEW_CREATED_RESULT.search(ev.get("result") or "")
+            if not match:
+                continue
+            rid, pr = match.group(1), match.group(2)
+            worktree = (str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
+                        if proj else f"issue-{gh_no}")
+            if last_dev:
+                self._review_tasks[last_dev] = rid
+            self._review_context[rid] = {
+                "issue_id": issue_id, "dev_task": last_dev or "-",
+                "pr_number": int(pr), "worktree": worktree,
+                "branch": f"factory/issue-{gh_no}"}
+
+    # ---------- 暂停/恢复（T15） ----------
+
+    async def pause_repo(self, repo_id: str) -> dict[str, Any]:
+        """暂停仓库：在途 issue → PAUSED + 置暂停标志（poll 跳过该仓库）。
+
+        已运行任务不打断（执行属平台层）；终态 issue 不可暂停，跳过。
+        """
+        async with self._poll_lock:
+            return await self._pause_repo_locked(repo_id)
+
+    async def _pause_repo_locked(self, repo_id: str) -> dict[str, Any]:
+        proj = await self._store.get_project(repo_id)
+        if proj is None:
+            raise SchedulerError(f"project {repo_id} 未登记")
+        moved: list[str] = []
+        for row in await self._store.list_issues(repo_id):
+            if row["state"] == "PAUSED":
+                continue
+            try:
+                await self._store.transition_issue(row["issue_id"], "PAUSED")
+                moved.append(row["issue_id"])
+            except IllegalTransition:
+                continue  # 终态（DONE/BLOCKED 等）不可暂停
+        await self._store.set_repo_paused(repo_id, True)
+        await self._store.append_event(
+            "repo_paused", repo_id, None, "paused",
+            result=f"issues={len(moved)}")
+        return {"paused": True, "repo_id": repo_id, "issues": moved}
+
+    async def resume_repo(self, repo_id: str) -> dict[str, Any]:
+        """恢复仓库：PAUSED issue 按 prior_state 回原位 + 清暂停标志。"""
+        async with self._poll_lock:
+            return await self._resume_repo_locked(repo_id)
+
+    async def _resume_repo_locked(self, repo_id: str) -> dict[str, Any]:
+        proj = await self._store.get_project(repo_id)
+        if proj is None:
+            raise SchedulerError(f"project {repo_id} 未登记")
+        moved: list[dict[str, Any]] = []
+        for row in await self._store.list_issues(repo_id, state="PAUSED"):
+            prior = row.get("prior_state")
+            if not prior:
+                continue
+            try:
+                await self._store.transition_issue(row["issue_id"], prior)
+                moved.append({"issue_id": row["issue_id"], "to": prior})
+            except IllegalTransition:
+                continue
+        await self._store.set_repo_paused(repo_id, False)
+        await self._store.append_event(
+            "repo_resumed", repo_id, "paused", "resumed",
+            result=f"issues={len(moved)}")
+        return {"resumed": True, "repo_id": repo_id, "issues": moved}
+

@@ -316,6 +316,25 @@ class FactoryStore:
         """熔断激活标志；未注册仓库返回 False（与 get_feature_flags 一致，不抛异常）。"""
         return bool((await self.get_feature_flags(repo_id)).get("integration_breaker"))
 
+    async def set_repo_paused(self, repo_id: str, paused: bool) -> dict[str, Any]:
+        """置/清仓库暂停标志；记入 feature_flags（后续 set_feature_flags 调用保留）。"""
+        p = await self.get_project(repo_id)
+        if p is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        flags = dict(DEFAULT_FLAGS)
+        flags.update(p["feature_flags"])
+        flags["repo_paused"] = bool(paused)
+        await self.db.execute(
+            "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
+            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+        )
+        await self.db.commit()
+        return flags
+
+    async def is_repo_paused(self, repo_id: str) -> bool:
+        """暂停标志；未注册仓库返回 False（与 get_feature_flags 一致，不抛异常）。"""
+        return bool((await self.get_feature_flags(repo_id)).get("repo_paused"))
+
     # ---------- 请求（幂等键去重） ----------
     _REQUEST_COLS = (
         "request_id", "repo_id", "kind", "spec_ref", "idem_key",
