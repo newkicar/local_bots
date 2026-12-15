@@ -52,7 +52,7 @@ def _json(value: object) -> GhResult:
 
 async def test_fake_runner_records_call_sequence():
     fake = FakeRunner(_json({"number": 42, "title": "x"}),
-                      _json({"url": "https://github.com/o/r/pull/9", "number": 9}))
+                      GhResult(True, 0, "https://github.com/o/r/pull/9\n", ""))
     gw = GitHubGateway(fake)
     await gw.read_issue(REPO, 42)
     await gw.create_pr(REPO, title="t", head="h", base="master")
@@ -95,19 +95,35 @@ async def test_read_issue_malformed_json_raises():
 
 
 async def test_create_issue_returns_url():
-    gw = GitHubGateway(FakeRunner(_json({"url": "https://github.com/o/r/issues/9"})))
+    gw = GitHubGateway(FakeRunner(GhResult(True, 0,
+                                           "https://github.com/o/r/issues/9\n", "")))
     assert await gw.create_issue(REPO, "t", "b") == "https://github.com/o/r/issues/9"
 
 
 async def test_create_pr_builds_argv_and_parses():
-    fake = FakeRunner(_json({"url": "https://github.com/o/r/pull/9", "number": 9}))
+    fake = FakeRunner(GhResult(True, 0, "https://github.com/o/r/pull/9\n", ""))
     gw = GitHubGateway(fake)
     out = await gw.create_pr(REPO, title="t", head="wt/42", base="master", body="b")
     argv = fake.calls[-1]
     assert argv[:2] == ["pr", "create"]
     assert argv[argv.index("--head") + 1] == "wt/42"
     assert argv[argv.index("--base") + 1] == "master"
+    assert "--json" not in argv  # gh 2.106.0 的 pr create 无 --json 旗标（T17 实跑发现）
     assert out == {"url": "https://github.com/o/r/pull/9", "number": 9}
+
+
+async def test_create_pr_no_url_in_stdout_raises():
+    fake = FakeRunner(GhResult(True, 0, "some text without url", ""))
+    with pytest.raises(GhError) as exc:
+        await GitHubGateway(fake).create_pr(REPO, title="t", head="h", base="m")
+    assert "无 PR URL" in str(exc.value)
+
+
+async def test_create_issue_no_url_in_stdout_raises():
+    fake = FakeRunner(GhResult(True, 0, "some text without url", ""))
+    with pytest.raises(GhError) as exc:
+        await GitHubGateway(fake).create_issue(REPO, "t", "b")
+    assert "无 issue URL" in str(exc.value)
 
 
 # 4. 合并（显式方法 + head 锁定，ADR-0007） ----------------------------------------

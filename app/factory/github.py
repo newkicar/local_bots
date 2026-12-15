@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 _TOKEN_RE = re.compile(r"(?:gh[pousr]_|github_pat_|lsv2_)[A-Za-z0-9_]{8,}")
 
+_PR_URL_RE = re.compile(r"https://\S+/pull/\d+")
+
 
 def redact_secrets(text: str) -> str:
     """把凭据形态的串替换为 ***（用于异常消息，保证 token 不落日志/库）。"""
@@ -191,25 +193,51 @@ class GitHubGateway:
         raise self._gh_error(["api", f"repos/{repo}/pulls/{number}"], r)
 
     async def create_issue(self, repo: str, title: str, body: str) -> str:
-        """建 issue，返回其 URL。"""
+        """建 issue，返回其 URL。
+
+        gh issue create 成功时 stdout 即 issue URL（gh 2.106.0 无 --json
+        旗标，T17 实跑发现）；URL 缺失 fail-closed。
+        """
         await self.ensure_ready()
-        data = await self._run_json([
-            "issue", "create", "--repo", repo,
-            "--title", title, "--body", body, "--json", "url"])
-        return str(data["url"])  # type: ignore[index]
+        args = ["issue", "create", "--repo", repo,
+                "--title", title, "--body", body]
+        r = await self._runner.run(args)
+        logger.debug("gh issue create rc=%d", r.exit_code)
+        if not r.ok:
+            raise self._gh_error(args, r)
+        url = next((ln.strip() for ln in r.stdout.splitlines() if ln.strip()), "")
+        if not url.startswith(("http://", "https://")):
+            tail = (r.stdout or r.stderr).strip()[-200:]
+            raise GhError(
+                f"gh issue create 成功但 stdout 无 issue URL："
+                f"{redact_secrets(tail)}")
+        return url
 
     # ---- PR -----------------------------------------------------------------
 
     async def create_pr(
         self, repo: str, *, title: str, head: str, base: str, body: str = "",
     ) -> dict:
-        """建 PR（head 指向 worktree 分支），返回 {"url", "number"}。"""
+        """建 PR（head 指向 worktree 分支），返回 {"url", "number"}。
+
+        gh pr create 成功时 stdout 即 PR URL（gh 2.106.0 无 --json 旗标，
+        T17 实跑发现）；URL 缺失 fail-closed，number 从 URL 末段推导。
+        """
         await self.ensure_ready()
-        data = await self._run_json([
-            "pr", "create", "--repo", repo,
-            "--title", title, "--body", body,
-            "--head", head, "--base", base, "--json", "url,number"])
-        return {"url": str(data["url"]), "number": int(data["number"])}  # type: ignore[index]
+        args = ["pr", "create", "--repo", repo,
+                "--title", title, "--body", body,
+                "--head", head, "--base", base]
+        r = await self._runner.run(args)
+        logger.debug("gh pr create rc=%d", r.exit_code)
+        if not r.ok:
+            raise self._gh_error(args, r)
+        m = _PR_URL_RE.search(r.stdout)
+        if not m:
+            tail = (r.stdout or r.stderr).strip()[-200:]
+            raise GhError(
+                f"gh pr create 成功但 stdout 无 PR URL：{redact_secrets(tail)}")
+        url = m.group(0)
+        return {"url": url, "number": int(url.rstrip("/").rsplit("/", 1)[-1])}
 
     async def merge_pr(
         self,
