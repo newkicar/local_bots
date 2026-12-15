@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import ntpath
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -176,7 +177,6 @@ def compute_sandbox_root(clone_path: str, worktree_root: str) -> str:
     （exec 受阻但 fail-closed，不放宽安全基线）。路径恒在 ntpath 规范域内计算，
     宿主 OS 为 Linux 时结果同样确定（CI 可测），Windows 行为不变。
     """
-    import ntpath
     a = [seg for seg in ntpath.normpath(clone_path).split(ntpath.sep) if seg]
     b = [seg for seg in ntpath.normpath(worktree_root).split(ntpath.sep) if seg]
     common: list[str] = []
