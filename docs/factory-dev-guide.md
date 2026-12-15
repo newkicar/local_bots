@@ -5,14 +5,10 @@
 
 ## 状态
 
-- 已完成：工单 T01–T12（状态层、GitHub 网关、Worktree、调度器、独立评审 + 合并控制器，双轴评审整改完毕）。
-  最新提交：`2ffbb69`（T12 核心）→ `efe85fd`（双轴修复）。
-- 待做（均为 ready-for-agent）：
-  - T13 合并后 CI 复检 + base CI 熔断
-  - T14 近合并冲突 rebase
-  - T15 重启恢复核对 + 暂停/恢复
-  - T16 janitor（安全清理过期 worktree）
-  - T17 对 Jarvis 测试仓库的端到端试点
+- 已完成：工单 T01–T16（状态层、GitHub 网关、Worktree、调度器、独立评审 + 合并控制器、合并后 CI 验证 + 仓库级熔断、近合并冲突 rebase、重启核对 + 暂停/恢复、janitor 清理）。
+  最新提交：`54ecffd`（T16 janitor）。
+  T13 起网页有工厂只读面板（状态总览 + 熔断解除）；完整操作入口未做。
+- 待做：T17 对 Jarvis 测试仓库的端到端试点（真实 issue → 派发 → PR → 评审 → 人工合并 → CI 验证 → janitor 收尾）。
 - 工单与证据（本地文件，不入库）：`.scratch/software-factory/issues/` 与 `.scratch/software-factory/evidence/`。
 
 ## 模块职责
@@ -25,6 +21,9 @@
   滚动并发不超过 2（默认），任务完成自动补位。
 - `app/factory/merge_controller.py` 合并控制器：独立评审任务（另起 Codex 线程，非开发线程自查）；
   verdict 必须与 head SHA 匹配才合并；同 (仓库, 目标分支) 串行锁；合并后重读核实，异常记事件。
+- `app/factory/janitor.py` janitor：默认 dry-run；9 项安全条件全过 + 显式 confirm 才删
+  worktree，分支另需 delete_branches；删除失败不推进状态，记事件流水待重试；
+  启动/周期扫描仅 dry-run，永不自动删除。
 
 ## 库级调用（现阶段唯一用法）
 
@@ -70,3 +69,6 @@ python -m pytest tests/test_factory_scheduler.py tests/test_factory_merge_contro
 - 工厂默认关闭（feature flag），不影响第 1–8 章的普通任务流程。
 - Codex/Jarvis 引擎只在任务授权的 workspace 内读写/执行。
 - 读 PR / 合并异常 fail-closed：记事件并拒绝合并，不静默放行。
+- janitor 永不自删：启动扫描与周期循环只 dry-run（间隔 `ld_factory_janitor_interval_s`，
+  默认 3600s；总开关 `ld_factory_janitor_enabled`）；删除只经 `POST /api/factory/janitor` 显式确认；
+  任一条件缺失或未知 → kept，不删。
