@@ -43,11 +43,11 @@ _IN_PROGRESS_MARKERS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PI
 JANITOR_CONDITIONS: tuple[tuple[str, str], ...] = (
     ("ownership", "该 worktree 路径在 git worktree list 中可归属（缺失按 drift 处理，由 no-local-only 兜底）"),
     ("path-scope", "worktree 路径在注册项目的 worktree_root 内"),
-    ("merged-verified", "merged 事件记录的 head sha 与合并台账 merged 行一致"),
+    ("merged-verified", "merged 事件的 pr 对应合并台账 merged 行，交付 head 取台账 head_sha"),
     ("no-active-run", "无租约持有者、且无未完成任务占用该 workspace"),
     ("clean-workspace", "git status 干净且无 rebase/merge/cherry-pick 进行中标记"),
     ("no-local-only", "分支无仅本地、未推送远端的提交"),
-    ("head-delivered", "本地分支 head 与 merged 交付 sha 一致"),
+    ("head-delivered", "本地分支 head 与交付 head（台账 head_sha）一致"),
     ("no-external", "worktree_root 内无台账外的游离 worktree"),
     ("unknown-keep", "任何条件 unknown 一律保守保留（fail-closed）"),
 )
@@ -275,20 +275,33 @@ class Janitor:
             c["path-scope"] = _cond(
                 "fail", f"path={cp} 不在 worktree_root={root_cp} 内")
 
-        # merged-verified
+        # merged-verified：交付 head 以合并台账 head_sha 为准（合并时
+        # --match-head-commit 锁定的 PR head）；交叉核对最近 merged 事件
+        # 的 pr 对应台账 merged 行。merged 事件 sha 是合并提交（T13 base CI
+        # 消费），与交付 head 不同值，不得交叉比对。
         sha: str | None = None
+        ev_pr: int | None = None
         for ev in reversed(await self._store.events("merged", issue["issue_id"])):
             m = _MERGED_RE.search(ev["result"] or "")
             if m:
-                sha = m.group(1)
+                ev_pr = int(m.group(2))
                 break
-        if sha is None:
-            c["merged-verified"] = _cond("unknown", "无 merged 事件或 sha 未定")
+        if ev_pr is None:
+            c["merged-verified"] = _cond("unknown", "无 merged 事件或 pr 未定")
         else:
-            ok = any(r["state"] == "merged" and r["head_sha"] == sha
-                     for r in await self._store.list_merges(repo_id))
-            c["merged-verified"] = _cond("pass" if ok else "fail", f"sha={sha}")
-            c["merged-verified"]["sha"] = sha
+            rows = [
+                r
+                for r in await self._store.list_merges(repo_id)
+                if r["state"] == "merged" and r["pr_number"] == ev_pr
+            ]
+            if not rows:
+                c["merged-verified"] = _cond("fail", f"pr={ev_pr} 无 merged 台账行")
+            else:
+                sha = max(rows, key=lambda r: r["updated_at"])["head_sha"]
+                c["merged-verified"] = _cond(
+                    "pass", f"delivered head={sha} (ledger pr={ev_pr})"
+                )
+                c["merged-verified"]["sha"] = sha
 
         # no-active-run
         holder_now = await self._store.lease_holder(f"wt:{issue['issue_id']}")
