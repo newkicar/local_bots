@@ -32,10 +32,21 @@ from app.approval import ApprovalGate
 from app.auto_approve import MODES, AutoApprover
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
+from app.factory.github import GhError, GitHubGateway
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.janitor import Janitor
+from app.factory.merge_controller import MergeController
+from app.factory.scheduler import (
+    FactoryScheduler,
+    ensure_captain_identity,
+    ensure_reviewer_identity,
+)
 from app.factory.store import FactoryStore
-from app.factory.worktrees import SubprocessGitRunner
+from app.factory.worktrees import (
+    GitRunner,
+    SubprocessGitRunner,
+    WorktreeManager,
+)
 from app.followup import handle_task_event
 from app.memory import MemoryStore
 from app.permissions import Blacklist, coarse_task_policy
@@ -51,6 +62,7 @@ logger = logging.getLogger(__name__)
 RECONCILE_TIMEOUT_S: float = 120.0
 AGENT_SYNC_TIMEOUT_S: float = 60.0
 JANITOR_STARTUP_SCAN_TIMEOUT_S: float = 30.0
+FACTORY_RECONCILE_TIMEOUT_S: float = 30.0
 
 class SSEHub:
     """把 TaskManager 通知事件广播给所有 SSE 订阅者（只推状态迁移，不逐字流式）。"""
@@ -132,6 +144,8 @@ def create_app(
     secretary: Secretary | None = None,
     secretary_factory: Callable[[TaskManager, Dispatcher, Settings], Secretary] | None = None,
     agent_sync_providers: list[DiscoveryProvider] | None = None,
+    factory_gateway: GitHubGateway | None = None,
+    factory_git_runner: GitRunner | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     settings.ld_data_dir.mkdir(parents=True, exist_ok=True)
@@ -146,9 +160,14 @@ def create_app(
     conv_store = ConversationStore(settings.conversations_db_path)
 
     async def _notify(event: dict[str, Any]) -> None:
-        """票 14：任务状态事件 → SSE 广播 + 对话跟进报告（确定性闭环）。"""
+        """票 14：任务状态事件 → SSE 广播 + 对话跟进报告（确定性闭环）。
+
+        票 19：终态事件转发工厂调度器（非终态早退、无锁、无递归；
+        嵌套 create_task 仅产生 queued 事件即终止）。
+        """
         await hub.publish(event)
         await handle_task_event(event, tm, conv_store, hub)
+        await scheduler.on_task_state(event)
 
     tm = TaskManager(settings.tasks_db_path, notify=_notify)
     catalog = AgentCatalog(settings.tasks_db_path,
@@ -184,6 +203,20 @@ def create_app(
             if secretary_factory is not None
             else Secretary(tm, dispatcher, settings, memory=memory, router=router)
         )
+
+    # 票 19：工厂服务接线——调度器/网关/合并控制器随服务生命周期构造；
+    # 测试经 factory_gateway / factory_git_runner 注入 fake（默认真实 gh 子进程网关
+    # 与 git 子进程 runner；WorktreeManager 与调度器共享同一 git runner）
+    git = factory_git_runner if factory_git_runner is not None else SubprocessGitRunner()
+    gateway = factory_gateway if factory_gateway is not None else GitHubGateway()
+    wt = WorktreeManager(factory_store, git, holder="scheduler")
+    mc = MergeController(factory_store, gateway)
+    scheduler = FactoryScheduler(
+        factory_store, gateway, wt, tm, git_runner=git, merge_controller=mc
+    )
+    factory_stop = asyncio.Event()
+    # 注意：FastAPI 实例 app 在下方 lifespan 定义后才创建，app.state.factory_*
+    # 注入统一放在 create_app 尾部（见 app.state.factory_scheduler 段）
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -279,10 +312,70 @@ def create_app(
             janitor_task = asyncio.create_task(_janitor_loop())
             app.state._bg_tasks.add(janitor_task)
             janitor_task.add_done_callback(app.state._bg_tasks.discard)
+        # 票 19：工厂调度器服务接线——身份 ensure（幂等）+ 限时启动核对 + 周期循环。
+        # 工厂是附加能力：身份/网关/核对失败只记日志，不阻断服务启动。
+        try:
+            await ensure_captain_identity(catalog)
+            await ensure_reviewer_identity(catalog)
+        except Exception:
+            logger.exception(
+                "工厂调度器：captain/reviewer 身份登记失败（工厂派发保持 fail-closed）")
+        if settings.ld_factory_scheduler_enabled:
+            try:
+                await gateway.ensure_ready()
+            except (GhError, OSError):
+                logger.warning(
+                    "工厂调度器：gh 网关未就绪（周期循环继续运行，派发保持 fail-closed）")
+            try:
+                await asyncio.wait_for(
+                    scheduler.reconcile_on_restart(),
+                    timeout=FACTORY_RECONCILE_TIMEOUT_S)
+                logger.info("lifespan factory reconcile_on_restart 完成")
+            except Exception:
+                logger.critical(
+                    "工厂调度器：启动 reconcile_on_restart 失败或超限时 %.0fs"
+                    "（不阻断启动，下轮循环再对账）",
+                    FACTORY_RECONCILE_TIMEOUT_S, exc_info=True)
+
+            async def _factory_loop() -> None:
+                """票 19 周期循环：poll()（含在飞基线复核）→ auto_merge 仓库合并尝试。
+
+                poll() 已含 _verify_bases_locked（T13 live trigger），故不重复调用
+                verify_bases；单步异常记日志吞掉、不打断循环；与任务回调的竞争由
+                调度器派发锁处理（嵌套回调仅产生 queued 事件即终止，无递归）。
+                """
+                while True:
+                    try:
+                        await scheduler.poll()
+                        for project in await factory_store.list_projects():
+                            repo_id = project["repo_id"]
+                            flags = await factory_store.get_feature_flags(
+                                repo_id)
+                            if not (flags.get("enabled")
+                                    and flags.get("auto_merge")):
+                                continue
+                            for issue in await factory_store.list_issues(
+                                    repo_id, state="WAITING_CI"):
+                                await mc.attempt_merge(issue["issue_id"])
+                    except Exception:
+                        logger.exception(
+                            "工厂调度循环本轮失败（跳过，循环继续）")
+                    try:
+                        await asyncio.wait_for(
+                            factory_stop.wait(),
+                            timeout=settings.ld_factory_scheduler_interval_s)
+                    except TimeoutError:
+                        continue
+                    return
+
+            factory_task = asyncio.create_task(_factory_loop())
+            app.state._bg_tasks.add(factory_task)
+            factory_task.add_done_callback(app.state._bg_tasks.discard)
         try:
             yield
         finally:
             janitor_stop.set()
+            factory_stop.set()
             # 先收尾后台摘要任务（强引用防 GC；不 await 丢失结果语义）
             bg = [t for t in app.state._bg_tasks if not t.done()]
             if bg:
@@ -309,6 +402,12 @@ def create_app(
     app.state.submission = submission
     app.state.trust = trust
     app.state._bg_tasks: set[asyncio.Task] = set()
+    # 票 19：工厂服务组件暴露（对象在上方已构造，此处 app 才存在）
+    app.state.factory_gateway = gateway
+    app.state.factory_worktrees = wt
+    app.state.factory_merge_controller = mc
+    app.state.factory_scheduler = scheduler
+    app.state.factory_stop = factory_stop
 
     async def _auth(request: Request) -> None:
         header = request.headers.get("authorization", "")

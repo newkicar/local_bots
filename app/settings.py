@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     # 票 16：Janitor（worktree/分支清理）——启动/周期仅 dry-run，删除只经显式确认
     ld_factory_janitor_enabled: bool = True
     ld_factory_janitor_interval_s: int = 3600
+    # 票 19：工厂调度器服务接线——周期循环（poll / 基线 CI 复核 / auto_merge 合并尝试）
+    ld_factory_scheduler_enabled: bool = True
+    ld_factory_scheduler_interval_s: int = 300
 
     @property
     def tasks_db_path(self) -> Path:
