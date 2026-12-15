@@ -16,6 +16,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,12 @@ DEFAULT_CAPS: dict[str, Any] = {
 
 _GREP_MAX_FILE_BYTES = 1_000_000    # grep 跳过大文件（避免慢速全盘读取）
 _HISTORY_MAX = 40                  # chat 携带的对话历史上限
+
+
+# 票 22：任务级对话上下文变量（chat() 入口设置，factory_intake 读取透传）：
+# 绑定当前 asyncio 任务，并发 chat 互不交叉；退出 reset token 防泄到下一调用。
+_intake_conversation: ContextVar[str | None] = ContextVar(
+    "intake_conversation", default=None)
 
 SYSTEM_PROMPT = """你是"Local Dots"的秘书：帮用户用自然语言派发后台任务、追问并汇总结果。严格遵守：
 1. 派活：一次性任务用 submit_task；长期会话用 start_agent_session（后续用 followup_task 在同一任务内追问）。
@@ -139,9 +146,25 @@ class Secretary:
     # ---------- 对话入口 ----------
 
     async def chat(
-        self, message: str, history: list[dict[str, str]] | None = None
+        self, message: str, history: list[dict[str, str]] | None = None,
+        *, conversation_id: str | None = None
     ) -> dict[str, Any]:
-        """自然语言消息 → {"reply", "task_ids"}；本次调用不等待任务完成。"""
+        """自然语言消息 → {"reply", "task_ids"}；本次调用不等待任务完成。
+
+        票 22：conversation_id 为来源对话；该对话内 factory_intake 提交
+        绑定此对话，工厂终态结果回推到该对话。
+        """
+        token = _intake_conversation.set(conversation_id)
+        try:
+            return await self._chat_impl(message, history)
+        finally:
+            _intake_conversation.reset(token)
+
+    async def _chat_impl(
+            self, message: str,
+            history: list[dict[str, str]] | None = None
+    ) -> dict[str, Any]:
+        """chat 正文（票 22：对话上下文变量由 chat() 入口设置，任务级隔离）。"""
         msgs: list[BaseMessage] = []
         for h in (history or [])[-_HISTORY_MAX:]:
             role = str(h.get("role", ""))
@@ -591,7 +614,9 @@ class Secretary:
                 """对已登记仓库提交开发任务（软件工厂 intake，异步）。
                 repo_id：已登记仓库 id；description：自然语言需求或 bug 描述。"""
                 try:
-                    out = await self._factory_intake.submit(repo_id, description)
+                    out = await self._factory_intake.submit(
+                        repo_id, description,
+                        conversation_id=_intake_conversation.get())
                     return json.dumps(out, ensure_ascii=False)
                 except Exception as exc:  # 工具永不向 LLM 抛异常
                     return _jerr(f"工厂任务提交失败: {exc}")

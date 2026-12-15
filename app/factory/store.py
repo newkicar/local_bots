@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS factory_request(
     planner_task_id TEXT,
     plan_json TEXT,
     issues_created TEXT,
+    conversation_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(repo_id, idem_key)
@@ -189,10 +190,11 @@ class FactoryStore:
             if col not in cols:
                 await self._db.execute(f"ALTER TABLE factory_event ADD COLUMN {col} TEXT")
                 await self._db.commit()
-        # 票 20：旧库补齐 factory_request 的 planner 三列（幂等）
+        # 票 20/22：旧库补齐 factory_request 扩展列（幂等）
         async with self._db.execute("PRAGMA table_info(factory_request)") as cur:
             req_cols = {r[1] for r in await cur.fetchall()}
-        for col in ("planner_task_id", "plan_json", "issues_created"):
+        for col in ("planner_task_id", "plan_json", "issues_created",
+                    "conversation_id"):
             if col not in req_cols:
                 await self._db.execute(
                     f"ALTER TABLE factory_request ADD COLUMN {col} TEXT")
@@ -354,12 +356,15 @@ class FactoryStore:
     _REQUEST_COLS = (
         "request_id", "repo_id", "kind", "spec_ref", "idem_key",
         "state", "planner_task_id", "plan_json", "issues_created",
+        "conversation_id",
         "created_at", "updated_at",
     )
 
     async def create_request(self, repo_id: str, kind: str, *,
                              spec_ref: str | None = None,
-                             idem_key: str | None = None) -> dict[str, Any]:
+                             idem_key: str | None = None,
+                             conversation_id: str | None = None
+                             ) -> dict[str, Any]:
         if idem_key is not None:
             async with self.db.execute(
                 "SELECT request_id FROM factory_request WHERE repo_id=? AND idem_key=?",
@@ -375,9 +380,11 @@ class FactoryStore:
             ts = _now()
             await self.db.execute(
                 "INSERT INTO factory_request("
-                "request_id, repo_id, kind, spec_ref, idem_key, state, created_at, updated_at) "
-                "VALUES(?,?,?,?,?,'created',?,?)",
-                (request_id, repo_id, kind, spec_ref, idem_key, ts, ts),
+                "request_id, repo_id, kind, spec_ref, idem_key, state, "
+                "conversation_id, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,'created',?,?,?)",
+                (request_id, repo_id, kind, spec_ref, idem_key,
+                 conversation_id, ts, ts),
             )
             await self.db.commit()
             got = await self.get_request(request_id)

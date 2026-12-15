@@ -140,7 +140,9 @@ class IntakeService:
         self._create_lock = asyncio.Lock()  # 事件路径/周期补建不并发建同批 issue
 
     # ---------- 提交（Secretary 工具与 API 共用同一入口） ----------
-    async def submit(self, repo_id: str, description: str) -> dict[str, Any]:
+    async def submit(self, repo_id: str, description: str,
+                     *, conversation_id: str | None = None
+                     ) -> dict[str, Any]:
         desc = (description or "").strip()
         proj = await self._store.get_project(repo_id)
         if proj is None:
@@ -154,7 +156,8 @@ class IntakeService:
             return {"ok": False, "error": "description empty"}
         idem_key = f"intake:{repo_id}:{sha1(desc.encode()).hexdigest()[:16]}"
         row = await self._store.create_request(
-            repo_id, "intake", spec_ref=desc, idem_key=idem_key)
+            repo_id, "intake", spec_ref=desc, idem_key=idem_key,
+            conversation_id=conversation_id)
         state = row["state"]
         if state == "planned":
             return self._planned_view(row)

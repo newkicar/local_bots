@@ -27,10 +27,13 @@ class MergeController:
     """issue 合并入口（WAITING_CI 合格性重读 + head 锁定合并）。"""
 
     def __init__(self, store: Any, gateway: GitHubGateway,
-                 merge_method: str = "merge") -> None:
+                 merge_method: str = "merge", *,
+                 reporter: Any = None) -> None:
         self._store = store
         self._gw = gateway
         self._merge_method = merge_method
+        # 票 22：终态报告 reporter（可选；None=不回推）
+        self._reporter = reporter
         # (repo, base_ref) 串行合并锁（FIFO）；_held = 合并后验证期（T13 消费）
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._held: set[tuple[str, str]] = set()
@@ -250,6 +253,9 @@ class MergeController:
                 "merge_uncertain", issue_id, "MERGING", "BLOCKED",
                 idem_key=f"merge-uncertain-event:{issue_id}:{head}",
                 result=f"pr={pr_number};head={head}")
+            # 票 22：终态 BLOCKED 回推（fail 隔离，见 reporting.py）
+            if self._reporter is not None:
+                await self._reporter.report_issue(issue_id)
             return {"merged": False, "reason": "merge-uncertain"}
         await self._store.set_merge_state(
             merge["merge_id"], "merged",

@@ -260,7 +260,8 @@ class FactoryScheduler:
                  git_runner: GitRunner | None = None, agent_id: str = CAPTAIN_AGENT_ID,
                  dependency_check: DependencyCheck | None = None,
                  rolling_limit: int = 2,
-                 merge_controller: Any = None) -> None:
+                 merge_controller: Any = None,
+                 reporter: Any = None) -> None:
         self._store = store
         self._gateway = gateway
         self._worktrees = worktrees
@@ -276,6 +277,8 @@ class FactoryScheduler:
         self._rolling_limit = max(1, int(rolling_limit))
         # T13 修复：合并控制器（可选）透传给熔断器，绿 CI 时归还合并锁
         self._merge_controller = merge_controller
+        # 票 22：终态报告 reporter（透传给冷断器）
+        self._reporter = reporter
         self._poll_lock = asyncio.Lock()
 
     # ---------- 就绪判定 ----------
@@ -496,7 +499,8 @@ class FactoryScheduler:
         + 仓库级熔断（不自动恢复）；幂等稳定键。
         """
         breaker = IntegrationBreaker(
-            self._store, self._gateway, self._merge_controller)
+            self._store, self._gateway, self._merge_controller,
+            reporter=self._reporter)
         out: list[dict[str, Any]] = []
         for project in await self._store.list_projects():
             repo_id = project["repo_id"]

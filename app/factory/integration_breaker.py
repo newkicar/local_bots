@@ -27,11 +27,14 @@ class IntegrationBreaker:
     """合并后目标分支 CI 验证（VERIFYING_BASE → DONE / INTEGRATION_FAILED）。"""
 
     def __init__(self, store: Any, gateway: GitHubGateway | None = None,
-                 controller: Any = None) -> None:
+                 controller: Any = None, *,
+                 reporter: Any = None) -> None:
         self._store = store
         self._gw = gateway
         # 合并控制器（可选）：验证完成后释放 (repo, base) 合并锁
         self._controller = controller
+        # 票 22：终态报告 reporter（可选；绿→DONE / 红→INTEGRATION_FAILED 回推）
+        self._reporter = reporter
 
     # ---------- 对外 API ----------
 
@@ -73,6 +76,9 @@ class IntegrationBreaker:
                 idem_key=f"base-verified-event:{issue_id}:{check_ref}",
                 result=f"pr={pr};sha={check_ref};checks={len(runs)}")
             await self._release(issue_id)
+            # 票 22：绿链终态 DONE 回推（fail 隔离）
+            if self._reporter is not None:
+                await self._reporter.report_issue(issue_id)
             return {"verified": True}
         await self._store.append_event(
             "base_verify_pending", issue_id, "VERIFYING_BASE", "VERIFYING_BASE",
@@ -113,6 +119,9 @@ class IntegrationBreaker:
             result=detail)
         await self._set_breaker(repo, detail, check_ref)
         await self._release(issue_id)
+        # 票 22：红链终态 INTEGRATION_FAILED 回推（fail 隔离）
+        if self._reporter is not None:
+            await self._reporter.report_issue(issue_id)
         return {"verified": False, "reason": "integration-failed"}
 
     async def _set_breaker(self, repo: str, detail: str,

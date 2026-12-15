@@ -37,6 +37,7 @@ from app.factory.intake import IntakeService
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.janitor import Janitor
 from app.factory.merge_controller import MergeController
+from app.factory.reporting import FactoryReporter
 from app.factory.scheduler import (
     FactoryScheduler,
     ensure_captain_identity,
@@ -125,6 +126,7 @@ class FactoryBreakerClear(BaseModel):
 class FactoryIntakeRequest(BaseModel):
     repo_id: str
     description: str
+    conversation_id: str | None = None  # 票 22：可选来源对话（回推绑定）
 
 
 async def janitor_cycle(janitor, store, repo_id: str) -> dict[str, Any]:
@@ -237,10 +239,12 @@ def create_app(
     git = factory_git_runner if factory_git_runner is not None else SubprocessGitRunner()
     gateway = factory_gateway if factory_gateway is not None else GitHubGateway()
     wt = WorktreeManager(factory_store, git, holder="scheduler")
-    mc = MergeController(factory_store, gateway)
+    # 票 22：终态结果回推来源对话（复用对话归档 + SSE 刷新通道；fail 隔离）
+    reporter = FactoryReporter(factory_store, conv_store, hub)
+    mc = MergeController(factory_store, gateway, reporter=reporter)
     scheduler = FactoryScheduler(
-        factory_store, gateway, wt, tm, git_runner=git, merge_controller=mc
-    )
+        factory_store, gateway, wt, tm, git_runner=git, merge_controller=mc,
+        reporter=reporter)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
     intake = IntakeService(
@@ -645,7 +649,9 @@ def create_app(
             cid = created["conversation_id"]
             existing = created
         await conv_store.append_message(cid, "user", body.message)
-        res = await sec.chat(body.message, body.history or None)
+        # 票 22：对话上下文透传秘书（factory_intake 回推绑定来源对话）
+        res = await sec.chat(body.message, body.history or None,
+                             conversation_id=cid)
         await conv_store.append_message(cid, "assistant", res["reply"])
         await conv_store.link_tasks(cid, res["task_ids"])
         title = existing.get("title")
@@ -753,7 +759,8 @@ def create_app(
     async def factory_intake_submit(body: FactoryIntakeRequest) -> dict[str, Any]:
         """票 20：intake 统一入口（与 Secretary 对话入口共用同一 IntakeService）。"""
         return await app.state.factory_intake.submit(
-            body.repo_id, body.description)
+            body.repo_id, body.description,
+            conversation_id=body.conversation_id)
 
     @app.post("/api/factory/janitor", dependencies=[auth])
     async def factory_janitor(body: FactoryJanitorRequest) -> dict[str, Any]:
