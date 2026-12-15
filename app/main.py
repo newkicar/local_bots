@@ -33,7 +33,9 @@ from app.auto_approve import MODES, AutoApprover
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
 from app.factory.integration_breaker import IntegrationBreaker
+from app.factory.janitor import Janitor
 from app.factory.store import FactoryStore
+from app.factory.worktrees import SubprocessGitRunner
 from app.followup import handle_task_event
 from app.memory import MemoryStore
 from app.permissions import Blacklist, coarse_task_policy
@@ -48,6 +50,7 @@ logger = logging.getLogger(__name__)
 # 启动步限时（防僵尸）：reconcile 超期→崩溃（DB 状态可重入）；agent sync 超期→跳过
 RECONCILE_TIMEOUT_S: float = 120.0
 AGENT_SYNC_TIMEOUT_S: float = 60.0
+JANITOR_STARTUP_SCAN_TIMEOUT_S: float = 30.0
 
 class SSEHub:
     """把 TaskManager 通知事件广播给所有 SSE 订阅者（只推状态迁移，不逐字流式）。"""
@@ -103,6 +106,12 @@ class CreateConversationRequest(BaseModel):
 
 class FactoryBreakerClear(BaseModel):
     repo_id: str
+
+
+class FactoryJanitorRequest(BaseModel):
+    repo_id: str
+    confirm: bool = False
+    delete_branches: bool = False
 
 
 class AgentSyncRequest(BaseModel):
@@ -224,9 +233,56 @@ def create_app(
                 logger.info("lifespan agent-sync 耗时 %.3fs", time.perf_counter() - t2)
         dispatcher.start()
         gate.start()
+        janitor_stop = asyncio.Event()
+        app.state.janitor_stop = janitor_stop
+        if settings.ld_factory_janitor_enabled:
+            janitor = Janitor(factory_store, SubprocessGitRunner(),
+                              task_manager=tm, holder="janitor")
+
+            async def _janitor_loop() -> None:
+                for project in await factory_store.list_projects():
+                    if not (await factory_store.get_feature_flags(
+                            project["repo_id"])).get("enabled", False):
+                        continue
+                    try:
+                        await asyncio.wait_for(
+                            janitor.scan(project["repo_id"]),
+                            timeout=JANITOR_STARTUP_SCAN_TIMEOUT_S)
+                    except Exception:
+                        logger.exception(
+                            "janitor startup scan failed for %s (skipped)",
+                            project["repo_id"])
+                while True:
+                    try:
+                        await asyncio.wait_for(
+                            janitor_stop.wait(),
+                            timeout=settings.ld_factory_janitor_interval_s)
+                    except TimeoutError:
+                        pass
+                    if janitor_stop.is_set():
+                        return
+                    for project in await factory_store.list_projects():
+                        if not (await factory_store.get_feature_flags(
+                                project["repo_id"])).get("enabled", False):
+                            continue
+                        try:
+                            report = await janitor.scan(project["repo_id"])
+                            logger.info(
+                                "janitor dry-run %s: would_clean=%s kept=%s external=%s",
+                                project["repo_id"], report["would_clean"],
+                                report["kept"], report["external"])
+                        except Exception:
+                            logger.exception(
+                                "janitor periodic scan failed for %s",
+                                project["repo_id"])
+
+            janitor_task = asyncio.create_task(_janitor_loop())
+            app.state._bg_tasks.add(janitor_task)
+            janitor_task.add_done_callback(app.state._bg_tasks.discard)
         try:
             yield
         finally:
+            janitor_stop.set()
             # 先收尾后台摘要任务（强引用防 GC；不 await 丢失结果语义）
             bg = [t for t in app.state._bg_tasks if not t.done()]
             if bg:
@@ -543,6 +599,15 @@ def create_app(
                 await factory_store.is_integration_breaker_active(
                     body.repo_id),
         }
+
+    @app.post("/api/factory/janitor", dependencies=[auth])
+    async def factory_janitor(body: FactoryJanitorRequest) -> dict[str, Any]:
+        if await factory_store.get_project(body.repo_id) is None:
+            raise HTTPException(status_code=404, detail="project not registered")
+        janitor = Janitor(factory_store, SubprocessGitRunner(),
+                          task_manager=tm, holder="janitor-web")
+        return await janitor.clean(body.repo_id, confirm=body.confirm,
+                                   delete_branches=body.delete_branches)
 
     @app.get("/api/events", dependencies=[auth])
     async def events() -> StreamingResponse:

@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     ld_agent_auto_enable_user_profiles: bool = False
     ld_agent_auto_enable_project_profiles: bool = False
     ld_project_trust_required: bool = True
+    # 票 16：Janitor（worktree/分支清理）——启动/周期仅 dry-run，删除只经显式确认
+    ld_factory_janitor_enabled: bool = True
+    ld_factory_janitor_interval_s: int = 3600
 
     @property
     def tasks_db_path(self) -> Path:
