@@ -123,6 +123,75 @@ def canonical_case_path(p: str) -> str:
         rebuilt = parent + child
     return rebuilt if rebuilt != norm else p
 
+class _PopenPipe:
+    """单根 Popen 管道：阻塞 read 经线程池执行。
+
+    os.read 有数据即返回（短读，至多 n 字节），与 asyncio StreamReader 分块语义
+    一致；read(-1) 读到 EOF 为止。
+    """
+
+    def __init__(self, raw: Any) -> None:
+        self._fd = raw.fileno()
+
+    async def read(self, n: int = -1) -> bytes:
+        return await asyncio.get_running_loop().run_in_executor(None, self._read_sync, n)
+
+    def _read_sync(self, n: int) -> bytes:
+        if n < 0:
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(self._fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        return os.read(self._fd, n)
+
+
+class _PopenStdin:
+    """Popen stdin：write 同步阻塞、drain 空操作、close 同步（适配器兼容两种 close）。"""
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+
+    def write(self, data: bytes) -> None:
+        self._raw.write(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self._raw.close()
+
+
+class _PopenBridge:
+    """同步 subprocess.Popen 的异步进程面（CodexAdapter.execute() 使用）。
+
+    背景：Python 3.14 Windows proactor 下 asyncio.create_subprocess_exec 报
+    WinError 5（git/gh 实测），改线程池 + 同步 Popen。只覆盖适配器实际用到的
+    接口：stdout 分块 read、stderr read、wait、kill、pid、stdin write/drain/close；
+    注入的 spawner（测试）不走本桥。
+    """
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self._proc = proc
+        self.stdin = _PopenStdin(proc.stdin) if proc.stdin is not None else None
+        self.stdout = _PopenPipe(proc.stdout) if proc.stdout is not None else None
+        self.stderr = _PopenPipe(proc.stderr) if proc.stderr is not None else None
+        self.pid = proc.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._proc.returncode
+
+    def kill(self) -> None:
+        self._proc.kill()
+
+    async def wait(self) -> int:
+        rc = await asyncio.get_running_loop().run_in_executor(None, self._proc.wait)
+        return rc if rc is not None else 0
+
+
 class CodexAdapter(EngineAdapter):
     """codex exec 子进程（--json 事件流；resume 复用 session；stdin 注入 prompt）。"""
 
@@ -320,7 +389,13 @@ class CodexAdapter(EngineAdapter):
         cfn = getattr(subprocess, "CREATE_NO_WINDOW", None)
         if cfn:
             kwargs["creationflags"] = cfn
-        return await asyncio.create_subprocess_exec(*argv, **kwargs)
+        # Python 3.14 Windows proactor：create_subprocess_exec 报 WinError 5（实测），
+        # 改线程池 + 同步 Popen，经 _PopenBridge 提供 execute() 使用的异步进程面
+        #（语义不变：不拼 shell、参数数组、CREATE_NO_WINDOW、.cmd shim 经 cmd /c）
+        def _spawn() -> _PopenBridge:
+            return _PopenBridge(subprocess.Popen(argv, **kwargs))
+
+        return await asyncio.to_thread(_spawn)
 
     @staticmethod
     def _write_stdin_sync(proc: Any, prompt: str) -> None:
@@ -359,4 +434,4 @@ class CodexAdapter(EngineAdapter):
         if cfn:
             kw["creationflags"] = cfn
         with suppress(Exception):
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], **kw)
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False, **kw)

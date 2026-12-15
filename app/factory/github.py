@@ -1,7 +1,8 @@
 """GitHub Gateway：工厂访问 GitHub 的唯一出口（gh CLI 子进程统一封装，工单 06）。
 
 设计约束（ADR-0007 / 交接文档）：
-- runner 可注入：生产默认 SubprocessGhRunner（asyncio 子进程）；测试注入 fake runner
+- runner 可注入：生产默认 SubprocessGhRunner（线程池 Popen；Python 3.14 Windows proactor
+  的 create_subprocess_exec 报 WinError 5，实测后换）；测试注入 fake runner
   记录调用形状与顺序，不碰真实 GitHub。
 - 凭据只走本机 gh keyring：本模块从不传递 token 参数或环境变量，凭据永不回传环外。
 - 日志只输出子命令名与退出码，不输出任何参数值；异常消息对 stderr/stdout 尾段统一
@@ -18,7 +19,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import subprocess
 from typing import Literal, Protocol
 
 logger = logging.getLogger(__name__)
@@ -82,29 +85,43 @@ def _parse_json_docs(raw: str) -> list[object]:
 
 
 class SubprocessGhRunner:
-    """默认 runner：本机 gh 子过程（凭据由 gh keyring 持有，本过程不注入任何 token）。"""
+    """默认 runner：本机 gh 子过程（凭据由 gh keyring 持有，本过程不注入任何 token）。
+
+    二进制解析顺序：构造注入 gh_bin > 环境变量 LD_FACTORY_GH_BIN（完整路径；
+    服务进程 PATH 可能不含 gh，启动时用它钉死位置）> PATH 上的 gh。
+    """
+
+    def __init__(self, gh_bin: str | None = None) -> None:
+        self._gh = gh_bin or os.environ.get("LD_FACTORY_GH_BIN") or "gh"
 
     async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "gh", *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+        # Python 3.14 Windows proactor：create_subprocess_exec 报 WinError 5（实测），
+        # 改线程池 + 同步 Popen。语义不变：不拼 shell、参数数组、spawn 失败→127、超时→-1。
+        def _spawn() -> tuple[bool, int, str, str]:
+            # 线程池内同步 spawn，返回 (timed_out, rc, out, err)
+            p = subprocess.Popen(
+                [self._gh, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
+            try:
+                raw_out, raw_err = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+                return True, -1, "", f"gh timeout after {timeout:.0f}s"
+            rc = p.returncode if p.returncode is not None else 0
+            out = raw_out.decode("utf-8", errors="replace") if raw_out else ""
+            err = raw_err.decode("utf-8", errors="replace") if raw_err else ""
+            return False, rc, out, err
+
+        try:
+            timed_out, rc, out, err = await asyncio.to_thread(_spawn)
         except (FileNotFoundError, OSError) as exc:
             return GhResult(False, 127, "", f"gh executable not found: {exc}")
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout)
-        except TimeoutError:
-            proc.kill()
-            try:
-                await proc.wait()
-            except ProcessLookupError:
-                pass
-            return GhResult(False, -1, "", f"gh timeout after {timeout:.0f}s")
-        out = out.decode("utf-8", errors="replace") if out else ""
-        err = err.decode("utf-8", errors="replace") if err else ""
-        return GhResult(proc.returncode == 0, proc.returncode or 0, out, err)
+        if timed_out:
+            return GhResult(False, -1, "", err)
+        return GhResult(rc == 0, rc, out, err)
 
 
 class GitHubGateway:

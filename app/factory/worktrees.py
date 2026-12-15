@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 import re
+import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,31 +42,39 @@ class GitRunner(Protocol):
 
 
 class SubprocessGitRunner:
-    """默认 runner：spawn git（argv 数组，不拼 shell；FileNotFound→127；超时 kill+wait）。"""
+    """默认 runner：线程池同步 Popen spawn git（argv 数组，不拼 shell；
+    Python 3.14 Windows proactor 的 create_subprocess_exec 报 WinError 5，实测后换）。
+    语义不变：FileNotFound→127；Permission→127 blocked；超时→-1 kill+wait。"""
 
     async def run(self, args: list[str], *, timeout: float = 120.0) -> GitResult:
-        proc: asyncio.subprocess.Process | None = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "git", *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            return GitResult(proc.returncode == 0, proc.returncode or 0,
-                             out.decode(errors="replace"), err.decode(errors="replace"))
-        except FileNotFoundError:
-            return GitResult(False, 127, "", "git executable not found")
-        except PermissionError:
-            return GitResult(False, 127, "", "git spawn blocked by host")
-        except TimeoutError:
-            if proc is not None:
-                proc.kill()
-                try:
-                    await proc.wait()
-                except ProcessLookupError:
-                    pass
-            return GitResult(False, -1, "", f"git {' '.join(args[:4])} timed out after {timeout}s")
+        def _spawn() -> tuple[str, int, str, str]:
+            # 线程池内同步 spawn。返回 (err_kind, rc, out, err)；
+            # err_kind 非空时 (rc, out, err) 即对应失败形态
+            try:
+                p = subprocess.Popen(
+                    ["git", *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except FileNotFoundError:
+                return "not_found", 127, "", "git executable not found"
+            except PermissionError:
+                return "blocked", 127, "", "git spawn blocked by host"
+            try:
+                raw_out, raw_err = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+                return "timeout", -1, "", f"git {' '.join(args[:4])} timed out after {timeout}s"
+            rc = p.returncode if p.returncode is not None else 0
+            out = raw_out.decode(errors="replace") if raw_out else ""
+            err = raw_err.decode(errors="replace") if raw_err else ""
+            return "", rc, out, err
+
+        kind, rc, out, err = await asyncio.to_thread(_spawn)
+        if kind:
+            return GitResult(False, rc, out, err)
+        return GitResult(rc == 0, rc, out, err)
 
 
 class WorktreeError(RuntimeError):

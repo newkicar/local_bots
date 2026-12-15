@@ -237,6 +237,36 @@ async def test_default_runner_version_smoke():
         pytest.skip("gh spawn 被沙箱拦截，跳过默认 runner 冒烟")
     assert r.ok and "gh version" in r.stdout
 
+
+# 8b. gh 二进制解析（LD_FACTORY_GH_BIN 钉位，服务进程 PATH 无关） -------------------
+
+
+def test_subprocess_runner_default_gh_from_path(monkeypatch):
+    monkeypatch.delenv("LD_FACTORY_GH_BIN", raising=False)
+    from app.factory.github import SubprocessGhRunner
+    assert SubprocessGhRunner()._gh == "gh"
+
+
+def test_subprocess_runner_env_bin_wins(monkeypatch):
+    monkeypatch.setenv("LD_FACTORY_GH_BIN", "D:/bin/gh.exe")
+    from app.factory.github import SubprocessGhRunner
+    assert SubprocessGhRunner()._gh == "D:/bin/gh.exe"
+
+
+def test_subprocess_runner_injected_bin_wins_over_env(monkeypatch):
+    monkeypatch.setenv("LD_FACTORY_GH_BIN", "D:/bin/gh.exe")
+    from app.factory.github import SubprocessGhRunner
+    assert SubprocessGhRunner(gh_bin="D:/other/gh.exe")._gh == "D:/other/gh.exe"
+
+
+async def test_subprocess_runner_env_bin_spawn_failure_reported(monkeypatch):
+    """钉到不存在的完整路径 → 127 not found（证明 runner 真的用了 env 路径而非 PATH）。"""
+    monkeypatch.setenv("LD_FACTORY_GH_BIN", "Z:/definitely/missing/gh.exe")
+    from app.factory.github import SubprocessGhRunner
+    r = await SubprocessGhRunner().run(["--version"], timeout=10.0)
+    assert not r.ok and r.exit_code == 127
+    assert "gh executable not found" in r.stderr
+
 # 9. 读 PR（T11 独立评审：head SHA 绑定）-----------------------------------------
 
 
