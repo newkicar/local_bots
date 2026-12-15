@@ -190,67 +190,19 @@ powershell -File scripts\cloudflare_tunnel.ps1 run
 - **不要手动改 `~/.codex/config.toml`**：codex 的配置由 CLI 自己管，我们只是它的“调用方”。
 - 任务默认沙箱是 **只读**，只有你勾选“授权修改”或在审批环节批准后才会写文件；审批可以忽略，但它是最后一道保险，别疏忽了。
 
+
 ## 9. 软件工厂（开发中）
 
-> “一 Issue 一 PR”：在本机注册测试仓库，让 Codex 自动开发 GitHub Issue，
-> 独立评审通过后按“同仓库同目标分支串行”自动合并。
-> 后端流水线已建成（工单 T01–T12 完成）；网页入口尚未开放，现阶段按本章方式使用。
+软件工厂做的事：
 
-### 已经能做什么
+- 你在 GitHub 仓库里写一个 Issue。
+- 本机开发这个 Issue，开一个 PR。
+- 评审通过后，本机合并这个 PR。
 
-- **状态层** `app/factory/store.py`：SQLite 七表（项目/请求/issue/worktree/合并台账/事件/租约），
-  issue 状态机带 CAS 原子迁移 + 幂等键，重启不重复执行。
-- **GitHub 网关** `app/factory/github.py`：包 `gh` CLI，密钥自动脱敏；读 PR 失败一律 fail-closed 拒合并。
-- **Worktree** `app/factory/worktrees.py`：一 issue 一个独立 git worktree，路径冲突与单写者保护。
-- **调度器** `app/factory/scheduler.py`：就绪判定（开关/依赖/状态/base CI 四项）→ 派发 → 一 issue 一 PR，
-  滚动并发 ≤2（默认），任务完成自动补位。
-- **独立评审 + 合并控制器** `app/factory/merge_controller.py`：另起一个 Codex 评审任务（非开发线程自查），
-  verdict 必须与 head SHA 匹配才合并；同 (仓库,目标分支) 串行锁，合并后重读核实，异常记事件。
+当前状态：
 
-### 怎么用（库级调用，现阶段）
+- 后端流程已完成，共 4 个环节：状态管理、任务派发、独立评审、串行合并。
+- 网页入口还没做。你不能从网页或手机操作它。
+- 工厂默认关闭。关闭状态下，它不影响第 1–8 章的普通任务流程。
 
-前置条件：
-1. `gh` CLI 已登录且可用（`gh auth status`）；
-2. 已注册一个测试仓库（工单 03 的 test-repo，证据见 `.scratch/software-factory/`）；
-3. mimo2codex 模型网关在跑（codex 引擎依赖它）。
-
-最小组装（模式与 `tests/test_factory_scheduler.py` 一致）：
-
-```python
-from app.factory.store import FactoryStore
-from app.factory.github import GitHubGateway
-from app.factory.worktrees import WorktreeManager
-from app.factory.scheduler import FactoryScheduler
-
-store = FactoryStore("data/factory.db")
-gw = GitHubGateway()      # 默认走系统 gh CLI
-wtm = WorktreeManager(store)
-sched = FactoryScheduler(store, gw, wtm, task_manager)   # task_manager 为平台 TaskManager
-
-await store.set_feature_flags("owner/repo", enabled=True)   # 工厂总开关，默认关闭
-
-while True:
-    for evt in await sched.poll():        # 轮询推进：就绪 issue 派发 + 在飞任务补位
-        ...                                # 把事件接到你的任务回调
-# 开发任务完成 → 自动推分支开 PR：
-await sched.finish_dev_task(issue_id, task_id)
-# 评审任务完成 → 走合并控制器（head 锁定 + 串行合并）：
-await sched.finish_review_task(review_task_id)
-```
-（示例省略了 async 循环与异常分支，以测试文件为准。）
-
-验证整条流水线是否健康：
-
-```powershell
-python -m pytest tests/test_factory_scheduler.py tests/test_factory_merge_controller.py -q
-```
-
-### 还没做什么（工单 13–17）
-
-- T13 合并后 CI 复检与 base CI 熔断；T14 近合并冲突 rebase；
-- T15 重启恢复核对、暂停/恢复；T16 janitor（安全清理过期 worktree）；
-- T17 对 Jarvis 测试仓库的端到端试点。
-
-进度看 `.scratch/software-factory/issues/`（本地工单，不入库）；
-设计基线看仓库根 `Local_Dots_Software_Factory_Implementation_Handoff_V1.0.md`。
-安全上放心：工厂默认关闭（feature flag），不影响上面 1–8 章的普通任务流程。
+开发阶段的用法和进度，见 `docs/factory-dev-guide.md`。
