@@ -31,7 +31,9 @@
   合并后确认接受真实 gh 形状 `state=closed + merged=true`（`30ca914`）；人工决策走 human_transition 审计通道。
 - `app/factory/janitor.py` janitor：默认 dry-run；9 项安全条件全过 + 显式 confirm 才删
   worktree，分支另需 delete_branches；删除失败不推进状态，记事件流水待重试；
-  启动/周期扫描仅 dry-run，永不自动删除；路径判定固定在 ntpath 规范域（`f657733`）。
+  启动扫描恒 dry-run；周期循环默认 dry-run，按仓库 auto_clean=True 时切实删
+  （9 项门禁不变，删除失败记 cleanup-pending，不无限重试）；路径判定固定在
+  ntpath 规范域（`f657733`）。
 
 ## 库级调用（现阶段唯一用法）
 
@@ -82,6 +84,8 @@ python -m pytest tests/test_factory_scheduler.py tests/test_factory_merge_contro
 - Windows 非提权模式：dev/review 任务限定在单一可写根（sandbox_root；跨盘退化到 worktree_root，
   fail-closed 不放宽安全基线），引擎子代理只在该根内执行。
 - 读 PR / 合并异常 fail-closed：记事件并拒绝合并，不静默放行。
-- janitor 永不自删：启动扫描与周期循环只 dry-run（间隔 `ld_factory_janitor_interval_s`，
-  默认 3600s；总开关 `ld_factory_janitor_enabled`）；删除只经 `POST /api/factory/janitor` 显式确认；
-  任一条件缺失或未知 → kept，不删。
+- janitor 默认不删：启动扫描恒 dry-run；周期循环默认 dry-run，按仓库
+  auto_clean=True 时切实删（auto_clean 默认关、fail-closed；间隔
+  `ld_factory_janitor_interval_s`，默认 3600s；总开关 `ld_factory_janitor_enabled`）；
+  自动与手动删除都过 9 项门禁，删除失败记 cleanup-pending，不无限重试；
+  手动删除仍只经 `POST /api/factory/janitor` 显式确认；任一条件缺失或未知 → kept，不删。

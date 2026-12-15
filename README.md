@@ -206,5 +206,7 @@ powershell -File scripts\cloudflare_tunnel.ps1 run
 - 工厂默认关闭。关闭状态下，它不影响第 1–8 章的普通任务流程。
 - 开发过的 worktree 由清理器（janitor）负责。它默认只列清单不删东西（dry-run）；
   你明确确认、且 9 项安全条件全部满足时才删除；删失败会记进台账，稍后重试。
+  按仓库打开 auto_clean 开关（默认关闭）后，janitor 周期任务会自动删除符合
+  全部安全条件的 worktree 和分支；有疑点一律保留，不删。
 
 开发阶段的用法和进度，见 `docs/factory-dev-guide.md`。

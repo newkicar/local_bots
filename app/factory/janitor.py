@@ -6,7 +6,9 @@
 任何 unknown 一律保守保留（unknown-keep 元规则）。删除失败不 force、
 不清理现场，写 cleanup-pending 台账 + retry_at（Windows 锁场景）。
 
-周期任务（main.py lifespan）只走 dry-run 扫描，永不自动删除。
+周期任务（main.py lifespan 周期循环）默认 dry-run；按仓库 auto_clean 开关
+（默认关闭、fail-closed）打开时切实删 clean(confirm=True, delete_branches=True)，
+9 项门禁原样保留、只删 clean-eligible；启动扫描恒为 dry-run。
 """
 from __future__ import annotations
 

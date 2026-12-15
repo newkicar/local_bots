@@ -37,7 +37,8 @@ from typing import Any
 
 import aiosqlite
 
-DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False}
+DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
+                                        "auto_clean": False}
 
 # §6.3 合法迁移集合。PAUSED 额外 +1：可回到 prior_state 记录的现场态。
 _ISSUE_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -282,7 +283,8 @@ class FactoryStore:
         return merged
 
     async def set_feature_flags(self, repo_id: str, *, enabled: bool | None = None,
-                                auto_merge: bool | None = None) -> dict[str, Any]:
+                                auto_merge: bool | None = None,
+                                auto_clean: bool | None = None) -> dict[str, Any]:
         p = await self.get_project(repo_id)
         if p is None:
             raise KeyError(f"project not registered: {repo_id}")
@@ -292,6 +294,8 @@ class FactoryStore:
             flags["enabled"] = enabled
         if auto_merge is not None:
             flags["auto_merge"] = auto_merge
+        if auto_clean is not None:
+            flags["auto_clean"] = auto_clean
         await self.db.execute(
             "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
             (json.dumps(flags, sort_keys=True), _now(), repo_id),

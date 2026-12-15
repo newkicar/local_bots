@@ -296,6 +296,19 @@ class TestWebFactoryPanel:
             assert r.json()["integration_breaker"] is False
             st2 = c.get("/api/factory/status", headers=h).json()
             assert st2["breaker_active"] is False
+            row2 = next(p for p in st2["projects"] if p["repo_id"] == REPO)
+            assert row2["auto_clean"] is False
+
+            async def open_clean() -> None:
+                s = FactoryStore(settings.factory_db_path)
+                await s.init()
+                await s.set_feature_flags(REPO, auto_clean=True)
+                await s.close()
+
+            asyncio.run(open_clean())
+            st3 = c.get("/api/factory/status", headers=h).json()
+            row3 = next(p for p in st3["projects"] if p["repo_id"] == REPO)
+            assert row3["auto_clean"] is True
             assert c.post("/api/factory/breaker/clear",
                           json={"repo_id": "unknown/repo"},
                           headers=h).status_code == 404

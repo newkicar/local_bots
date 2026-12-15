@@ -127,6 +127,24 @@ class FactoryIntakeRequest(BaseModel):
     description: str
 
 
+async def janitor_cycle(janitor, store, repo_id: str) -> dict[str, Any]:
+    """T21 janitor 周期循环单仓处理：按仓库 auto_clean flag 选实删或 dry-run。
+
+    auto_clean=True -> clean(confirm=True, delete_branches=True)
+    （9 项门禁原样保留，只删 clean-eligible）；否则 -> scan() dry-run。
+    auto_clean 缺省 False（fail-closed）；启动扫描不经本函数，恒 dry-run。
+    """
+    flags = await store.get_feature_flags(repo_id)
+    if flags.get("auto_clean") is True:
+        report = await janitor.clean(repo_id, confirm=True,
+                                     delete_branches=True)
+        report["mode"] = "auto-clean"
+    else:
+        report = await janitor.scan(repo_id)
+        report["mode"] = "dry-run"
+    return report
+
+
 class FactoryJanitorRequest(BaseModel):
     repo_id: str
     confirm: bool = False
@@ -315,14 +333,18 @@ def create_app(
                                 project["repo_id"])).get("enabled", False):
                             continue
                         try:
-                            report = await janitor.scan(project["repo_id"])
+                            report = await janitor_cycle(
+                                janitor, factory_store, project["repo_id"])
                             logger.info(
-                                "janitor dry-run %s: would_clean=%s kept=%s external=%s",
-                                project["repo_id"], report["would_clean"],
-                                report["kept"], report["external"])
+                                "janitor %s: mode=%s would_clean=%s cleaned=%s "
+                                "kept=%s external=%s",
+                                project["repo_id"], report["mode"],
+                                report.get("would_clean"),
+                                report.get("cleaned"), report.get("kept"),
+                                report.get("external"))
                         except Exception:
                             logger.exception(
-                                "janitor periodic scan failed for %s",
+                                "janitor periodic cycle failed for %s",
                                 project["repo_id"])
 
             janitor_task = asyncio.create_task(_janitor_loop())
@@ -706,6 +728,7 @@ def create_app(
                 "base_ref": p["base_ref"],
                 "enabled": bool(flags.get("enabled")),
                 "auto_merge": bool(flags.get("auto_merge")),
+                "auto_clean": bool(flags.get("auto_clean")),
                 "integration_breaker": bool(flags.get("integration_breaker")),
                 "issue_counts": counts,
             })

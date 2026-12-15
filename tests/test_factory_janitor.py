@@ -34,6 +34,10 @@ GITDIR = BASE / "clone" / ".git" / "worktrees" / "issue-42"
 HEAD_SHA = "f" * 40
 BRANCH = "factory/issue-42"
 CP42 = canonicalize_windows_path(str(WT42))
+WT43 = WROOT / "issue-43"
+CP43 = canonicalize_windows_path(str(WT43))
+BRANCH43 = "factory/issue-43"
+GITDIR43 = BASE / "clone" / ".git" / "worktrees" / "issue-43"
 
 
 def _list_result(entries):
@@ -116,7 +120,8 @@ class FakeTaskManager:
         return [t for t in self._tasks if t.get("status") in self._ACTIVE]
 
 
-async def _seed(store, *, gh=42, done=True, merged=True, rec_state="ready", wt=CP42):
+async def _seed(store, *, gh=42, done=True, merged=True, rec_state="ready",
+                wt=CP42, branch=BRANCH):
     """造一条可查的 issue 台账链（+ 合并记录 + worktree 记录），返回 issue 行。"""
     await store.upsert_project(
         REPO, name="factory-test-repo", default_branch="master",
@@ -136,7 +141,7 @@ async def _seed(store, *, gh=42, done=True, merged=True, rec_state="ready", wt=C
         await store.append_event(
             "merged", issue["issue_id"], "MERGING", "VERIFYING_BASE",
             idem_key=f"seed-{gh}-merged-event", result=f"sha={HEAD_SHA};pr={gh}")
-    await store.record_worktree(issue["issue_id"], wt, BRANCH,
+    await store.record_worktree(issue["issue_id"], wt, branch,
                                idem_key=f"seed-{gh}-wt")
     await store.set_worktree_state(issue["issue_id"], wt, rec_state,
                                    idem_key=f"seed-{gh}-wt-state")
@@ -149,6 +154,9 @@ async def store():
     GITDIR.mkdir(parents=True)
     WT42.mkdir(parents=True)
     (WT42 / ".git").write_text(f"gitdir: {GITDIR}\n", encoding="utf-8")
+    GITDIR43.mkdir(parents=True)
+    WT43.mkdir(parents=True)
+    (WT43 / ".git").write_text(f"gitdir: {GITDIR43}\n", encoding="utf-8")
     st = FactoryStore(str(BASE / "factory.db"))
     await st.init()
     yield st
@@ -467,3 +475,136 @@ class TestJanitorEndpoint:
                        headers=h)
             assert r2.status_code == 200
             assert r2.json()["dry_run"] is False
+
+# ---------- T21 auto_clean：按仓库授权（默认关、fail-closed） ----------
+
+
+async def test_store_auto_clean_default_off_and_roundtrip(store):
+    """auto_clean 缺省 False（fail-closed）；开/关往返不动其他 flag。"""
+    from app.factory.store import DEFAULT_FLAGS
+    assert DEFAULT_FLAGS["auto_clean"] is False
+    assert (await store.get_feature_flags("no/such-repo"))["auto_clean"] is False
+    await store.upsert_project(
+        REPO, name="factory-test-repo", default_branch="master",
+        local_clone_path=CLONE, worktree_root=str(WROOT), base_ref="origin/master")
+    assert (await store.get_feature_flags(REPO))["auto_clean"] is False
+    opened = await store.set_feature_flags(REPO, auto_clean=True)
+    assert opened["auto_clean"] is True
+    assert opened["enabled"] is False and opened["auto_merge"] is False
+    closed = await store.set_feature_flags(REPO, auto_clean=False)
+    assert closed["auto_clean"] is False
+
+
+class _RecJanitor:
+    """记录 scan/clean 调用形态（janitor_cycle 接线验收，不触碰真实 Janitor）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def scan(self, repo_id: str) -> dict:
+        self.calls.append(("scan", repo_id))
+        return {"would_clean": 0, "kept": 0, "external": [], "candidates": []}
+
+    async def clean(self, repo_id: str, *, confirm: bool = False,
+                    delete_branches: bool = False) -> dict:
+        self.calls.append(("clean", repo_id, confirm, delete_branches))
+        return {"cleaned": 0, "kept": 0, "external": [], "candidates": []}
+
+
+async def test_janitor_cycle_dry_run_when_flag_off(store):
+    from app.main import janitor_cycle
+    j = _RecJanitor()
+    report = await janitor_cycle(j, store, REPO)
+    assert report["mode"] == "dry-run"
+    assert j.calls == [("scan", REPO)]
+
+
+async def test_janitor_cycle_auto_clean_when_flag_on(store):
+    from app.main import janitor_cycle
+    await store.upsert_project(
+        REPO, name="factory-test-repo", default_branch="master",
+        local_clone_path=CLONE, worktree_root=str(WROOT), base_ref="origin/master")
+    await store.set_feature_flags(REPO, auto_clean=True)
+    j = _RecJanitor()
+    report = await janitor_cycle(j, store, REPO)
+    assert report["mode"] == "auto-clean"
+    assert j.calls == [("clean", REPO, True, True)]
+
+
+def _matrix_queues(with_43: bool = True) -> FakeGitRunner:
+    """42 全通过基线；43 的读命令同样备好（实删只作用于 clean-eligible）。"""
+    entries = [(str(WT42), HEAD_SHA, BRANCH)]
+    if with_43:
+        entries.append((str(WT43), HEAD_SHA, BRANCH43))
+    q: dict[str, list] = {
+        "worktree list": [GitResult(True, 0, _list_result(entries), "")],
+        "status --porcelain": [GitResult(True, 0, "", "")] * 2,
+        "rev-list --count": [GitResult(True, 0, "0", "")] * 2,
+        f"rev-parse refs/heads/{BRANCH}": [GitResult(True, 0, HEAD_SHA, "")],
+        f"rev-parse refs/heads/{BRANCH43}": [GitResult(True, 0, HEAD_SHA, "")],
+        "worktree remove": [GitResult(True, 0, "", "")] * 2,
+        "worktree prune": [GitResult(True, 0, "", "")] * 2,
+        "branch -D": [GitResult(True, 0, "", "")] * 2,
+    }
+    return FakeGitRunner(q)
+
+
+async def test_auto_clean_matrix_flag_on(store):
+    """flag 开：42 全门禁通过实删（含分支）；43 因运行中任务保留；重跑幂等。"""
+    from app.factory.janitor import Janitor
+    i42 = await _seed(store, gh=42)
+    await _seed(store, gh=43, wt=CP43, branch=BRANCH43)
+    task = {"task_id": "T-43", "workspace": str(WT43), "status": "running"}
+    runner = _matrix_queues()
+    j = Janitor(store, runner, task_manager=FakeTaskManager([task]))
+    report = await j.clean(REPO, confirm=True, delete_branches=True)
+    assert report["cleaned"] == 1
+    assert report["kept"] == 1
+    assert report["already_clean"] == 0
+    argv = [tuple(a) for a in runner.calls]
+    assert ("-C", CLONE, "worktree", "remove", CP42) in argv
+    assert ("-C", CLONE, "branch", "-D", BRANCH) in argv
+    assert not any(a == ("-C", CLONE, "branch", "-D", BRANCH43) for a in argv)
+    cands = {c["gh_issue"]: c for c in report["candidates"]}
+    assert cands[42]["verdict"] == "cleaned"
+    assert cands[43]["verdict"] == "kept"
+    assert cands[43]["conditions"]["no-active-run"]["verdict"] == "fail"
+    evs = await store.events("janitor-cleaned", i42["issue_id"])
+    assert len(evs) == 1
+    assert (await store.get_issue(i42["issue_id"]))["state"] == "CLEANED"
+
+    runner2 = _matrix_queues()
+    j2 = Janitor(store, runner2, task_manager=FakeTaskManager([task]))
+    report2 = await j2.clean(REPO, confirm=True, delete_branches=True)
+    assert report2["cleaned"] == 0
+    assert report2["kept"] == 1
+    assert report2["already_clean"] == 1
+    assert write_calls(runner2) == []
+    assert len(await store.events("janitor-cleaned", i42["issue_id"])) == 1
+
+
+async def test_stray_worktree_blocks_repo_clean(store):
+    """台账外游离 worktree → no-external 仓库级 fail：整仓无实删。"""
+    from app.factory.janitor import Janitor
+    await _seed(store, gh=42)
+    entries = [(str(WT42), HEAD_SHA, BRANCH),
+               (str(WROOT / "stray"), HEAD_SHA, "factory/stray")]
+    q = {
+        "worktree list": [GitResult(True, 0, _list_result(entries), "")],
+        "status --porcelain": [GitResult(True, 0, "", "")],
+        "rev-list --count": [GitResult(True, 0, "0", "")],
+        f"rev-parse refs/heads/{BRANCH}": [GitResult(True, 0, HEAD_SHA, "")],
+        "worktree remove": [GitResult(True, 0, "", "")],
+        "worktree prune": [GitResult(True, 0, "", "")],
+        "branch -D": [GitResult(True, 0, "", "")],
+    }
+    runner = FakeGitRunner(q)
+    j = Janitor(store, runner, task_manager=FakeTaskManager([]))
+    report = await j.clean(REPO, confirm=True, delete_branches=True)
+    assert report["cleaned"] == 0
+    assert report["kept"] == 1
+    assert report["external"]
+    cand = report["candidates"][0]
+    assert cand["verdict"] == "kept"
+    assert cand["conditions"]["no-external"]["verdict"] == "fail"
+    assert write_calls(runner) == []
