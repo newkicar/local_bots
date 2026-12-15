@@ -272,6 +272,7 @@ function refreshCurrent() {
 }
 function refreshAll() {
   refreshTasks(true); refreshApprovals(); refreshResults(); refreshBadges(); refreshAutoMode();
+  refreshFactory(); // T13：工厂熔断状态随全局刷新（内部吞 api 失败，不影响其他面板）
 }
 
 /* ---------- 聊天面板 ---------- */

@@ -26,7 +26,7 @@ _MERGED_RE = re.compile(r"sha=([^;\s]+);pr=(\d+)")
 class IntegrationBreaker:
     """合并后目标分支 CI 验证（VERIFYING_BASE → DONE / INTEGRATION_FAILED）。"""
 
-    def __init__(self, store: Any, gateway: GitHubGateway,
+    def __init__(self, store: Any, gateway: GitHubGateway | None = None,
                  controller: Any = None) -> None:
         self._store = store
         self._gw = gateway
@@ -37,6 +37,9 @@ class IntegrationBreaker:
 
     async def verify_base_ci(self, issue_id: str) -> dict[str, Any]:
         """验证最近一次合并提交的 CI；判定表见模块 docstring。"""
+        if self._gw is None:
+            # 未注入 gateway（如 Web 面板仅用 clear_breaker）时无法验证
+            return {"verified": False, "reason": "gateway-unavailable"}
         issue = await self._store.get_issue(issue_id)
         if issue is None:
             return {"verified": False, "reason": "issue-missing"}
@@ -82,11 +85,15 @@ class IntegrationBreaker:
         """人工恢复：熔断激活时清除并记事件；返回是否实际清除。"""
         if not await self._store.is_integration_breaker_active(repo_id):
             return False
+        # 清除前先读当前熔断周期（reason）：store 清除时移除 reason，
+        # 先读后写使幂等键周期感知、同周期重复 clear 不重复记事件
+        flags = await self._store.get_feature_flags(repo_id)
+        cycle = str(flags.get("integration_breaker_reason", ""))
         await self._store.set_integration_breaker(repo_id, False)
         await self._store.append_event(
             "integration_breaker_cleared", repo_id, "active", "inactive",
-            idem_key=f"integration-breaker-cleared:{repo_id}:{actor}",
-            result=f"actor={actor}")
+            idem_key=f"integration-breaker-cleared:{repo_id}:{actor}:{cycle}",
+            result=f"actor={actor};cycle={cycle}")
         return True
 
     # ---------- 内部 ----------

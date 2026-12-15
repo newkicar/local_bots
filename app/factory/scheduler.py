@@ -27,6 +27,7 @@ from typing import Any
 
 from app.factory.dependency import DependencyError
 from app.factory.github import GhError, GitHubGateway, redact_secrets
+from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.store import FactoryStore, IllegalTransition
 from app.factory.worktrees import (
     GitRunner,
@@ -167,7 +168,8 @@ class FactoryScheduler:
                  worktrees: WorktreeManager, task_manager: TaskManager, *,
                  git_runner: GitRunner | None = None, agent_id: str = CAPTAIN_AGENT_ID,
                  dependency_check: DependencyCheck | None = None,
-                 rolling_limit: int = 2) -> None:
+                 rolling_limit: int = 2,
+                 merge_controller: Any = None) -> None:
         self._store = store
         self._gateway = gateway
         self._worktrees = worktrees
@@ -181,6 +183,8 @@ class FactoryScheduler:
         self._review_tasks: dict[str, str] = {}
         self._review_context: dict[str, dict[str, Any]] = {}
         self._rolling_limit = max(1, int(rolling_limit))
+        # T13 修复：合并控制器（可选）透传给熔断器，绿 CI 时归还合并锁
+        self._merge_controller = merge_controller
         self._poll_lock = asyncio.Lock()
 
     # ---------- 就绪判定 ----------
@@ -367,6 +371,8 @@ class FactoryScheduler:
         （on_task_state）后调用，工厂任务结束释放额度即补位下一个。
         """
         async with self._poll_lock:
+            # T13 修复：锁内先复核在飞 VERIFYING_BASE（live trigger），再派发
+            await self._verify_bases_locked()
             results: list[dict[str, Any]] = []
             for project in await self._store.list_projects():
                 repo_id = project["repo_id"]
@@ -379,6 +385,32 @@ class FactoryScheduler:
                     if not r["dispatched"] and "rolling limit" in r.get("reason", ""):
                         break
             return results
+
+    # ---------- T13 修复：在飞基线 CI 复核 ----------
+
+    async def verify_bases(self) -> list[dict[str, Any]]:
+        """T17 编排入口：复核在飞 VERIFYING_BASE issue（持派发锁）。"""
+        async with self._poll_lock:
+            return await self._verify_bases_locked()
+
+    async def _verify_bases_locked(self) -> list[dict[str, Any]]:
+        """复核在飞 VERIFYING_BASE（锁内调用；poll / verify_bases 共用路径）。
+
+        绿 CI -> DONE + 释放合并锁；红 CI -> INTEGRATION_FAILED
+        + 仓库级熔断（不自动恢复）；幂等稳定键。
+        """
+        breaker = IntegrationBreaker(
+            self._store, self._gateway, self._merge_controller)
+        out: list[dict[str, Any]] = []
+        for project in await self._store.list_projects():
+            repo_id = project["repo_id"]
+            if not await self._store.is_factory_enabled(repo_id):
+                continue
+            for issue in await self._store.list_issues(
+                    repo_id, state="VERIFYING_BASE"):
+                res = await breaker.verify_base_ci(issue["issue_id"])
+                out.append({"issue_id": issue["issue_id"], **res})
+        return out
 
     # ---------- 收尾（一 issue 一 PR） ----------
 

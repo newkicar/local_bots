@@ -310,3 +310,55 @@ class TestWebFactoryPanel:
         assert "refreshFactory" in js
         assert "/api/factory/status" in js
         assert ".factory-row" in css
+
+
+RED = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+
+
+def _scheduler_mc(store, gh, tm, mc):
+    gw = GitHubGateway(runner=gh)
+    git = FakeGit()
+    wtm = WorktreeManager(store, git)
+    return FactoryScheduler(
+        store, gw, wtm, tm, git_runner=git, merge_controller=mc)
+
+
+class TestSchedulerLiveTrigger:
+    """poll live trigger：先复核在飞 VERIFYING_BASE，再派发。"""
+
+    async def test_poll_green_dispatches_next(self, store, tm):
+        gh = BreakerFakeGh()
+        i1, mc = await _merged_to_verifying(store, gh, gh_no=213)
+        gh.check_runs_by_ref[MERGED_SHA] = list(GREEN)
+        i2 = await _make_ready_issue(store, gh_no=214)
+        results = await _scheduler_mc(store, gh, tm, mc).poll()
+        assert [r["issue_id"] for r in results if r["dispatched"]] == [i2]
+        assert (await store.get_issue(i1))["state"] == "DONE"
+        assert await mc.release_after_verify(i1) is False
+
+    async def test_poll_red_breaker_blocks(self, store, tm):
+        gh = BreakerFakeGh()
+        i1, _ = await _merged_to_verifying(store, gh, gh_no=215, red=RED)
+        i2 = await _make_ready_issue(store, gh_no=216)
+        results = await _scheduler_mc(store, gh, tm, None).poll()
+        assert (await store.get_issue(i1))["state"] == "INTEGRATION_FAILED"
+        assert await store.is_integration_breaker_active(REPO) is True
+        r = next(x for x in results if x["issue_id"] == i2)
+        assert r["dispatched"] is False
+        assert "breaker" in r["reason"].lower()
+
+    async def test_recovery_then_dispatch(self, store, tm):
+        gh = BreakerFakeGh()
+        i1, mc = await _merged_to_verifying(store, gh, gh_no=217, red=RED)
+        i2 = await _make_ready_issue(store, gh_no=218)
+        await _scheduler_mc(store, gh, tm, mc).poll()
+        assert (await store.get_issue(i1))["state"] == "INTEGRATION_FAILED"
+        ib = IntegrationBreaker(store, GitHubGateway(runner=gh), mc)
+        assert await ib.clear_breaker(REPO, actor="web") is True
+        results = await _scheduler_mc(store, gh, tm, mc).poll()
+        assert [r["issue_id"] for r in results if r["dispatched"]] == [i2]
+        evs = await store.events("integration_breaker_cleared", REPO)
+        assert len(evs) == 1
+        assert "actor=web" in evs[0]["result"]
+        assert await ib.clear_breaker(REPO) is False
+        assert len(await store.events("integration_breaker_cleared", REPO)) == 1

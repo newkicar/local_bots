@@ -32,6 +32,7 @@ from app.approval import ApprovalGate
 from app.auto_approve import MODES, AutoApprover
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
+from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.store import FactoryStore
 from app.followup import handle_task_event
 from app.memory import MemoryStore
@@ -533,12 +534,15 @@ def create_app(
     async def factory_breaker_clear(body: FactoryBreakerClear) -> dict[str, Any]:
         if await factory_store.get_project(body.repo_id) is None:
             raise HTTPException(status_code=404, detail="project not registered")
-        await factory_store.set_integration_breaker(body.repo_id, False)
-        await factory_store.append_event(
-            "integration_breaker_cleared", body.repo_id, "active", "inactive",
-            idem_key=f"integration-breaker-cleared:{body.repo_id}:{time.time()}",
-            result="actor=web-ui")
-        return {"repo_id": body.repo_id, "integration_breaker": False}
+        cleared = await IntegrationBreaker(
+            factory_store, None).clear_breaker(body.repo_id, actor="web-ui")
+        return {
+            "repo_id": body.repo_id,
+            "cleared": cleared,
+            "integration_breaker":
+                await factory_store.is_integration_breaker_active(
+                    body.repo_id),
+        }
 
     @app.get("/api/events", dependencies=[auth])
     async def events() -> StreamingResponse:
