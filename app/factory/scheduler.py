@@ -168,6 +168,26 @@ def parse_verdict(text: str | None) -> dict[str, str] | None:
     return None
 
 
+def compute_sandbox_root(clone_path: str, worktree_root: str) -> str:
+    """T18：子代理会话单一可写根（clone 与 worktree_root 的 LCA，大小写不敏感）。
+
+    Windows 非提权沙箱要求 -C 可写根唯一：需同时覆盖主 clone 的共享 .git
+    与任务 worktree（布局 B）。LCA 退化到仅剩盘符时退回 worktree_root
+    （exec 受阻但 fail-closed，不放宽安全基线）。
+    """
+    a = Path(clone_path)
+    b = Path(worktree_root)
+    common: list[str] = []
+    for pa, pb in zip(a.parts, b.parts):
+        if pa.lower() == pb.lower():
+            common.append(pa)
+        else:
+            break
+    if len(common) <= 1:
+        return str(b)
+    return str(Path(*common))
+
+
 class SchedulerError(RuntimeError):
     """工厂调度器领域错误（项目/issue 配置缺失）。"""
 
@@ -345,6 +365,8 @@ class FactoryScheduler:
                 branch=branch, worktree_path=rec["path"]),
             engine="codex",
             workspace=rec["path"],
+            sandbox_root=compute_sandbox_root(
+                proj["local_clone_path"], proj["worktree_root"]),
             writes_authorized=True,
             agent_id=self._agent_id,
         )
@@ -549,6 +571,8 @@ class FactoryScheduler:
                 head_sha=head_sha, branch=branch, worktree_path=worktree),
             engine="codex",
             workspace=worktree,
+            sandbox_root=compute_sandbox_root(
+                proj["local_clone_path"], proj["worktree_root"]),
             writes_authorized=False,
             agent_id=REVIEWER_AGENT_ID,
         )
@@ -798,12 +822,16 @@ class FactoryScheduler:
         proj = await self._store.get_project(repo)
         worktree = (str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
                     if proj else f"issue-{gh_no}")
+        sandbox_root = (
+            compute_sandbox_root(proj["local_clone_path"], proj["worktree_root"])
+            if proj else None)
         new_task = await self._task_manager.create_task(
             instruction=captain_instruction(
                 repo_id=repo, gh_issue_number=gh_no,
                 branch=f"factory/issue-{gh_no}", worktree_path=worktree),
             engine="codex",
             workspace=worktree,
+            sandbox_root=sandbox_root,
             writes_authorized=True,
             agent_id=self._agent_id,
         )

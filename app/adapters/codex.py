@@ -16,10 +16,19 @@ thread.started → hooks.thread_bound；item.completed 的 agent_message 为最�
 会话 / app-server 持有的 active writer 在会话初始化时碰撞（“thread-store conflict
 ... already has an active writer，”退出码 1）；resume 不带 --ephemeral（需读已持久线程；
 ephemeral 产生的 thread_id 仅供审计/写库，不可 resume）。
+
+T18：Windows 非提权沙箱下，-C 路径的盘上大小写必须与真实一致：工厂台账
+（worktrees.canonicalize_windows_path 的 casefold key）会把全小写 workspace
+写进 tasks.db，小写 -C 触发 split-writable-roots 拒绝（UnsupportedOperation：
+"windows unelevated restricted-token sandbox cannot enforce split writable root
+sets directly"），子代理 exec 全阻、升级审批 Rejected。execute() 在 abspath 后
+经 canonical_case_path() 从磁盘实况重建真实大小写（任一段不存在则原样返回，
+不发明路径）；store 的 casefold 台账语义与 CLI 旗标面均不变，安全基线不削弱。
 """
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import logging
 import os
@@ -38,6 +47,79 @@ logger = logging.getLogger(__name__)
 #  stdin.write()+drain()+close() / wait() / kill() / pid）
 SpawnFn = Callable[[list[str], str], Awaitable[Any]]
 
+
+# T18：Windows 非提权沙箱 split-writable-roots 判定对 -C 路径的盘上大小写敏感：
+# 工厂台账（casefold key）落入 tasks.db 的全小写 workspace 会让子代理 exec 全阻。
+# 这里只在 adapter 入口按磁盘实况恢复真实大小写（任一段不存在则原样返回，
+# 绝不发明路径）；store 台账语义、CLI 旗标面、安全基线均不变。
+
+def _drive_real_case(drive: str) -> str:
+    """Windows 盘符真实大小写恢复（d: -> D:）；任何异常静默回退原值（T18）。"""
+    if (os.name != "nt" or len(drive) != 2 or drive[1] != ":"
+            or not drive[0].isalpha()):
+        return drive
+    try:
+        import ctypes.wintypes as wt
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, wt.DWORD, wt.DWORD, ctypes.c_void_p,
+            wt.DWORD, wt.DWORD, wt.HANDLE]
+        kernel32.CreateFileW.restype = wt.HANDLE
+        kernel32.GetFinalPathNameByHandleW.argtypes = [
+            wt.HANDLE, ctypes.c_wchar_p, wt.DWORD, wt.DWORD]
+        kernel32.GetFinalPathNameByHandleW.restype = wt.DWORD
+        handle = kernel32.CreateFileW(
+            drive + "\\", 0x80000000, 0x7, None, 3, 0x02000000, None)
+        if not handle:
+            return drive
+        buf = ctypes.create_unicode_buffer(32768)
+        n = kernel32.GetFinalPathNameByHandleW(handle, buf, 32768, 0)
+        kernel32.CloseHandle(handle)
+    # T18 安全兜底：恢复失败时回退原路径，绝不让 spawn 通道崩溃（有意保留宽捕获）
+    except Exception:  # noqa: BLE001
+        return drive
+    if not n:
+        return drive
+    final = buf.value
+    # GetFinalPathNameByHandleW 对盘符根返回带 \\?\ 扩展前缀（如 \\?\D:\）；剥离后再校验
+    final = final.removeprefix("\\\\?\\")
+    if (final[:1].isalpha() and final[1:2] == ":"
+            and not final.startswith("\\\\")):
+        return final[:2]
+    return drive
+
+
+def _find_child_by_case(parent: str, name: str) -> str | None:
+    """parent 目录下按大小写不敏感找 name 的真实盘上名；不可枚举则 None（T18）。"""
+    target = name.casefold()
+    try:
+        with os.scandir(parent) as it:
+            for entry in it:
+                if entry.name.casefold() == target:
+                    return entry.name
+    except OSError:
+        return None
+    return None
+
+
+def canonical_case_path(p: str) -> str:
+    """Windows 路径真实盘上大小写恢复（T18）；非 nt / 相对 / UNC / 任一段
+    不存在则原样返回（绝不发明路径），正确大小写输入幂等。"""
+    if os.name != "nt":
+        return p
+    norm = os.path.normpath(p)
+    drive, rest = os.path.splitdrive(norm)
+    if not drive or drive.startswith("\\\\"):
+        return p
+    rebuilt = _drive_real_case(drive)
+    for segment in [s for s in rest.split(os.sep) if s]:
+        parent = rebuilt if rebuilt.endswith(os.sep) else rebuilt + os.sep
+        child = _find_child_by_case(parent, segment)
+        if child is None:
+            return p
+        rebuilt = parent + child
+    return rebuilt if rebuilt != norm else p
 
 class CodexAdapter(EngineAdapter):
     """codex exec 子进程（--json 事件流；resume 复用 session；stdin 注入 prompt）。"""
@@ -101,7 +183,13 @@ class CodexAdapter(EngineAdapter):
             # relative -C would be re-resolved against that cwd (workspace\<id>\workspace\<id>)
             # and codex would fail with "The system cannot find the specified path" (os error 3).
         ws = os.path.abspath(ws)
-        cmd = self._build_cmd(thread, ws, task, run)
+        # T18：台账可能落小写（casefold 台账 key）；-C 入沙箱前恢复盘上真实大小写
+        ws = canonical_case_path(ws)
+        # T18：任务级单一可写根（覆盖共享 .git + worktree），-C 优先用它
+        sb_root = task.get("sandbox_root")
+        if sb_root:
+            sb_root = canonical_case_path(os.path.abspath(sb_root))
+        cmd = self._build_cmd(thread, ws, task, run, sandbox_root=sb_root)
         prompt = task.get("instruction") or ""
         if resume_note:
             prompt = f"{prompt}\n[恢复备注] {resume_note}" if prompt else f"[恢复备注] {resume_note}"
@@ -185,14 +273,22 @@ class CodexAdapter(EngineAdapter):
         }
 
     # ---------- 内部 ----------
-    def _build_cmd(self, thread: str | None, ws: str, task: dict[str, Any],
-                   run: dict[str, Any]) -> list[str]:
+    def _build_cmd(
+        self,
+        thread: str | None,
+        ws: str,
+        task: dict[str, Any],
+        run: dict[str, Any],
+        sandbox_root: str | None = None,
+    ) -> list[str]:
         if thread:
             # resume 继承会话沙箱（不带 -C/-s）；resume 必须读持久化线程，不带 --ephemeral
             return [self._cli, "exec", "resume", thread, "--json", "--skip-git-repo-check"]
         # --ephemeral（票 11 E2E）：不写入用户全局线程存储，避免与用户自己
         # 的 codex 交互会话 / app-server 共抢 active writer 导致会话初始化失败
-        return [self._cli, "exec", "-C", ws, "-s", self._sandbox(task, run),
+        # T18：任务级单一可写根给定则 -C 指向它（覆盖共享 .git + worktree），否则退回 workspace
+        root = sandbox_root or ws
+        return [self._cli, "exec", "-C", root, "-s", self._sandbox(task, run),
                 "--json", "--skip-git-repo-check", "--ephemeral"]
 
     @staticmethod

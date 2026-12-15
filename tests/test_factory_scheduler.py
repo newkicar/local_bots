@@ -1609,3 +1609,36 @@ class TestT12SchedulerHeadContract:
             assert len(res) <= 120, res
         finally:
             await tm2.close()
+
+
+# ============================================================
+# T18: task-level single writable root (sandbox_root)
+# ============================================================
+
+class TestT18SandboxRoot:
+
+    async def test_compute_sandbox_root(self):
+        from app.factory.scheduler import compute_sandbox_root
+
+        # same drive: LCA of clone and worktree_root
+        assert compute_sandbox_root(CLONE, WTS) == CLONE
+        # case-insensitive LCA (keeps the first path's casing)
+        assert compute_sandbox_root(r"C:\Clones\Test", WTS) == r"C:\Clones\Test"
+        # cross-drive degeneration: LCA shrinks to drive letter -> fall back to worktree_root
+        assert compute_sandbox_root(r"C:\x\repo", r"D:\wts\repo-wt") == r"D:\wts\repo-wt"
+
+    async def test_dispatch_stores_sandbox_root(self, store, tm, catalog, tmp_dir):
+        from app.factory.scheduler import compute_sandbox_root
+
+        issue_id = await _make_ready_issue(store, gh_no=91)
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        result = await sched.dispatch(issue_id)
+        got = await tm.get_task(result["task_id"])
+        assert got["sandbox_root"] == compute_sandbox_root(CLONE, WTS)
+        assert got["workspace"] == result["worktree_path"]
+        assert got["writes_authorized"] == 1

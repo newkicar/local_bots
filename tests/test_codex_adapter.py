@@ -12,7 +12,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app.adapters.codex import CodexAdapter
+from app.adapters.codex import CodexAdapter, canonical_case_path
 from app.main import create_app
 from tests.fakes import FakeEngine
 from tests.test_api_skeleton import (
@@ -433,3 +433,119 @@ async def test_codex_new_task_ephemeral_resume_persisted():
     resume_cmd = spawn.calls[1]["cmd"]
     assert "--ephemeral" in new_cmd
     assert "--ephemeral" not in resume_cmd
+
+# T18: Windows drive-letter casing — ledger lowercase path broke codex sandbox exec;
+# canonical_case_path restores the on-disk real case at the adapter entry (idempotent,
+# never invents a path).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows drive-letter casing")
+def test_canonical_case_path_restores_real_case():
+    """lowercase on-disk path -> real case; correct-case input is idempotent;
+    a nonexistent path is returned unchanged."""
+    base = os.path.abspath(os.path.join("tests", "tmp_workspace", "t18_case"))
+    real = os.path.join(base, "Mixed_Case", "Inner_Dir")
+    os.makedirs(real, exist_ok=True)
+    try:
+        lower = real.casefold()
+        assert lower != real
+        assert canonical_case_path(lower) == real
+        assert canonical_case_path(real) == real
+        ghost_lower = os.path.join(base, "Mixed_Case", "Ghost_Sub").casefold()
+        assert not os.path.exists(ghost_lower)
+        assert canonical_case_path(ghost_lower) == ghost_lower
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows drive-letter casing")
+def test_canonical_case_path_drive_root_and_ghost():
+    """a lowercase drive root is restored to its real case; a nonexistent ghost
+    path is returned unchanged (never invented)."""
+    drive_letter = os.path.abspath(".")[:1]
+    low_drive = drive_letter.lower() + ":"
+    assert canonical_case_path(low_drive + os.sep) == drive_letter.upper() + ":"
+    ghost = low_drive + os.sep + "no_such_dir_xyz" + os.sep + "sub"
+    assert canonical_case_path(ghost) == ghost
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows drive-letter casing")
+async def test_execute_lower_case_workspace_reaches_codex_with_real_case():
+    """A lowercased workspace (as written to the tasks.db ledger) must reach the
+    codex CLI with its real on-disk case; otherwise the Windows non-elevated
+    sandbox split-writable-roots check rejects exec (T18 root cause)."""
+    from app.adapters.base import RunHooks
+
+    spawn = FakeSpawn(events=_codex_events())
+    adapter = CodexAdapter(cli="codex", spawn=spawn)
+    ws_root = os.path.abspath(os.path.join("tests", "tmp_workspace", "t18_exec_ws"))
+    ws_real = os.path.join(ws_root, "Exec_Case_Dir")
+    os.makedirs(ws_real, exist_ok=True)
+    ws_lower = ws_real.casefold()
+    try:
+        class _Dispatcher:
+            async def thread_bound(self, task_id, thread_id):
+                pass
+
+            async def record_side_effect(self, run_id, kind, detail, path=None):
+                pass
+
+        task = {"task_id": "T18lc", "workspace": ws_lower, "instruction": "hi",
+                "engine_thread_id": None, "writes_authorized": False}
+        run = {"run_id": "R18"}
+        result = await adapter.execute(task, run, None, RunHooks(task, run, _Dispatcher()))
+        assert result == "done codex"
+        cmd = spawn.calls[0]["cmd"]
+        assert cmd[cmd.index("-C") + 1] == ws_real
+        assert spawn.calls[0]["cwd"] == ws_real
+    finally:
+        shutil.rmtree(ws_root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# T18: task-level sandbox_root points -C at the single writable root
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows drive-letter casing")
+async def test_execute_sandbox_root_points_dash_c_to_single_writable_root():
+    """T18: a task-level sandbox_root (LCA of clone + worktree) must be the
+    -C writable root so one sandbox root covers the shared .git and the
+    task worktree; cwd stays the workspace. Without sandbox_root, -C
+    falls back to the workspace."""
+    from app.adapters.base import RunHooks
+
+    spawn = FakeSpawn(events=_codex_events())
+    adapter = CodexAdapter(cli="codex", spawn=spawn)
+    base = os.path.abspath(os.path.join("tests", "tmp_workspace", "t18_sb_ws"))
+    ws = os.path.join(base, "wt_issue_91")
+    os.makedirs(ws, exist_ok=True)
+
+    class _Dispatcher:
+        async def thread_bound(self, task_id, thread_id):
+            pass
+
+        async def record_side_effect(self, run_id, kind, detail, path=None):
+            pass
+
+    try:
+        task = {"task_id": "Tsb1", "workspace": ws, "sandbox_root": base,
+                "instruction": "hi", "engine_thread_id": None, "writes_authorized": False}
+        run = {"run_id": "R1"}
+        result = await adapter.execute(task, run, None, RunHooks(task, run, _Dispatcher()))
+        assert result == "done codex"
+        cmd = spawn.calls[0]["cmd"]
+        assert cmd[cmd.index("-C") + 1] == base
+        assert spawn.calls[0]["cwd"] == ws
+
+        spawn2 = FakeSpawn(events=_codex_events())
+        adapter2 = CodexAdapter(cli="codex", spawn=spawn2)
+        task2 = {"task_id": "Tsb2", "workspace": ws, "instruction": "hi",
+                 "engine_thread_id": None, "writes_authorized": False}
+        run2 = {"run_id": "R2"}
+        result2 = await adapter2.execute(task2, run2, None, RunHooks(task2, run2, _Dispatcher()))
+        assert result2 == "done codex"
+        cmd2 = spawn2.calls[0]["cmd"]
+        assert cmd2[cmd2.index("-C") + 1] == ws
+        assert spawn2.calls[0]["cwd"] == ws
+    finally:
+        shutil.rmtree(base, ignore_errors=True)

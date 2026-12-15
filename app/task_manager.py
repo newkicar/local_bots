@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS tasks(
     engine TEXT NOT NULL DEFAULT 'jarvis',
     engine_thread_id TEXT,
     workspace TEXT,
+    sandbox_root TEXT,
     writes_authorized INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'queued',
     parent_task_id TEXT,
@@ -142,6 +143,10 @@ class TaskManager:
             await self.db.commit()
         # 票 08：Agent 身份 + 快照列（add-only 幂等迁移）
         await self._migrate_agent_columns(cols)
+        # T18：旧库补齐 sandbox_root 列（add-only 幂等迁移；新库建表已含）
+        if "sandbox_root" not in cols:
+            await self.db.execute("ALTER TABLE tasks ADD COLUMN sandbox_root TEXT")
+            await self.db.commit()
 
     async def _migrate_agent_columns(self, cols: set[str]) -> None:
         """幂等补齐 6 个 agent 列（旧库升级安全；新库建表已含）。"""
@@ -172,6 +177,7 @@ class TaskManager:
         instruction: str,
         engine: str = "jarvis",
         workspace: str | None = None,
+        sandbox_root: str | None = None,
         parent_task_id: str | None = None,
         writes_authorized: bool = False,
         agent_id: str | None = None,
@@ -188,11 +194,11 @@ class TaskManager:
             json.dumps(agent_snapshot, ensure_ascii=False) if agent_snapshot is not None else None
         )
         async with self.db.execute(
-            "INSERT INTO tasks(task_id, seq, engine, workspace, writes_authorized, status, "
+            "INSERT INTO tasks(task_id, seq, engine, workspace, sandbox_root, writes_authorized, status, "
             "parent_task_id, instruction, created_at, updated_at, agent_id, project_id, "
             "engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json) "
-            "VALUES(?, (SELECT COALESCE(MAX(seq),0)+1 FROM tasks), ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (task_id, engine, workspace, 1 if writes_authorized else 0,
+            "VALUES(?, (SELECT COALESCE(MAX(seq),0)+1 FROM tasks), ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (task_id, engine, workspace, sandbox_root, 1 if writes_authorized else 0,
              parent_task_id, instruction, ts, ts,
              agent_id, project_id, engine_profile_id, engine_profile_version,
              engine_profile_hash, snapshot_json),
@@ -207,7 +213,7 @@ class TaskManager:
 
     async def get_task(self, task_id: str) -> dict[str, Any] | None:
         async with self.db.execute(
-            "SELECT task_id, seq, engine, engine_thread_id, workspace, writes_authorized, status, "
+            "SELECT task_id, seq, engine, engine_thread_id, workspace, sandbox_root, writes_authorized, status, "
             "parent_task_id, instruction, result, error, reject_reason, created_at, updated_at, agent_id, engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, project_id, routing_decision_json "
             "FROM tasks WHERE task_id=?",
             (task_id,),
@@ -222,7 +228,7 @@ class TaskManager:
 
     async def list_tasks(self) -> list[dict[str, Any]]:
         async with self.db.execute(
-            "SELECT task_id, seq, engine, engine_thread_id, workspace, writes_authorized, status, "
+            "SELECT task_id, seq, engine, engine_thread_id, workspace, sandbox_root, writes_authorized, status, "
             "parent_task_id, instruction, result, error, reject_reason, created_at, updated_at, agent_id, engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, project_id, routing_decision_json "
             "FROM tasks ORDER BY seq DESC"
         ) as cur:
@@ -234,7 +240,7 @@ class TaskManager:
 
     @staticmethod
     def _task_row(row: tuple) -> dict[str, Any]:
-        cols = ("task_id", "seq", "engine", "engine_thread_id", "workspace", "writes_authorized",
+        cols = ("task_id", "seq", "engine", "engine_thread_id", "workspace", "sandbox_root", "writes_authorized",
                 "status", "parent_task_id", "instruction", "result", "error", "reject_reason",
                 "created_at", "updated_at", "agent_id", "engine_profile_id",
                 "engine_profile_version", "engine_profile_hash", "agent_snapshot_json", "project_id",
@@ -426,7 +432,7 @@ class TaskManager:
         states = sorted(TASK_ACTIVE_STATES)
         ph = ",".join("?" for _ in states)
         async with self.db.execute(
-            f"SELECT task_id, seq, engine, engine_thread_id, workspace, writes_authorized, status, parent_task_id, "
+            f"SELECT task_id, seq, engine, engine_thread_id, workspace, sandbox_root, writes_authorized, status, parent_task_id, "
             f"instruction, result, error, reject_reason, created_at, updated_at, agent_id, engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, project_id, routing_decision_json FROM tasks "
             f"WHERE status IN ({ph}) ORDER BY seq",
             states,
