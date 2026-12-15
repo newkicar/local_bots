@@ -5,25 +5,33 @@
 
 ## 状态
 
-- 已完成：工单 T01–T16（状态层、GitHub 网关、Worktree、调度器、独立评审 + 合并控制器、合并后 CI 验证 + 仓库级熔断、近合并冲突 rebase、重启核对 + 暂停/恢复、janitor 清理）。
-  最新提交：`54ecffd`（T16 janitor）。
+- 已完成：工单 T01–T18。T17 端到端试点（真实 issue → 派发 → PR → 独立评审 → 人工合并 → 合并后 CI 验证 → janitor 收尾，run-3 完成，`30ca914`）；
+  T18 Windows 非提权沙箱单一可写根（dev/review 任务自动注入 sandbox_root，`c0bd5eb`）。
+  最新代码提交：`b05d25d`（code-review 后续 import 归位；CI 平台兼容修复 `f657733`）。
   T13 起网页有工厂只读面板（状态总览 + 熔断解除）；完整操作入口未做。
-- 待做：T17 对 Jarvis 测试仓库的端到端试点（真实 issue → 派发 → PR → 评审 → 人工合并 → CI 验证 → janitor 收尾）。
-- 工单与证据（本地文件，不入库）：`.scratch/software-factory/issues/` 与 `.scratch/software-factory/evidence/`。
+- 待做：完整网页操作入口（派发、合并、清理暂不在页面操作）。
+- 工单与证据（本地文件，不入库）：`.scratch/software-factory/issues/`（T17/T18 均 Status: done）；
+  T17 试点事件账本 `.scratch/t17b_events_final.json`、驱动结果 `.scratch/t17_driver_result.json`；
+  `.scratch/software-factory/evidence/`。
 
 ## 模块职责
 
 - `app/factory/store.py` 状态层：SQLite 七表（项目/请求/issue/worktree/合并台账/事件/租约）；
   issue 状态机带 CAS 原子迁移 + 幂等键，重启不重复执行。
 - `app/factory/github.py` GitHub 网关：包 `gh` CLI，密钥脱敏；读 PR 失败 fail-closed 拒合并。
+  create_pr / create_issue 解析 stdout 中的 URL（真实 gh 2.106.0 无 `--json` 旗标，`6bdb287`）；解析失败 fail-closed。
 - `app/factory/worktrees.py` Worktree 管理：一 issue 一个独立 git worktree；路径冲突 + 单写者保护。
 - `app/factory/scheduler.py` 调度器：就绪四项判定（开关/依赖/状态/base CI）→ 派发 → 一 issue 一 PR；
   滚动并发不超过 2（默认），任务完成自动补位。
+  T18：`compute_sandbox_root`（clone 与 worktree_root 的 LCA，大小写不敏感；跨盘退化到 worktree_root，
+  fail-closed）在 dev/review/retry 派发时注入 sandbox_root；tasks 表新增 `sandbox_root` 列；
+  路径计算固定在 ntpath 规范域，与宿主 OS 无关（`f657733`）。
 - `app/factory/merge_controller.py` 合并控制器：独立评审任务（另起 Codex 线程，非开发线程自查）；
   verdict 必须与 head SHA 匹配才合并；同 (仓库, 目标分支) 串行锁；合并后重读核实，异常记事件。
+  合并后确认接受真实 gh 形状 `state=closed + merged=true`（`30ca914`）；人工决策走 human_transition 审计通道。
 - `app/factory/janitor.py` janitor：默认 dry-run；9 项安全条件全过 + 显式 confirm 才删
   worktree，分支另需 delete_branches；删除失败不推进状态，记事件流水待重试；
-  启动/周期扫描仅 dry-run，永不自动删除。
+  启动/周期扫描仅 dry-run，永不自动删除；路径判定固定在 ntpath 规范域（`f657733`）。
 
 ## 库级调用（现阶段唯一用法）
 
@@ -58,6 +66,9 @@ await sched.finish_review_task(review_task_id)
 
 （示例省略 async 循环与异常分支，以测试文件为准。）
 
+Windows 非提权本机跑试点时（T17/T18 的配置），调度器自动为 dev/review 任务注入单一可写根，
+无需手工操作；T18 试点（issue #9 → PR #10，25 事件账本）零 driver 桥接走完全链路。
+
 验证流水线健康：
 
 ```powershell
@@ -68,6 +79,8 @@ python -m pytest tests/test_factory_scheduler.py tests/test_factory_merge_contro
 
 - 工厂默认关闭（feature flag），不影响第 1–8 章的普通任务流程。
 - Codex/Jarvis 引擎只在任务授权的 workspace 内读写/执行。
+- Windows 非提权模式：dev/review 任务限定在单一可写根（sandbox_root；跨盘退化到 worktree_root，
+  fail-closed 不放宽安全基线），引擎子代理只在该根内执行。
 - 读 PR / 合并异常 fail-closed：记事件并拒绝合并，不静默放行。
 - janitor 永不自删：启动扫描与周期循环只 dry-run（间隔 `ld_factory_janitor_interval_s`，
   默认 3600s；总开关 `ld_factory_janitor_enabled`）；删除只经 `POST /api/factory/janitor` 显式确认；
