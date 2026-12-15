@@ -32,6 +32,7 @@ from app.approval import ApprovalGate
 from app.auto_approve import MODES, AutoApprover
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
+from app.factory.store import FactoryStore
 from app.followup import handle_task_event
 from app.memory import MemoryStore
 from app.permissions import Blacklist, coarse_task_policy
@@ -99,6 +100,10 @@ class CreateConversationRequest(BaseModel):
     messages: list[dict[str, str]] = []
 
 
+class FactoryBreakerClear(BaseModel):
+    repo_id: str
+
+
 class AgentSyncRequest(BaseModel):
     scope: str = "user"
 
@@ -141,6 +146,7 @@ def create_app(
                            auto_enable_project_profiles=settings.ld_agent_auto_enable_project_profiles)
     memory = MemoryStore(settings.memory_path)
     bl = Blacklist(settings.blacklist_path)
+    factory_store = FactoryStore(settings.factory_db_path)
     resolved_engines = _default_engines(settings) if engines is None else engines
     trust = ProjectTrustService(catalog, trust_required=settings.ld_project_trust_required)
     router = AgentRouter(catalog, trust, available_engines=set(resolved_engines),
@@ -178,6 +184,7 @@ def create_app(
         await tm.open()
         await catalog.open()
         await conv_store.open()
+        await factory_store.init()
         logger.info("lifespan db-open 耗时 %.3fs", time.perf_counter() - t0)
         # 重启核对（票 04）：以持久化状态为输入，恢复或转等待核实，绝不盲目重试。
         # 限时超期 → 记 CRITICAL 直接崩（崩溃→launcher 重启，DB 状态可重入）
@@ -228,6 +235,7 @@ def create_app(
             await tm.close()
             await catalog.close()
             await conv_store.close()
+            await factory_store.close()
 
     app = FastAPI(title="Local Dots V1.0", lifespan=lifespan)
     app.state.hub = hub
@@ -237,6 +245,7 @@ def create_app(
     app.state.auto_approver = auto
     app.state.secretary = sec
     app.state.conv_store = conv_store
+    app.state.factory_store = factory_store
     app.state.memory = memory
     app.state.catalog = catalog
     app.state.router = router
@@ -499,6 +508,37 @@ def create_app(
             "queued": await tm.queued_count(),
             "active": len(await tm.active_task_ids()),
         }
+
+    @app.get("/api/factory/status", dependencies=[auth])
+    async def factory_status() -> dict[str, Any]:
+        rows = []
+        for p in await factory_store.list_projects():
+            repo = p["repo_id"]
+            flags = p["feature_flags"]
+            counts: dict[str, int] = {}
+            for iss in await factory_store.list_issues(repo):
+                counts[iss["state"]] = counts.get(iss["state"], 0) + 1
+            rows.append({
+                "repo_id": repo,
+                "base_ref": p["base_ref"],
+                "enabled": bool(flags.get("enabled")),
+                "auto_merge": bool(flags.get("auto_merge")),
+                "integration_breaker": bool(flags.get("integration_breaker")),
+                "issue_counts": counts,
+            })
+        return {"breaker_active": any(r["integration_breaker"] for r in rows),
+                "projects": rows}
+
+    @app.post("/api/factory/breaker/clear", dependencies=[auth])
+    async def factory_breaker_clear(body: FactoryBreakerClear) -> dict[str, Any]:
+        if await factory_store.get_project(body.repo_id) is None:
+            raise HTTPException(status_code=404, detail="project not registered")
+        await factory_store.set_integration_breaker(body.repo_id, False)
+        await factory_store.append_event(
+            "integration_breaker_cleared", body.repo_id, "active", "inactive",
+            idem_key=f"integration-breaker-cleared:{body.repo_id}:{time.time()}",
+            result="actor=web-ui")
+        return {"repo_id": body.repo_id, "integration_breaker": False}
 
     @app.get("/api/events", dependencies=[auth])
     async def events() -> StreamingResponse:

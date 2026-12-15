@@ -1,0 +1,312 @@
+"""T13 合并后 CI 验证与熔断器——五个验收框测试。
+
+对应 .scratch/software-factory/issues/13-post-merge-ci-verify-breaker.md：
+1. 绿路径（CI 绿 → DONE + base_verified + 工厂继续派发）
+2. 熔断路径（CI 红 → INTEGRATION_FAILED + 仓库级熔断阻断派发）
+3. 熔断事件流水（触发 PR/commit 可查）
+4. 人工恢复（记事件 + 工厂继续）
+5. Web UI 工厂熔断状态（/api/factory/status + 面板接线）
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import uuid
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.factory.github import GhResult, GitHubGateway
+from app.factory.integration_breaker import IntegrationBreaker
+from app.factory.merge_controller import MergeController
+from app.factory.scheduler import FactoryScheduler
+from app.factory.store import FactoryStore
+from app.factory.worktrees import WorktreeManager
+from app.task_manager import TaskManager
+from tests.fakes import FakeEngine
+from tests.test_factory_merge_controller import (
+    CLONE,
+    GREEN,
+    HEAD,
+    PR_NUM,
+    REPO,
+    WTS,
+    FakeMergeGh,
+    _make_mergeable_issue,
+    _register_project,
+)
+from tests.test_factory_scheduler import FakeGit
+
+ROOT = Path(__file__).resolve().parents[1]
+MERGED_SHA = "merged-" + HEAD
+
+
+class BreakerFakeGh(FakeMergeGh):
+    """FakeMergeGh + check-runs 读失败模拟（熔断器 GhError 分支）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.check_fail_refs: set[str] = set()
+
+    def _api_check_runs(self, a: tuple) -> GhResult:
+        ref = ""
+        for x in a:
+            if "/commits/" in x:
+                ref = x.split("/commits/", 1)[1].split("/", 1)[0]
+        if ref in self.check_fail_refs:
+            return GhResult(False, 1, "", "gh: API error (simulated)")
+        return super()._api_check_runs(a)
+
+
+@pytest.fixture
+def tmp_dir():
+    base = Path(__file__).resolve().parent / "tmp_workspace" / "factory_breaker"
+    os.makedirs(base, exist_ok=True)
+    d = base / uuid.uuid4().hex[:8]
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+@pytest.fixture
+async def store(tmp_dir):
+    s = FactoryStore(tmp_dir / "factory.db")
+    await s.init()
+    yield s
+    await s.close()
+
+
+@pytest.fixture
+async def tm(tmp_dir):
+    t = TaskManager(tmp_dir / "tasks.db")
+    await t.open()
+    yield t
+    await t.close()
+
+
+async def _make_ready_issue(store, gh_no=202, auto_merge=False):
+    await _register_project(store, REPO, CLONE, WTS, auto_merge=auto_merge)
+    issue = await store.register_issue(REPO, None, gh_no)
+    await store.transition_issue(issue["issue_id"], "READY")
+    return issue["issue_id"]
+
+
+def _scheduler(store, gh, tm):
+    gw = GitHubGateway(runner=gh)
+    git = FakeGit()
+    wtm = WorktreeManager(store, git)
+    return FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+
+
+async def _merged_to_verifying(store, gh, gh_no, red=None, pr_number=PR_NUM):
+    """造一个已自动合并、处于 VERIFYING_BASE 的 issue；返回 (issue_id, mc)。"""
+    i1 = await _make_mergeable_issue(store, gh_no=gh_no, pr_number=pr_number)
+    await _register_project(store, REPO, CLONE, WTS, auto_merge=True)
+    gh.prs[pr_number] = {"head": {"sha": HEAD}}
+    gh.check_runs = list(GREEN)
+    if red is not None:
+        gh.check_runs_by_ref[MERGED_SHA] = red
+    mc = MergeController(store, GitHubGateway(runner=gh))
+    out = await mc.attempt_merge(i1)
+    assert out["merged"] is True and out["merge_commit_sha"] == MERGED_SHA
+    return i1, mc
+
+
+class TestGreenPath:
+    """验收框 1：CI 绿 → DONE + base_verified；工厂对新 ready issue 继续放行。"""
+
+    async def test_green_ci_done_and_dispatch_continues(self, store, tm, tmp_dir):
+        i1, mc = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=201)
+        gh = BreakerFakeGh()
+        gh.check_runs_by_ref[MERGED_SHA] = list(GREEN)
+        breaker = IntegrationBreaker(store, GitHubGateway(runner=gh))
+        out = await breaker.verify_base_ci(i1)
+        assert out["verified"] is True
+        assert (await store.get_issue(i1))["state"] == "DONE"
+        evs = await store.events("base_verified", i1)
+        assert len(evs) == 1
+        assert "pr=42" in evs[0]["result"] and f"sha={MERGED_SHA}" in evs[0]["result"]
+        # 合并锁仍持有，验证后应可释放（T12 锁生命周期）
+        assert await mc.release_after_verify(i1) is True
+
+        # 工厂继续派发：新 READY issue 五项检查（含 breaker）全过
+        i2 = await _make_ready_issue(store, gh_no=202)
+        ev = await _scheduler(store, BreakerFakeGh(), tm).evaluate_readiness(i2)
+        assert ev["ready"] is True
+        assert ev["checks"]["breaker"]["pass"] is True
+
+
+class TestBreakerPath:
+    """验收框 2：CI 红 → INTEGRATION_FAILED + 仓库级熔断，新派发停止。"""
+
+    async def test_red_ci_breaks_repo_and_stops_dispatch(self, store, tm, tmp_dir):
+        red = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+        i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=203,
+                                           red=red)
+        gh = BreakerFakeGh()
+        gh.check_runs_by_ref[MERGED_SHA] = red
+        out = await IntegrationBreaker(
+            store, GitHubGateway(runner=gh)).verify_base_ci(i1)
+        assert out["verified"] is False and out["reason"] == "integration-failed"
+        assert (await store.get_issue(i1))["state"] == "INTEGRATION_FAILED"
+        assert await store.is_integration_breaker_active(REPO) is True
+
+        i2 = await _make_ready_issue(store, gh_no=204)
+        d = await _scheduler(store, BreakerFakeGh(), tm).dispatch(i2)
+        assert d["dispatched"] is False
+        assert "breaker" in d["reason"].lower()
+        assert (await store.get_issue(i2))["state"] == "READY"
+        evs = await store.events("dispatch_refused", i2)
+        assert any(e["idem_key"] == f"dispatch-refused:{i2}:breaker"
+                   for e in evs)
+
+
+class TestBreakerEvents:
+    """验收框 3：熔断事件流水——触发 PR/commit 可查。"""
+
+    async def test_breaker_event_history(self, store, tmp_dir):
+        red = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+        i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=205,
+                                           red=red)
+        gh = BreakerFakeGh()
+        gh.check_runs_by_ref[MERGED_SHA] = red
+        await IntegrationBreaker(store, GitHubGateway(runner=gh)).verify_base_ci(i1)
+
+        evs = await store.events("integration_failed", i1)
+        assert len(evs) == 1
+        assert "pr=42" in evs[0]["result"]
+        assert f"sha={MERGED_SHA}" in evs[0]["result"]
+        assert "failure=1" in evs[0]["result"]
+        assert len(await store.events("integration_breaker_set", REPO)) >= 1
+        assert len(await store.events("integration_failed", i1)) == 1
+
+
+class TestManualRecovery:
+    """验收框 4：人工恢复——记事件，工厂继续。"""
+
+    async def test_clear_breaker_resumes_factory(self, store, tm, tmp_dir):
+        red = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+        i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=206,
+                                           red=red)
+        gh = BreakerFakeGh()
+        gh.check_runs_by_ref[MERGED_SHA] = red
+        breaker = IntegrationBreaker(store, GitHubGateway(runner=gh))
+        await breaker.verify_base_ci(i1)
+        assert await store.is_integration_breaker_active(REPO) is True
+
+        was = await breaker.clear_breaker(REPO, actor="manual")
+        assert was is True
+        assert await store.is_integration_breaker_active(REPO) is False
+        evs = await store.events("integration_breaker_cleared", REPO)
+        assert len(evs) == 1 and "actor=manual" in evs[0]["result"]
+
+        # 恢复后工厂继续：新 READY issue 五项检查全过
+        i2 = await _make_ready_issue(store, gh_no=208)
+        ev = await _scheduler(store, BreakerFakeGh(), tm).evaluate_readiness(i2)
+        assert ev["ready"] is True
+
+    async def test_clear_unknown_repo_is_noop(self, store, tmp_dir):
+        gh = BreakerFakeGh()
+        was = await IntegrationBreaker(
+            store, GitHubGateway(runner=gh)).clear_breaker(
+            "unknown/repo", actor="manual")
+        assert was is False
+
+
+class TestBreakerGuardsMerge:
+    """熔断期间 attempt_merge 拒绝新合并（与调度门一致的仓库级闸门）。"""
+
+    async def test_attempt_merge_refused_while_breaker(self, store, tmp_dir):
+        _, mc = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=209)
+        await store.set_integration_breaker(REPO, True, reason="simulated")
+        i3 = await _make_mergeable_issue(store, gh_no=210, pr_number=PR_NUM)
+        out = await mc.attempt_merge(i3)
+        assert out == {"merged": False, "reason": "breaker-set"}
+        refused = await store.events("merge_refused", i3)
+        assert any((e["result"] or "").startswith("breaker-set")
+                   for e in refused)
+
+
+class TestPendingAndReadFailure:
+    """非红非绿（pending/零 runs）与读失败：不改状态、不熔断，可再验证。"""
+
+    async def test_pending_keeps_verifying_base(self, store, tmp_dir):
+        i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=211)
+        gh = BreakerFakeGh()
+        gh.check_runs_by_ref[MERGED_SHA] = [
+            {"check_run_id": 9, "conclusion": None, "name": "ci"}]
+        out = await IntegrationBreaker(
+            store, GitHubGateway(runner=gh)).verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "ci-pending"}
+        assert (await store.get_issue(i1))["state"] == "VERIFYING_BASE"
+        assert await store.is_integration_breaker_active(REPO) is False
+        assert len(await store.events("base_verify_pending", i1)) == 1
+
+    async def test_read_failure_no_state_change(self, store, tmp_dir):
+        i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=212)
+        gh = BreakerFakeGh()
+        gh.check_fail_refs.add(MERGED_SHA)
+        out = await IntegrationBreaker(
+            store, GitHubGateway(runner=gh)).verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "read-failed"}
+        assert (await store.get_issue(i1))["state"] == "VERIFYING_BASE"
+        assert await store.is_integration_breaker_active(REPO) is False
+        evs = await store.events("base_verify_failed", i1)
+        assert len(evs) == 1 and "GhError" not in evs[0]["result"]
+
+
+class TestWebFactoryPanel:
+    """验收框 5：Web UI 可见工厂熔断状态（API 契约 + 三端接线）。"""
+
+    def test_factory_status_and_clear_api(self):
+        from app.main import create_app
+        from app.settings import Settings
+
+        base = ROOT / "tests" / "tmp_workspace" / "factory_breaker_api"
+        shutil.rmtree(base, ignore_errors=True)
+        os.makedirs(base / "data")
+        settings = Settings(
+            ld_data_dir=str(base / "data"),
+            ld_workspace_dir=str(base / "workspace"),
+            ld_api_token="test-token",
+            _env_file=None,
+        )
+
+        async def seed() -> None:
+            s = FactoryStore(settings.factory_db_path)
+            await s.init()
+            await _register_project(s, REPO, CLONE, WTS, auto_merge=True)
+            iss = await s.register_issue(REPO, None, 77)
+            await s.transition_issue(iss["issue_id"], "READY")
+            await s.set_integration_breaker(REPO, True, reason="ci-failure（预置）")
+            await s.close()
+
+        asyncio.run(seed())
+        with TestClient(create_app(settings, {"fake": FakeEngine()})) as c:
+            h = {"Authorization": "Bearer test-token"}
+            st = c.get("/api/factory/status", headers=h).json()
+            assert st["breaker_active"] is True
+            row = next(p for p in st["projects"] if p["repo_id"] == REPO)
+            assert row["integration_breaker"] is True
+            assert row["issue_counts"].get("READY") == 1
+            r = c.post("/api/factory/breaker/clear",
+                       json={"repo_id": REPO}, headers=h)
+            assert r.status_code == 200
+            assert r.json()["integration_breaker"] is False
+            st2 = c.get("/api/factory/status", headers=h).json()
+            assert st2["breaker_active"] is False
+            assert c.post("/api/factory/breaker/clear",
+                          json={"repo_id": "unknown/repo"},
+                          headers=h).status_code == 404
+
+    def test_web_panel_wiring(self):
+        web = ROOT / "web"
+        html = (web / "index.html").read_text(encoding="utf-8")
+        js = (web / "app.js").read_text(encoding="utf-8")
+        css = (web / "style.css").read_text(encoding="utf-8")
+        assert 'data-panel="factory"' in html
+        assert 'id="factory-list"' in html
+        assert "refreshFactory" in js
+        assert "/api/factory/status" in js
+        assert ".factory-row" in css

@@ -344,6 +344,7 @@ const _STATIC_IDS = new Set([
   "result-list", "badge-tasks", "badge-approvals", "badge-results", "scroll-arrows",
   "to-top", "to-bottom", "login", "login-form", "login-token", "login-err",
   "btn-conv-toggle", "conv-sidebar", "btn-new-conv", "conv-list", "conv-backdrop",
+  "panel-factory", "btn-refresh-factory", "factory-list",
 ]);
 const _createdEls = [];
 const _staticEls = {};

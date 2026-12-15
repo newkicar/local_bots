@@ -292,6 +292,30 @@ class FactoryStore:
         """功能开关：关闭时工厂对该仓库不发生任何派发/合并行为。"""
         return (await self.get_feature_flags(repo_id))["enabled"] is True
 
+    async def set_integration_breaker(self, repo_id: str, active: bool, *,
+                                      reason: str = "") -> dict[str, Any]:
+        """置/清仓库级 CI 熔断；记入 feature_flags（后续 set_feature_flags 调用保留）。"""
+        p = await self.get_project(repo_id)
+        if p is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        flags = dict(DEFAULT_FLAGS)
+        flags.update(p["feature_flags"])
+        flags["integration_breaker"] = bool(active)
+        if active and reason:
+            flags["integration_breaker_reason"] = reason[:200]
+        else:
+            flags.pop("integration_breaker_reason", None)
+        await self.db.execute(
+            "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
+            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+        )
+        await self.db.commit()
+        return flags
+
+    async def is_integration_breaker_active(self, repo_id: str) -> bool:
+        """熔断激活标志；未注册仓库返回 False（与 get_feature_flags 一致，不抛异常）。"""
+        return bool((await self.get_feature_flags(repo_id)).get("integration_breaker"))
+
     # ---------- 请求（幂等键去重） ----------
     _REQUEST_COLS = (
         "request_id", "repo_id", "kind", "spec_ref", "idem_key",

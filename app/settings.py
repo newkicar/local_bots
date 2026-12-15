@@ -77,6 +77,10 @@ class Settings(BaseSettings):
     def memory_path(self) -> Path:
         return self.ld_data_dir / "memory.json"
 
+    @property
+    def factory_db_path(self) -> Path:
+        return self.ld_data_dir / "factory.db"
+
 
 
 @lru_cache

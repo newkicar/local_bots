@@ -251,7 +251,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
 function switchPanel(name, opts) {
   state.panel = name;
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.panel === name));
-  ["chat", "tasks", "approvals", "results"].forEach((p) =>
+  ["chat", "tasks", "approvals", "results", "factory"].forEach((p) =>
     H("panel-" + p).classList.toggle("hidden", p !== name)
   );
   const jump = opts && opts.jumpTo;
@@ -259,6 +259,7 @@ function switchPanel(name, opts) {
   if (name === "approvals") refreshApprovals();
   // 定位模式：由调用方 await refreshResults(jump) 渲染并定位，此处不重复刷新
   if (name === "results" && !jump) refreshResults();
+  if (name === "factory") refreshFactory();
   // 默认滚动位：聊天贴底（最新消息），其余面板置顶；定位模式留给目标项 scrollIntoView，不滚顶
   const w = H("wrap");
   if (w && !jump) w.scrollTo({ top: name === "chat" ? w.scrollHeight : 0, behavior: "smooth" });
@@ -267,6 +268,7 @@ function refreshCurrent() {
   if (state.panel === "tasks") refreshTasks(true);
   else if (state.panel === "approvals") refreshApprovals();
   else if (state.panel === "results") refreshResults();
+  else if (state.panel === "factory") refreshFactory();
 }
 function refreshAll() {
   refreshTasks(true); refreshApprovals(); refreshResults(); refreshBadges(); refreshAutoMode();
@@ -752,6 +754,40 @@ function resultCard(t) {
   return card;
 }
 H("btn-refresh-results").addEventListener("click", refreshResults);
+
+/* ---------- 工厂面板 ---------- */
+async function refreshFactory() {
+  let st;
+  try { st = await api("/api/factory/status"); } catch { return; }
+  const box = H("factory-list");
+  box.innerHTML = "";
+  const projects = st.projects || [];
+  if (!projects.length) { box.innerHTML = '<div class="empty">暂无登记工厂仓库</div>'; return; }
+  for (const p of projects) box.appendChild(factoryRow(p));
+}
+function factoryRow(p) {
+  const row = document.createElement("div");
+  row.className = "factory-row" + (p.integration_breaker ? " factory-bad" : "");
+  const counts = p.issue_counts ? Object.entries(p.issue_counts).map((kv) => kv[0] + "=" + kv[1]).join(" ") : "";
+  row.innerHTML =
+    '<div class="kv"><b>' + esc(p.repo_id) + "</b> " +
+    (p.base_ref ? '<span class="muted">' + esc(p.base_ref) + "</span> " : "") +
+    (counts ? '<div class="factory-counts">' + esc(counts) + "</div>" : "") +
+    (p.integration_breaker ? '<div class="kv" style="color:var(--bad)"><b>熔断</b> ' +
+      '<span class="factory-bad-label">激活</span></div>' +
+      '<button class="ghost factory-clear" type="button">清除熔断</button>' : "");
+  if (p.integration_breaker) {
+    row.querySelector(".factory-clear").addEventListener("click", async () => {
+      try {
+        await api("/api/factory/breaker/clear", { method: "POST", body: JSON.stringify({ repo_id: p.repo_id }) });
+        refreshFactory();
+      } catch (err) { alert("清除熔断失败：" + err.message); }
+    });
+  }
+  return row;
+}
+
+H("btn-refresh-factory").addEventListener("click", refreshFactory);
 
 /* ---------- 角标 / 徽章 ---------- */
 async function refreshBadges() {

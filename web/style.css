@@ -350,3 +350,10 @@ button.warn { background: transparent; border: 1px solid var(--warn); color: var
   0% { box-shadow: 0 0 0 3px var(--accent); }
   100% { box-shadow: 0 0 0 3px transparent; }
 }
+
+/* 工厂面板：仓库熔断卡片 */
+.factory-row { padding: 10px 12px; margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.factory-row.factory-bad { border-color: var(--bad); }
+.factory-bad-label { color: var(--bad); font-weight: 600; }
+.factory-counts { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.factory-clear { margin-top: 8px; margin-left: auto; display: block; }

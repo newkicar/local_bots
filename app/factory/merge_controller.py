@@ -9,6 +9,7 @@
 - 合并命令带 --match-head-commit <head>（ADR-0007 决策 2），锁评审过的 head。
 - auto_merge 默认关闭：合格性全过仅迁 MERGE_READY 并留事件，人工合并；
   auto_merge 开启才发起合并（MERGING → VERIFYING_BASE / BLOCKED）。
+- T13 熔断闸门：仓库级熔断（integration_breaker）激活时拒绝新合并。
 """
 from __future__ import annotations
 
@@ -51,6 +52,9 @@ class MergeController:
         if proj is None:
             return {"merged": False, "reason": "project-missing"}
         base_ref = proj["base_ref"]
+        # T13 熔断闸门：仓库级熔断激活 → 拒绝新合并（闸门先于合并锁获取）
+        if await self._store.is_integration_breaker_active(repo):
+            return await self._refuse(issue, "breaker-set")
         async with self._lock_for(repo, base_ref):
             if (repo, base_ref) in self._held:
                 return await self._refuse(issue, "prior-base-in-progress")

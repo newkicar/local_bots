@@ -6,7 +6,7 @@ TaskManager）拼成"一 issue 一 PR"垂直切片（工单 08 验收框 1–5�
 writes_authorized=True，非写任务走 TaskManager 默认；不触碰
 app/adapters/，CodexAdapter 调用方式零差异）。
 
-流程：evaluate_readiness（state/flag/deps/base_ci 四项）→ dispatch
+流程：evaluate_readiness（state/flag/breaker/deps/base_ci 五项）→ dispatch
 （claim → worktree → task_created 事件 → DEVELOPING）→ 任务 completed →
 finish_dev_task（push → 一 issue 一 PR → PR_OPEN）；任务 failed /
 push 或 PR 失败 → BLOCKED。所有状态迁移 CAS + 事件幂等键；重启后
@@ -76,8 +76,8 @@ REVIEWER_DESCRIPTOR: dict[str, Any] = {
     "source_path": None,
 }
 
-#: 四项就绪检查的顺序（reason 取第一个失败项的 evidence）
-CHECK_ORDER = ("state", "flag", "dependencies", "base_ci")
+#: 五项就绪检查的顺序（reason 取第一个失败项的 evidence）
+CHECK_ORDER = ("state", "flag", "breaker", "dependencies", "base_ci")
 
 #: task_created 事件 result 字段中的 task_id（T + 12 位小写 hex，与 TaskManager 生成格式一致）
 _TASK_CREATED_RESULT = re.compile(r"task_id=(T[0-9a-f]{12})")
@@ -186,7 +186,7 @@ class FactoryScheduler:
     # ---------- 就绪判定 ----------
 
     async def evaluate_readiness(self, issue_id: str) -> dict[str, Any]:
-        """四项检查 state/flag/deps/base_ci；reason 为第一个失败项的 evidence。"""
+        """五项检查 state/flag/breaker/deps/base_ci；reason 为第一个失败项的 evidence。"""
         issue = await self._store.get_issue(issue_id)
         if issue is None:
             return {"ready": False, "issue_id": issue_id,
@@ -204,6 +204,13 @@ class FactoryScheduler:
         flag = await self._store.is_factory_enabled(repo)
         checks["flag"] = {"pass": flag,
                           "evidence": f"factory flag enabled={flag} for {repo}"}
+
+        # T13 熔断闸门：仓库级 CI 熔断激活时阻断新派发
+        breaker_active = await self._store.is_integration_breaker_active(repo)
+        checks["breaker"] = {
+            "pass": not breaker_active,
+            "evidence": f"integration breaker active={breaker_active} for {repo}",
+        }
 
         if self._dependency_check is None:
             checks["dependencies"] = {"pass": True, "evidence": "T09 依赖 DAG 未接"}
