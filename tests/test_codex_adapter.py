@@ -460,11 +460,11 @@ def test_canonical_case_path_restores_real_case():
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows drive-letter casing")
 def test_canonical_case_path_drive_root_and_ghost():
-    """a lowercase drive root is restored to its real case; a nonexistent ghost
-    path is returned unchanged (never invented)."""
+    """a bare drive root passes through unchanged (no drive-relative
+    ambiguity); a nonexistent ghost path is returned unchanged."""
     drive_letter = os.path.abspath(".")[:1]
     low_drive = drive_letter.lower() + ":"
-    assert canonical_case_path(low_drive + os.sep) == drive_letter.upper() + ":"
+    assert canonical_case_path(low_drive + os.sep) == low_drive + os.sep
     ghost = low_drive + os.sep + "no_such_dir_xyz" + os.sep + "sub"
     assert canonical_case_path(ghost) == ghost
 

@@ -104,14 +104,16 @@ def _find_child_by_case(parent: str, name: str) -> str | None:
 
 
 def canonical_case_path(p: str) -> str:
-    """Windows 路径真实盘上大小写恢复（T18）；非 nt / 相对 / UNC / 任一段
-    不存在则原样返回（绝不发明路径），正确大小写输入幂等。"""
+    """Windows 路径真实盘上大小写恢复（T18）；非 nt / 相对 / UNC / 盘符根
+    （无路径段）/ 任一段不存在则原样返回（绝不发明路径），正确大小写输入幂等。"""
     if os.name != "nt":
         return p
     norm = os.path.normpath(p)
     drive, rest = os.path.splitdrive(norm)
     if not drive or drive.startswith("\\\\"):
         return p
+    if not rest.strip(os.sep):
+        return p  # 盘符根（无路径段）原样返回，T18 评审修正
     rebuilt = _drive_real_case(drive)
     for segment in [s for s in rest.split(os.sep) if s]:
         parent = rebuilt if rebuilt.endswith(os.sep) else rebuilt + os.sep
