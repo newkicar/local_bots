@@ -80,7 +80,9 @@ class Janitor:
         root_cp = canonicalize_windows_path(project["worktree_root"])
 
         def _under(cp: str) -> bool:
-            return cp == root_cp or cp.startswith(root_cp + os.sep)
+            # 规范域（ntpath 分隔符 + casefold）跨平台确定性；拼接符恒为反斜杠，
+            # os.sep 仅在 Windows 宿主上与其一致
+            return cp == root_cp or cp.startswith(root_cp + "\\")
 
         issues = await self._store.list_issues(repo_id)
         cleanable = [i for i in issues if i["state"] in CLEANABLE_STATES]

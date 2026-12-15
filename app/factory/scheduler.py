@@ -173,19 +173,26 @@ def compute_sandbox_root(clone_path: str, worktree_root: str) -> str:
 
     Windows 非提权沙箱要求 -C 可写根唯一：需同时覆盖主 clone 的共享 .git
     与任务 worktree（布局 B）。LCA 退化到仅剩盘符时退回 worktree_root
-    （exec 受阻但 fail-closed，不放宽安全基线）。
+    （exec 受阻但 fail-closed，不放宽安全基线）。路径恒在 ntpath 规范域内计算，
+    宿主 OS 为 Linux 时结果同样确定（CI 可测），Windows 行为不变。
     """
-    a = Path(clone_path)
-    b = Path(worktree_root)
+    import ntpath
+    a = [seg for seg in ntpath.normpath(clone_path).split(ntpath.sep) if seg]
+    b = [seg for seg in ntpath.normpath(worktree_root).split(ntpath.sep) if seg]
     common: list[str] = []
-    for pa, pb in zip(a.parts, b.parts):
+    for pa, pb in zip(a, b):
         if pa.lower() == pb.lower():
             common.append(pa)
         else:
             break
     if len(common) <= 1:
-        return str(b)
-    return str(Path(*common))
+        return worktree_root
+    head, *rest = common
+    # ntpath.join 对裸盘符段（"C:"）按 drive-relative 拼接（产出 "C:x" 形，
+    # 非 rooted）；手构保证结果恒为 ntpath 域内 rooted 绝对形
+    if head.endswith(":"):
+        return head + ntpath.sep + ntpath.sep.join(rest)
+    return ntpath.sep + ntpath.sep.join(common)
 
 
 class SchedulerError(RuntimeError):
