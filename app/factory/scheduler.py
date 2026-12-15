@@ -469,6 +469,10 @@ class FactoryScheduler:
         async with self._poll_lock:
             # T13 修复：锁内先复核在飞 VERIFYING_BASE（live trigger），再派发
             await self._verify_bases_locked()
+            # T23：规划晋级——PLANNING/WAITING_DEPENDENCY issue 过依赖闸门
+            # 晋级 READY/WAITING_DEPENDENCY；闸门未接或校验失败 fail-closed
+            # （仅记账事件，不做状态迁移）
+            await self._promote_planning_locked()
             results: list[dict[str, Any]] = []
             for project in await self._store.list_projects():
                 repo_id = project["repo_id"]
@@ -484,6 +488,73 @@ class FactoryScheduler:
                     if not r["dispatched"] and "rolling limit" in r.get("reason", ""):
                         break
             return results
+
+    # ---------- T23：规划晋级（PLANNING → 闸门判定 → READY） ----------
+
+    async def promote_planning(self) -> None:
+        """规划晋级公开入口（持派发锁；poll / 测试直调共用路径）。"""
+        async with self._poll_lock:
+            await self._promote_planning_locked()
+
+    async def _promote_planning_locked(self) -> None:
+        """按仓库晋级 PLANNING/WAITING_DEPENDENCY（锁内；poll / 公开入口共用）。
+
+        依赖闸门判定：无未交付依赖 → READY；有未交付依赖 → WAITING_DEPENDENCY。
+        fail-closed：闸门未接（dependency_check=None）或校验失败只写
+        planning_refused 记账事件、不做状态迁移；事件幂等键防逐 tick 重复；
+        迁移走 CAS（transition_issue 幂等键），重入/并发无副作用。
+        """
+        for project in await self._store.list_projects():
+            repo_id = project["repo_id"]
+            if not await self._store.is_factory_enabled(repo_id):
+                continue
+            # T15 暂停标志门——暂停仓库跳过规划晋级
+            if await self._store.is_repo_paused(repo_id):
+                continue
+            pending = (await self._store.list_issues(repo_id, state="PLANNING")
+                       + await self._store.list_issues(
+                           repo_id, state="WAITING_DEPENDENCY"))
+            for issue in pending:
+                await self._promote_one_locked(issue["issue_id"])
+
+    async def _promote_one_locked(self, issue_id: str) -> None:
+        """单 issue 晋级（锁内）：闸门判定 → 迁移 → planning_promoted 记账。"""
+        issue = await self._store.get_issue(issue_id)
+        if issue is None or issue["state"] not in (
+                "PLANNING", "WAITING_DEPENDENCY"):
+            return
+        repo = issue["repo_id"]
+        gh_no = issue["gh_issue_number"]
+        cur_state = issue["state"]
+        if self._dependency_check is None:
+            await self._store.append_event(
+                "planning_refused", issue_id, cur_state, cur_state,
+                idem_key=f"plan-promote-refused:{issue_id}:{cur_state}",
+                result="dependency gate unconnected (fail-closed)")
+            return
+        try:
+            unresolved = await self._dependency_check(repo, gh_no)
+        except DependencyError as exc:
+            await self._store.append_event(
+                "planning_refused", issue_id, cur_state, cur_state,
+                idem_key=f"plan-promote-refused:{issue_id}:{cur_state}",
+                result=(f"dependency validation failed ({exc.reason}): "
+                        f"{exc.detail}"))
+            return
+        target = "WAITING_DEPENDENCY" if unresolved else "READY"
+        if cur_state == target:
+            return
+        try:
+            await self._store.transition_issue(
+                issue_id, target,
+                idem_key=f"plan-promote:{issue_id}:{cur_state}")
+        except IllegalTransition:
+            return
+        await self._store.append_event(
+            "planning_promoted", issue_id, cur_state, target,
+            idem_key=f"plan-promote:{issue_id}:{cur_state}",
+            result=(f"unresolved dependencies: {unresolved}"
+                    if unresolved else "no unresolved dependencies"))
 
     # ---------- T13 修复：在飞基线 CI 复核 ----------
 

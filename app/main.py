@@ -32,6 +32,7 @@ from app.approval import ApprovalGate
 from app.auto_approve import MODES, AutoApprover
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
+from app.factory.dependency import DependencyGate
 from app.factory.github import GhError, GitHubGateway
 from app.factory.intake import IntakeService
 from app.factory.integration_breaker import IntegrationBreaker
@@ -242,8 +243,12 @@ def create_app(
     # 票 22：终态结果回推来源对话（复用对话归档 + SSE 刷新通道；fail 隔离）
     reporter = FactoryReporter(factory_store, conv_store, hub)
     mc = MergeController(factory_store, gateway, reporter=reporter)
+    # T23：规划晋级闸门——T09 依赖 DAG 接入调度器；无闸门时 PLANNING
+    # issue 永远滞留（fail-closed：planning_refused 记账，不做迁移）
+    dep_gate = DependencyGate(factory_store)
     scheduler = FactoryScheduler(
-        factory_store, gateway, wt, tm, git_runner=git, merge_controller=mc,
+        factory_store, gateway, wt, tm, git_runner=git,
+        dependency_check=dep_gate.unresolved, merge_controller=mc,
         reporter=reporter)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）

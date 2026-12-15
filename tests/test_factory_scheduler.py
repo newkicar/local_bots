@@ -22,7 +22,7 @@ import pytest
 
 from app.agents.catalog import AgentCatalog
 from app.dispatcher import Dispatcher
-from app.factory.dependency import DependencyGate
+from app.factory.dependency import DependencyError, DependencyGate
 from app.factory.github import GhResult, GitHubGateway
 from app.factory.scheduler import (
     FactoryScheduler,
@@ -626,9 +626,11 @@ _T09_TO_DONE = ("READY", "CLAIMED", "DEVELOPING", "PR_OPEN", "WAITING_CI",
 
 
 async def _t09_drive_to_done(store: FactoryStore, gh_no: int) -> None:
-    """登记 issue 并推到 DONE（§6.3 合法状态链）。"""
+    """登记 issue 并推到 DONE（§6.3 合法状态链）；从当前状态起步，容忍调度器已自动晋级 READY。"""
     issue = await store.register_issue(REPO, None, gh_no)
-    for state in _T09_TO_DONE:
+    cur = (await store.get_issue(issue["issue_id"]))["state"]
+    chain = ["PLANNING"] + list(_T09_TO_DONE)
+    for state in chain[chain.index(cur) + 1 : ]:
         await store.transition_issue(issue["issue_id"], state)
 
 
@@ -1642,3 +1644,98 @@ class TestT18SandboxRoot:
         assert got["sandbox_root"] == compute_sandbox_root(CLONE, WTS)
         assert got["workspace"] == result["worktree_path"]
         assert got["writes_authorized"] == 1
+
+
+# ============================================================
+# T23: 规划晋级（PLANNING/WAITING_DEPENDENCY → 闸门判定 → READY）
+# ============================================================
+
+
+class TestT23PlanningPromotion:
+
+    async def _sched(self, store, tm, gate, *, block_ci=True):
+        """gate=None 即未接闸门（fail-closed 路径）。"""
+        gh = FakeGh()
+        if block_ci:
+            gh.check_runs = [
+                {"check_run_id": 1, "conclusion": "failure", "name": "lint"}]
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        kw = {"dependency_check": gate} if gate is not None else {}
+        return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw), gh
+
+    async def test_planning_no_deps_promotes_ready(self, store, tm, catalog, tmp_dir):
+        """无依赖 + 闸门已接：poll() 晋级 PLANNING → READY；base_ci 红则不派发。"""
+        issue_id = await _make_nonready_issue(store, state="PLANNING", gh_no=400)
+        sched, _ = await self._sched(store, tm, DependencyGate(store).unresolved)
+        res = await sched.poll()
+        got = await store.get_issue(issue_id)
+        assert got["state"] == "READY"
+        evs = await store.events("planning_promoted", issue_id)
+        assert len(evs) == 1
+        assert evs[0]["from_state"] == "PLANNING" and evs[0]["to_state"] == "READY"
+        # 晋级后被 base_ci 红挡在派发前：不创建任务（负路径无副作用）
+        assert res and all(not r["dispatched"] for r in res)
+
+    async def test_planning_open_dep_waits_then_ready(self, store, tm, catalog, tmp_dir):
+        """有未交付依赖：PLANNING → WAITING_DEPENDENCY；依赖交付后 → READY。"""
+        i401 = await _make_nonready_issue(store, state="PLANNING", gh_no=401)
+        await store.register_issue(REPO, None, 402)
+        await store.add_dependency(REPO, 401, 402)
+        sched, _ = await self._sched(store, tm, DependencyGate(store).unresolved)
+        await sched.poll()
+        got = await store.get_issue(i401)
+        assert got["state"] == "WAITING_DEPENDENCY"
+        evs = await store.events("planning_promoted", i401)
+        assert len(evs) == 1
+        assert evs[0]["result"].startswith("unresolved dependencies: [402]")
+        # 仍在等待：重复 poll 不再迁移、不重复写事件（幂等）
+        await sched.poll()
+        assert len(await store.events("planning_promoted", i401)) == 1
+        # 依赖交付后下一 tick 晋级 READY
+        await _t09_drive_to_done(store, 402)
+        await sched.poll()
+        assert (await store.get_issue(i401))["state"] == "READY"
+
+    async def test_no_gate_stays_planning_refused(self, store, tm, catalog, tmp_dir):
+        """闸门未接（dependency_check=None）：fail-closed 滞留 PLANNING + 记账；幂等不刷屏。"""
+        issue_id = await _make_nonready_issue(store, state="PLANNING", gh_no=403)
+        sched, _ = await self._sched(store, tm, None)
+        await sched.poll()
+        assert (await store.get_issue(issue_id))["state"] == "PLANNING"
+        evs = await store.events("planning_refused", issue_id)
+        assert len(evs) == 1 and "fail-closed" in evs[0]["result"]
+        await sched.poll()
+        assert len(await store.events("planning_refused", issue_id)) == 1
+
+    async def test_gate_error_stays_planning(self, store, tm, catalog, tmp_dir):
+        """闸门校验失败（DependencyError）：拒绝晋级 + 失败原因入事件流水。"""
+        issue_id = await _make_nonready_issue(store, state="PLANNING", gh_no=404)
+
+        async def _boom(repo_id: str, gh_no: int) -> list[int]:
+            raise DependencyError("cycle", "planned cycle for test")
+
+        sched, _ = await self._sched(store, tm, _boom)
+        await sched.poll()
+        assert (await store.get_issue(issue_id))["state"] == "PLANNING"
+        evs = await store.events("planning_refused", issue_id)
+        assert len(evs) == 1 and "cycle" in evs[0]["result"]
+
+    async def test_paused_repo_not_promoted(self, store, tm, catalog, tmp_dir):
+        """T15 暂停标志门：暂停仓库不晋级。"""
+        issue_id = await _make_nonready_issue(store, state="PLANNING", gh_no=405)
+        await store.set_repo_paused(REPO, True)
+        sched, _ = await self._sched(store, tm, DependencyGate(store).unresolved)
+        await sched.poll()
+        assert (await store.get_issue(issue_id))["state"] == "PLANNING"
+        assert await store.events("planning_promoted", issue_id) == []
+
+    async def test_double_poll_idempotent(self, store, tm, catalog, tmp_dir):
+        """双 poll 重入：单次迁移 + 单条 planning_promoted 事件。"""
+        issue_id = await _make_nonready_issue(store, state="PLANNING", gh_no=406)
+        sched, _ = await self._sched(store, tm, DependencyGate(store).unresolved)
+        await sched.poll()
+        await sched.poll()
+        assert (await store.get_issue(issue_id))["state"] == "READY"
+        assert len(await store.events("planning_promoted", issue_id)) == 1
