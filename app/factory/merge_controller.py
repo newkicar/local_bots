@@ -238,7 +238,7 @@ class MergeController:
         except GhError:
             post = None  # 复读失败 = 结果不确定，走下方 uncertain 路径
         merged_sha = (post or {}).get("merge_commit_sha")
-        if (post or {}).get("state") != "merged" or not merged_sha:
+        if not self._merge_confirmed(post, merged_sha):
             # 结果不确定：不重触发，交 T15 重启核对
             await self._store.set_merge_state(
                 merge["merge_id"], "uncertain",
@@ -264,6 +264,22 @@ class MergeController:
         self._held.add((repo, base_ref))
         return {"merged": True, "head_sha": head,
                 "merge_commit_sha": merged_sha}
+
+    @staticmethod
+    def _merge_confirmed(post: dict | None,
+                         merged_sha: str | None) -> bool:
+        """合并后复读确认（T17 run-3）：接受两种真实 PR 形状。
+
+        - legacy 形状（测试 fake）：state == "merged"
+        - 真实 gh api 形状（T17 run-3 发现）：已合并 PR 的
+          state == "closed" + merged is True；两种形状均要求
+          merge_commit_sha 非空，否则仍判 uncertain（fail-closed）。
+        """
+        if post is None or not merged_sha:
+            return False
+        if post.get("state") == "merged":
+            return True
+        return post.get("state") == "closed" and post.get("merged") is True
 
     # ---------- 内部 ----------
 

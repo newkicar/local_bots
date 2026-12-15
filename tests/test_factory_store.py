@@ -269,3 +269,49 @@ async def test_list_issues_state_only_filter(store):
     ready = await store.list_issues(state="READY")
     assert [i["gh_issue_number"] for i in planning] == [42]
     assert [i["gh_issue_number"] for i in ready] == [43]
+
+
+# T17 run-3：人工决策通道（审计留痕，绕过机器状态机）
+
+
+async def _advance_to_blocked(s: FactoryStore, issue_id: str) -> None:
+    for state in ("READY", "CLAIMED", "DEVELOPING", "PR_OPEN",
+                  "REVIEWING", "WAITING_CI", "MERGE_READY", "MERGING",
+                  "BLOCKED"):
+        await s.transition_issue(issue_id, state)
+
+
+async def test_human_transition_blocked_to_verifying_base(store):
+    i = await _new_issue(store, gh=401)
+    await _advance_to_blocked(store, i["issue_id"])
+    row = await store.human_transition(
+        i["issue_id"], "VERIFYING_BASE",
+        actor="test-operator", reason="post-merge reread confirms merge",
+        idem_key="ht:401")
+    assert row["state"] == "VERIFYING_BASE"
+    evs = await store.events("human_transition", i["issue_id"])
+    assert len(evs) == 1
+    assert evs[0]["from_state"] == "BLOCKED"
+    assert evs[0]["to_state"] == "VERIFYING_BASE"
+    assert "actor=test-operator" in evs[0]["result"]
+    assert "reason=" in evs[0]["result"]
+
+
+async def test_human_transition_unknown_state_rejected(store):
+    i = await _new_issue(store, gh=402)
+    with pytest.raises(ValueError):
+        await store.human_transition(i["issue_id"], "NOPE",
+                                     actor="a", reason="r")
+    assert (await store.get_issue(i["issue_id"]))["state"] == "PLANNING"
+
+
+async def test_human_transition_idempotent_replay(store):
+    i = await _new_issue(store, gh=403)
+    await _advance_to_blocked(store, i["issue_id"])
+    await store.human_transition(i["issue_id"], "VERIFYING_BASE",
+                                 actor="a", reason="b", idem_key="ht:403")
+    got = await store.human_transition(i["issue_id"], "VERIFYING_BASE",
+                                       actor="a", reason="b",
+                                       idem_key="ht:403")
+    assert got["state"] == "VERIFYING_BASE"
+    assert len(await store.events("human_transition", i["issue_id"])) == 1

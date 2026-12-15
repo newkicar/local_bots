@@ -46,6 +46,7 @@ class FakeMergeGh:
         self.pr_fail: set[int] = set()
         self.post_read_fail: bool = False
         self.gh_missing: bool = False
+        self.post_shape: str = "legacy"  # legacy | real-merged | real-unmerged
 
     def _pr(self, number: int) -> dict:
         base = {"url": "https://github.com/x/y/pull/" + str(number),
@@ -114,8 +115,16 @@ class FakeMergeGh:
         if self.merge_fail:
             return GhResult(False, 1, "", "gh: merge refused (simulated)")
         pr = self._pr(num)
-        pr["state"] = "merged"
-        pr["merge_commit_sha"] = "merged-" + pr["head"]["sha"]
+        if self.post_shape == "legacy":
+            pr["state"] = "merged"
+            pr["merge_commit_sha"] = "merged-" + pr["head"]["sha"]
+        elif self.post_shape == "real-merged":
+            pr["state"] = "closed"
+            pr["merged"] = True
+            pr["merge_commit_sha"] = "merged-" + pr["head"]["sha"]
+        else:  # real-unmerged：closed 但未合并，无 merge sha
+            pr["state"] = "closed"
+            pr["merged"] = False
         self.prs[num] = pr
         return GhResult(True, 0, "", "")
 
@@ -449,3 +458,35 @@ class TestAutoMergeFailurePaths:
         assert (await store.get_issue(i1))["state"] == "BLOCKED"
         mrg = await store.list_merges(REPO)
         assert len(mrg) == 1 and mrg[0]["state"] == "uncertain"
+
+
+class TestRealGhMergeShape:
+    """T17 run-3：合并后复读须接受真实 gh api 形状（state=closed + merged=true）。"""
+
+    async def test_real_closed_merged_confirms(self, store):
+        i1 = await _make_mergeable_issue(store, gh_no=130, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.post_shape = "real-merged"
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        res = await _controller(store, gh).attempt_merge(i1)
+        assert res["merged"] is True
+        assert res["merge_commit_sha"] == "merged-" + HEAD
+        assert (await store.get_issue(i1))["state"] == "VERIFYING_BASE"
+        mrg = await store.list_merges(REPO)
+        assert mrg[0]["state"] == "merged"
+
+    async def test_real_closed_unmerged_blocks(self, store):
+        i1 = await _make_mergeable_issue(store, gh_no=131, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.post_shape = "real-unmerged"
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        res = await _controller(store, gh).attempt_merge(i1)
+        assert res["merged"] is False
+        assert res["reason"] == "merge-uncertain"
+        assert (await store.get_issue(i1))["state"] == "BLOCKED"
+        mrg = await store.list_merges(REPO)
+        assert mrg[0]["state"] == "uncertain"

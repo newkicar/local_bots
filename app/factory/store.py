@@ -717,6 +717,45 @@ class FactoryStore:
         assert got2 is not None
         return got2
 
+    async def human_transition(self, issue_id: str, to_state: str, *,
+                               actor: str, reason: str,
+                               idem_key: str | None = None) -> dict[str, Any]:
+        """人工决策通道（T17 run-3）：绕过 §6.3 状态机，仅用于人工决策。
+
+        机器态（如 BLOCKED）无机器迁出通道，人工决策（如合并后复读
+        确认真实已合并）经此通道进行并留审计痕：写 human_transition
+        事件（result 携带 actor/reason，不落密钥）；to_state 必须是
+        已知 issue 状态（状态机键 ∪ 终态），否则 ValueError；
+        CAS 更新 + 幂等键去重（并发 rowcount 失败抛 IllegalTransition）。
+        安全基线：人工决策不走机器状态机，须逐次留操作者与理由。
+        """
+        got = await self.get_issue(issue_id)
+        if got is None:
+            raise KeyError(f"issue not found: {issue_id}")
+        if idem_key is not None and await self._event_exists(
+                "human_transition", issue_id, idem_key):
+            return got
+        known = set(_ISSUE_TRANSITIONS) | ISSUE_TERMINAL_STATES
+        if to_state not in known:
+            raise ValueError(f"unknown issue state: {to_state}")
+        from_state = got["state"]
+        cur = await self.db.execute(
+            "UPDATE factory_issue SET state=?, updated_at=? "
+            "WHERE issue_id=? AND state=?",
+            (to_state, _now(), issue_id, from_state),
+        )
+        if (cur.rowcount or 0) != 1:
+            raise IllegalTransition(
+                f"concurrent human transition on issue {issue_id} "
+                f"(state changed from {from_state})")
+        await self._insert_event(
+            "human_transition", issue_id, from_state, to_state, idem_key,
+            result=f"actor={actor};reason={reason}")
+        await self.db.commit()
+        got2 = await self.get_issue(issue_id)
+        assert got2 is not None
+        return got2
+
     # ---------- 事件流水 ----------
     _EVENT_COLS = (
         "event_id", "kind", "object_id", "from_state", "to_state", "idem_key",
