@@ -40,7 +40,7 @@ from app.factory.worktrees import (
     WorktreeError,
     WorktreeManager,
 )
-from app.task_manager import TaskManager
+from app.task_manager import TaskManager, _now
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +115,10 @@ _INFLIGHT_STATES = ("CLAIMED", "DEVELOPING")
 
 #: T15 重启核对：开发任务自动重试上限（超限 BLOCKED + 事件）
 _MAX_DEV_RETRIES = 3
+
+#: T24 重启核对：孤儿任务状态（属主进程已消失、任务级核对已落挂起态）。
+#: queued 排除——任务池归 dispatcher pump 所有，工厂核对不动。
+_ORPHAN_TASK_STATES = ("running", "waiting-approval", "interrupted")
 
 #: T15 重启核对：在途状态集合（开发侧 + 评审侧）
 _RECONCILE_STATES = ("CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING")
@@ -1080,7 +1084,70 @@ class FactoryScheduler:
             return await self._block_issue(
                 row, "task-retry-exhausted", "task_retry_exhausted",
                 (f"开发任务失败且 {_MAX_DEV_RETRIES} 次自动重试耗尽，BLOCKED"))
+        if status in _ORPHAN_TASK_STATES:
+            # T24：重启孤儿——任务与其活动 run 落 failed，走既有自动重试链
+            # （复用 task_retry 流水；重试耗尽/阻断为安全门，不绕过）。
+            return await self._reconcile_orphan_dev_task(row, task)
         return "inflight-no-action"
+        return "inflight-no-action"
+
+    async def _reconcile_orphan_dev_task(self, row: dict[str, Any],
+                                         task: dict[str, Any]) -> str:
+        """T24：孤儿开发任务核对——落 failed 后走既有自动重试链。
+
+        重试耗尽则保持/落 BLOCKED（安全门，不绕过）。
+        """
+        await self._mark_dev_orphaned(row, task)
+        task2 = await self._task_manager.get_task(task["task_id"])
+        if task2 is not None and task2.get("status") in _ORPHAN_TASK_STATES:
+            # CAS 失败或任务已被激活，不动作
+            return "inflight-no-action"
+        cur = await self._store.get_issue(row["issue_id"])
+        if cur is None:
+            return "orphaned"
+        retries = len(await self._store.events("task_retry", cur["issue_id"]))
+        if retries >= _MAX_DEV_RETRIES:
+            return await self._block_issue(
+                cur, "task-retry-exhausted", "task_retry_exhausted",
+                (f"开发任务孤儿化（重启）且 {_MAX_DEV_RETRIES} "
+                 "次自动重试耗尽，BLOCKED"))
+        if cur["state"] not in ("DEVELOPING", "CLAIMED"):
+            return "orphan-blocked"
+        fresh = task2 if task2 is not None else task
+        return await self._retry_dev_task(cur, fresh)
+
+    async def _mark_dev_orphaned(self, row: dict[str, Any],
+                                  task: dict[str, Any]) -> bool:
+        """T24：把孤儿任务的最后活动 run 与任务本体 CAS 落 failed（可重放）。
+
+        返回任务是否真的落了 failed（False = CAS 失败/已被并发激活，不动作）。
+        落 failed 仅写 1 条 task_failed 审计事件（幂等键 restart-orphaned:*）。
+        """
+        issue_id = row["issue_id"]
+        task_id = task["task_id"]
+        detail = ("restart-reconcile: 孤儿任务（属主进程已消失，"
+                  "落 failed 走自动重试链）")
+        run_id = None
+        for r in reversed(await self._task_manager.get_runs(task_id)):
+            if r.get("state") in _ORPHAN_TASK_STATES:
+                run_id = r["run_id"]
+                break
+        if run_id is not None:
+            await self._task_manager.transition_run(
+                run_id, "failed", from_states=set(_ORPHAN_TASK_STATES),
+                error=detail, finished_at=_now())
+        changed = await self._task_manager.transition_task(
+            task_id, "failed", from_states=set(_ORPHAN_TASK_STATES),
+            error=detail)
+        if changed:
+            cur = await self._store.get_issue(issue_id)
+            cur_state = cur["state"] if cur else row["state"]
+            await self._store.append_event(
+                "task_failed", issue_id, row["state"], cur_state,
+                idem_key=f"restart-orphaned:{issue_id}:{task_id}",
+                result=(f"restart-orphaned: 孤儿任务 {task_id} 落 failed，"
+                        "走自动重试链"))
+        return changed
 
     async def _last_dev_task(self, issue_id: str) -> dict[str, Any] | None:
         """issue 最新开发任务：task_retry 流水优先，task_created 流水兜底。"""

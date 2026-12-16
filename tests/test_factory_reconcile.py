@@ -85,18 +85,66 @@ class TestRestartReconcile:
         assert fresh._task_issue.get(dev_task) == issue_id
         assert dev_task in fresh._review_tasks
 
-    async def test_inflight_dev_task_no_ghost_run(self, store, tm):
-        """框1：任务在跑 → 不动作、不新建任务、状态不变。"""
+    async def test_inflight_dev_task_orphaned_auto_retry(self, store, tm):
+        """T24：running 任务（属主消失）→ 落 failed + 自动重试-1，无幽灵运行。
+
+        任务与其活动 run CAS 落 failed；仅新建 1 个开发任务；
+        记账事件带幂等键；issue 保持 DEVELOPING。
+        """
         _, issue_id, dev_task = await _dispatch_to_developing(store, tm, 51)
         assert await tm.transition_task(dev_task, "running")
+        runs = await tm.get_runs(dev_task)
+        assert await tm.transition_run(runs[-1]["run_id"], "running")
         before = len(await tm.list_tasks())
         fresh = _sched(store, tm)
         rep = await fresh.reconcile_on_restart()
-        assert rep["actions"].get("inflight-no-action") == 1, rep
+        assert rep["actions"].get("retry-1") == 1, rep
+        old = await tm.get_task(dev_task)
+        assert old["status"] == "failed"
+        old_runs = await tm.get_runs(dev_task)
+        assert old_runs[-1]["state"] == "failed"
+        assert "restart-reconcile" in (old_runs[-1]["error"] or "")
+        assert len(await tm.list_tasks()) == before + 1
+        evs = await store.events("task_failed", issue_id)
+        assert evs and evs[-1]["idem_key"] == f"restart-orphaned:{issue_id}:{dev_task}"
+        assert len(await store.events("restart_reconciled", issue_id)) == 1
         got = await store.get_issue(issue_id)
         assert got["state"] == "DEVELOPING"
-        assert len(await tm.list_tasks()) == before
-        assert len(await store.events("restart_reconciled", issue_id)) == 1
+
+    async def test_orphaned_waiting_approval_auto_retry(self, store, tm):
+        """T24：任务级核对已落 waiting-approval（挂起）→ 自动重试-1。"""
+        _, issue_id, dev_task = await _dispatch_to_developing(store, tm, 80)
+        assert await tm.transition_task(dev_task, "running")
+        runs = await tm.get_runs(dev_task)
+        assert await tm.transition_run(runs[-1]["run_id"], "running")
+        assert await tm.transition_run(
+            runs[-1]["run_id"], "waiting-approval",
+            wait_reason="restart_reconciliation")
+        assert await tm.transition_task(dev_task, "waiting-approval")
+        fresh = _sched(store, tm)
+        rep = await fresh.reconcile_on_restart()
+        assert rep["actions"].get("retry-1") == 1, rep
+        old = await tm.get_task(dev_task)
+        assert old["status"] == "failed"
+        assert (await store.get_issue(issue_id))["state"] == "DEVELOPING"
+
+
+    async def test_orphaned_retries_exhausted_blocks(self, store, tm):
+        """T24：孤儿且自动重试 3 次耗尽 → BLOCKED（安全门，不再第 4 次重试）。"""
+        _, issue_id, dev_task = await _dispatch_to_developing(store, tm, 82)
+        assert await tm.transition_task(dev_task, "running")
+        runs = await tm.get_runs(dev_task)
+        assert await tm.transition_run(runs[-1]["run_id"], "running")
+        for n in (1, 2, 3):
+            assert await store.append_event(
+                "task_retry", issue_id, "DEVELOPING", "DEVELOPING",
+                idem_key=f"task-retry:{issue_id}:{n}")
+        fresh = _sched(store, tm)
+        rep = await fresh.reconcile_on_restart()
+        assert rep["actions"].get("blocked") == 1, rep
+        got = await store.get_issue(issue_id)
+        assert got["state"] == "BLOCKED"
+        assert await store.events("task_retry_exhausted", issue_id)
 
     async def test_completed_review_task_finishes_to_waiting_ci(self, store, tm):
         """框1：评审任务 completed（pass verdict）→ WAITING_CI + review_passed。"""
