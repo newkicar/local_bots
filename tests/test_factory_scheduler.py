@@ -1,4 +1,4 @@
-"""FactoryScheduler T08 tests — single-issue vertical slice (TDD red → green).
+﻿"""FactoryScheduler T08 tests — single-issue vertical slice (TDD red → green).
 
 6 acceptance boxes (issue 08-single-issue-vertical-slice.md):
 1. Non-ready issue is NOT dispatched (flag off / CI red / CI pending / CI stale / deps / state=PLANNING)
@@ -61,6 +61,12 @@ class FakeGh:
             return GhResult(True, 0, "Logged in to github.com as newkicar\n", "")
         if a[0] == "api" and any("check-runs" in x for x in a):
             return GhResult(True, 0, json.dumps({"check_runs": self.check_runs}), "")
+        if a[0] == "api" and any("issues?state=open" in x for x in a):
+            return GhResult(True, 0, json.dumps([
+                {"number": 5, "title": "既有缺陷：旧问题", "state": "open"},
+                {"number": 6, "title": "PR 混入", "state": "open",
+                 "pull_request": {"url": "https://api.github.com/x/y/pulls/6"}},
+            ], ensure_ascii=False), "")
         if a[0] == "api" and any("pulls/" in x for x in a):
             if self.pr_head_sha is None:
                 return GhResult(False, 1, "", "gh: Not Found (HTTP 404)")

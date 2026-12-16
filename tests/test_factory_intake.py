@@ -1,4 +1,4 @@
-"""T20 验收：Intake 统一入口 + Planner——Secretary/API 共用 IntakeService。
+﻿"""T20 验收：Intake 统一入口 + Planner——Secretary/API 共用 IntakeService。
 
 覆盖（工单 20 验收框 + 用户约束）：
 1. submit → planner 只读任务（codex:planner、无写授权、workspace=clone）；
@@ -100,6 +100,10 @@ class IssueGh(FakeGh):
             return GhResult(True, 0,
                             f"https://github.com/{REPO}/issues/{self.gh_no}\n",
                             "")
+        if a[0] == "api" and any("issues?state=open" in x for x in a):
+            return GhResult(True, 0, json.dumps([
+                {"number": 5, "title": "既有缺陷：旧问题",
+                 "state": "open"}], ensure_ascii=False), "")
         return GhResult(True, 0, "{}", "")
 
 
@@ -333,6 +337,21 @@ def test_planner_instruction_and_parse_plan():
     for tok in ("to-spec", "to-tickets", "ask-matt", "prototype",
                 "issues", "skills_used", "REQ-1", "desc", CLONE, REPO):
         assert tok in text
+
+    # T23：预取快照版追加 open issues 快照；空列表版报「当前无 open issues」；
+    # None（向后兼容）不追加
+    text_with = planner_instruction(
+        repo_id=REPO, request_id="REQ-1", description="desc",
+        clone_path=CLONE,
+        existing_issues=[{"number": 5, "title": "既有缺陷：旧问题",
+                          "state": "open"}])
+    assert "预取 open issues 快照" in text_with
+    assert "#5 既有缺陷：旧问题" in text_with
+    text_empty = planner_instruction(
+        repo_id=REPO, request_id="REQ-1", description="desc",
+        clone_path=CLONE, existing_issues=[])
+    assert "（当前无 open issues）" in text_empty
+    assert "预取 open issues 快照" not in text
 
     good = {"issues": [
         {"title": "A", "body": "b", "depends_on": ["B", 42]},

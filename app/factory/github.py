@@ -1,4 +1,4 @@
-"""GitHub Gateway：工厂访问 GitHub 的唯一出口（gh CLI 子进程统一封装，工单 06）。
+﻿"""GitHub Gateway：工厂访问 GitHub 的唯一出口（gh CLI 子进程统一封装，工单 06）。
 
 设计约束（ADR-0007 / 交接文档）：
 - runner 可注入：生产默认 SubprocessGhRunner（线程池 Popen；Python 3.14 Windows proactor
@@ -188,6 +188,34 @@ class GitHubGateway:
         if "Not Found" in (r.stderr or r.stdout):
             return None
         raise self._gh_error(["api", f"repos/{repo}/issues/{number}"], r)
+
+    async def list_open_issues(self, repo: str, limit: int = 50) -> list[dict]:
+        """预取 open issues 清单（T23：planner 只读沙箱不能自调 gh，由服务端代取）。
+
+        gh api 的 issues 列表会混入 PR（带 pull_request 键），过滤之；
+        非 0 退出 / 输出非 JSON 数组 -> 抛 GhError fail-closed。
+        """
+        await self.ensure_ready()
+        limit = max(1, min(100, int(limit)))
+        r = await self._runner.run(
+            ["api", f"repos/{repo}/issues?state=open&per_page={limit}"])
+        logger.debug("gh api repos/.../issues(open) rc=%d", r.exit_code)
+        if not r.ok:
+            raise self._gh_error(
+                ["api", f"repos/{repo}/issues?state=open"], r)
+        try:
+            items = json.loads(r.stdout)
+        except json.JSONDecodeError as exc:
+            raise GhError(
+                f"gh api issue 清单 {repo} 输出非 JSON："
+                f"{redact_secrets(r.stdout.strip()[-200:])}") from exc
+        if not isinstance(items, list):
+            raise GhError(
+                f"gh api issue 清单 {repo} 输出非 JSON 数组："
+                f"{redact_secrets(r.stdout.strip()[-200:])}")
+        # issues 端点会混入 PR（带 pull_request 键）——过滤
+        return [it for it in items
+                if isinstance(it, dict) and "pull_request" not in it]
 
     async def read_pr(self, repo: str, number: int) -> dict | None:
         """读单个 PR（404 返回 None，其它失败 fail-closed 抛 GhError）。

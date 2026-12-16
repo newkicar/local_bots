@@ -1,4 +1,4 @@
-"""T08 单 issue 垂直切片调度器：ready 判定 → 派发 → 独立 PR。
+﻿"""T08 单 issue 垂直切片调度器：ready 判定 → 派发 → 独立 PR。
 
 把平台四个冻结模块（FactoryStore / GitHubGateway / WorktreeManager /
 TaskManager）拼成"一 issue 一 PR"垂直切片（工单 08 验收框 1–5）。
@@ -175,15 +175,20 @@ def review_instruction(*, repo_id: str, gh_issue_number: int, pr_number: int,
 
 
 def planner_instruction(*, repo_id: str, request_id: str,
-                        description: str, clone_path: str) -> str:
+                        description: str, clone_path: str,
+                        existing_issues: list[dict] | None = None) -> str:
     """T20 Planner 只读规划任务工作单（Matt Pocock skills 按复杂度分流）。
 
     产出契约：回复末尾一个 JSON 对象（schema 见下），由 IntakeService.parse_plan
     校验；schema 不合 → 请求转 plan_failed（fail-closed）。
+
+    T23：planner 在只读沙箱运行，无法调用 gh 或任何网络命令；
+    existing_issues 非 None 时在工作单末尾追加预取 open issues 快照（intake 时刻取值）；
+    为 None 时不追加（向后兼容既有测试）。
     """
-    return "\n".join([
+    lines = [
         f"规划 {repo_id} 的 intake 请求 {request_id}（软件工厂 Planner 工作单）：",
-        (f"1. 在 {clone_path} 中只读分析需求（可用 gh 只读命令查仓库/已有 issue）："
+        (f"1. 在 {clone_path} 中只读沙箱里分析需求（无法调用 gh 或任何网络命令；已有 issue 以本工作单末尾的预取快照为准，勿自行查询）："
          "不写文件、不改代码、不 push、不创建 issue / PR。"),
         f"2. 需求描述：{description}",
         ("3. 按任务复杂度选用 skills：简单 bug 修复 → 直接产出单 issue 方案；"
@@ -198,7 +203,17 @@ def planner_instruction(*, repo_id: str, request_id: str,
         ("   规则：issues 1..12 条；title 在批次内唯一；body 非空；"
          "depends_on 可省略（无依赖），字符串必须是本批内其它 issue 的 title，"
          "整数必须是仓库已存在的 gh issue 号；skills_used 可省略。"),
-    ])
+    ]
+    if existing_issues is not None:
+        lines.append(
+            f"## 预取 open issues 快照（{repo_id}，intake 时刻取值；"
+            "引用已有 issue 时 depends_on 直接写下列 gh 号，勿自行查询）：")
+        if existing_issues:
+            for it in existing_issues:
+                lines.append(f"#{it.get('number')} {it.get('title')}")
+        else:
+            lines.append("（当前无 open issues）")
+    return "\n".join(lines)
 
 
 def parse_verdict(text: str | None) -> dict[str, str] | None:

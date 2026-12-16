@@ -1,4 +1,4 @@
-"""T20 票 20：IntakeService——开发任务统一入口（Secretary 对话与 API 共用）。
+﻿"""T20 票 20：IntakeService——开发任务统一入口（Secretary 对话与 API 共用）。
 
 纪律（票 20 验收 / 用户约束）：
 - Secretary 与 /api/factory/intake 共用同一 IntakeService（工厂面板只监控/控制）；
@@ -163,13 +163,58 @@ class IntakeService:
             return self._planned_view(row)
         if state == "plan_failed":
             return await self._plan_failed_view(row)
+        # T23：planner 只读沙箱不能调 gh——服务端预取 open issues，
+        # 快照随工作单注入；预取失败 fail-closed 转 plan_failed。
+        open_issues = await self._prefetch_open_issues(row, repo_id)
+        if open_issues is None:
+            row = await self._store.get_request(row["request_id"])
+            assert row is not None
+            return await self._plan_failed_view(row)
+        row = await self._ensure_planner_attached(
+            row, proj, repo_id, desc, open_issues)
+        state = row["state"]
+        if state == "planned":
+            return self._planned_view(row)
+        if state == "plan_failed":
+            return await self._plan_failed_view(row)
+        return {
+            "ok": True,
+            "request_id": row["request_id"],
+            "state": state,
+            "planner_task_id": row["planner_task_id"],
+            "repo_id": repo_id,
+        }
+
+    async def _prefetch_open_issues(
+            self, row: dict[str, Any], repo_id: str
+    ) -> list[dict] | None:
+        """T23：服务端预取 open issues 快照（planner 只读沙箱不能调 gh）。
+
+        预取失败时把请求标记为 plan_failed（fail-closed）并返回 None，
+        由调用方重读 row 并返回 plan_failed 视图。
+        """
+        try:
+            return await self._gateway.list_open_issues(repo_id)
+        except GhError as exc:
+            await self._fail_plan(
+                row, f"issue 清单预取失败（fail-closed）：{exc}",
+                via="prefetch")
+            return None
+
+    async def _ensure_planner_attached(
+            self, row: dict[str, Any], proj: dict[str, Any],
+            repo_id: str, desc: str, open_issues: list[dict],
+    ) -> dict[str, Any]:
+        """T20 幂等挂接：锁内若无 planner 任务则创建只读 planner 任务并挂接
+        （并发时取消孤儿任务），返回锁后刷新 row。"""
         async with self._lock:
             if row["planner_task_id"] is None:
                 task = await self._tm.create_task(
                     instruction=planner_instruction(
                         repo_id=repo_id, request_id=row["request_id"],
                         description=desc,
-                        clone_path=proj["local_clone_path"]),
+                        clone_path=proj["local_clone_path"],
+                        existing_issues=open_issues),
                     engine="codex",
                     workspace=proj["local_clone_path"],
                     sandbox_root=proj["local_clone_path"],
@@ -183,20 +228,9 @@ class IntakeService:
                         await self._dispatcher.cancel_task(tid)
                     except (KeyError, InvalidTransition):
                         pass
-            row = await self._store.get_request(row["request_id"])
-        assert row is not None
-        state = row["state"]
-        if state == "planned":
-            return self._planned_view(row)
-        if state == "plan_failed":
-            return await self._plan_failed_view(row)
-        return {
-            "ok": True,
-            "request_id": row["request_id"],
-            "state": state,
-            "planner_task_id": row["planner_task_id"],
-            "repo_id": repo_id,
-        }
+            fresh = await self._store.get_request(row["request_id"])
+            assert fresh is not None
+            return fresh
 
     # ---------- planner 终态事件（_notify 转发；无锁、无递归、fail-closed） ----------
     async def on_task_state(self, event: dict[str, Any]) -> None:
