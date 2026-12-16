@@ -29,7 +29,11 @@ from typing import Any
 from app.factory.dependency import DependencyError
 from app.factory.github import GhError, GitHubGateway, redact_secrets
 from app.factory.integration_breaker import IntegrationBreaker
-from app.factory.store import FactoryStore, IllegalTransition
+from app.factory.store import (
+    ConcurrentModificationError,
+    FactoryStore,
+    IllegalTransition,
+)
 from app.factory.worktrees import (
     GitRunner,
     SubprocessGitRunner,
@@ -118,6 +122,9 @@ _RECONCILE_STATES = ("CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING")
 #: T15 重启核对：事件 result 字段正则（评审任务 ID + PR 号 / PR 号）
 _REVIEW_CREATED_RESULT = re.compile(r"review_task_id=(T[0-9a-f]{12});pr_number=(\d+)")
 _PR_OPEN_NUMBER = re.compile(r"number=(\d+)")
+
+# T23b stale-head 重评：从评审事件 result 提取 head_sha 前缀
+_REVIEW_HEAD_SHA_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
 
 #: 依赖解析回调（DependencyGate.unresolved；None = 未接，deps 检查直接放行）
 DependencyCheck = Callable[[str, int], Awaitable[list[int]]]
@@ -473,6 +480,9 @@ class FactoryScheduler:
             # 晋级 READY/WAITING_DEPENDENCY；闸门未接或校验失败 fail-closed
             # （仅记账事件，不做状态迁移）
             await self._promote_planning_locked()
+            # T23b：stale-head 重评——WAITING_CI head 移动则重派独立评审
+            # （fail-closed；与 poll 同锁，串行于主循环）
+            await self._redispatch_stale_reviews_locked()
             results: list[dict[str, Any]] = []
             for project in await self._store.list_projects():
                 repo_id = project["repo_id"]
@@ -658,7 +668,9 @@ class FactoryScheduler:
     # ---------- T11 独立评审 ----------
 
     async def _dispatch_review(self, issue_id: str, dev_task_id: str,
-                              pr_number: int) -> dict[str, Any]:
+                              pr_number: int,
+                              *, stale_head: str | None = None
+                              ) -> dict[str, Any]:
         """T11 PR head 稳定后派发独立评审任务（fail-closed）。
 
         评审任务走既有 TaskManager/Dispatcher（不造新运行时）：评审者身份与
@@ -685,10 +697,13 @@ class FactoryScheduler:
                     "reason": "PR head 不可读，评审未派发"}
 
         from_state = issue["state"]
+        # T23b：stale 重评按 head 幂等键（同 head 去重；新 head 放行）；首评保持旧键
+        idem = (f"reviewing:{issue_id}:{stale_head}" if stale_head
+                else f"reviewing:{issue_id}")
         try:
             await self._store.transition_issue(
-                issue_id, "REVIEWING", idem_key=f"reviewing:{issue_id}")
-        except IllegalTransition:
+                issue_id, "REVIEWING", idem_key=idem)
+        except (IllegalTransition, ConcurrentModificationError):
             cur = await self._store.get_issue(issue_id)
             if cur is None or cur["state"] != "REVIEWING":
                 state = cur["state"] if cur else "missing"
@@ -729,44 +744,52 @@ class FactoryScheduler:
 
         pass → WAITING_CI；fail → NEEDS_FIX；verdict 无效或 head 已移动 →
         旧 verdict 作废（issue 留 REVIEWING）并自动重评。
+        T23b：双门（REVIEWING/WAITING_CI）——stale 重评任务在途时前序
+        verdict 可能已把 issue 推到 WAITING_CI；按 head 幂等键重入。
         """
         ctx = self._review_context.get(review_task_id)
         if ctx is None:
             return None
         issue_id = ctx["issue_id"]
         issue = await self._store.get_issue(issue_id)
-        if issue is None or issue["state"] != "REVIEWING":
+        if (issue is None
+                or issue["state"] not in ("REVIEWING", "WAITING_CI")):
             return None
+        from_state = issue["state"]
         task = await self._task_manager.get_task(review_task_id)
         verdict = parse_verdict((task or {}).get("result"))
         try:
             pr = await self._gateway.read_pr(issue["repo_id"], ctx["pr_number"])
         except GhError as exc:
             await self._store.append_event(
-                "review_read_failed", issue_id, "REVIEWING", "REVIEWING",
+                "review_read_failed", issue_id, from_state, from_state,
                 idem_key=f"review-read-failed:{issue_id}:{review_task_id}",
                 result=redact_secrets(str(exc))[-120:])
             return {"finished": False, "issue_id": issue_id,
                     "reason": "PR 复读失败，verdict 未接受"}
         current_head = (pr or {}).get("head", {}).get("sha")
         if not current_head:
-            await self._store.transition_issue(
-                issue_id, "BLOCKED", idem_key=f"pr-missing:{issue_id}")
+            try:
+                await self._store.transition_issue(
+                    issue_id, "BLOCKED", idem_key=f"pr-missing:{issue_id}")
+            except (IllegalTransition, ConcurrentModificationError):
+                pass  # 并发已推进：事件仍记账（幂等键去重）
             await self._store.append_event(
-                "pr_missing", issue_id, "REVIEWING", "BLOCKED",
+                "pr_missing", issue_id, from_state, "BLOCKED",
                 idem_key=f"pr-missing:{issue_id}",
                 result=f"PR #{ctx['pr_number']} 不存在，评审受阻")
             return {"finished": False, "issue_id": issue_id,
                     "reason": "PR 不存在"}
         if verdict is None or verdict["head_sha"] != current_head:
             await self._store.append_event(
-                "review_verdict_stale", issue_id, "REVIEWING", "REVIEWING",
+                "review_verdict_stale", issue_id, from_state, from_state,
                 idem_key=f"review-stale:{issue_id}:{review_task_id}",
                 result=(f"verdict_invalid={verdict is None};"
                        f"verdict_head={verdict['head_sha'] if verdict else '-'};"
                        f"current_head={current_head}"))
             re_review = await self._dispatch_review(
-                issue_id, ctx["dev_task"], ctx["pr_number"])
+                issue_id, ctx["dev_task"], ctx["pr_number"],
+                stale_head=current_head)
             if re_review.get("review_task_id") is None:
                 return {"finished": False, "issue_id": issue_id,
                         "reason": "verdict 无效或 head 已移动，"
@@ -774,37 +797,153 @@ class FactoryScheduler:
             return {"finished": False, "issue_id": issue_id,
                     "reason": "verdict 无效或 head 已移动，已派发重评"}
         to_state = "WAITING_CI" if verdict["verdict"] == "pass" else "NEEDS_FIX"
-        await self._store.transition_issue(
-            issue_id, to_state, idem_key=f"review-{verdict['verdict']}:{issue_id}")
+        # T23b：verdict 事件按 head 幂等键；新 head 放行
+        idem = f"review-{verdict['verdict']}:{issue_id}:{current_head}"
+        try:
+            await self._store.transition_issue(
+                issue_id, to_state, idem_key=idem)
+        except (IllegalTransition, ConcurrentModificationError):
+            pass  # 并发已推进：事件仍记账（幂等键去重）
         prefix = f"head_sha={current_head};"
         # head_sha 前缀必须保全（控制器 _HEAD_RE 依赖）；reason 超长仅截尾，总长 ≤120
         result = prefix + redact_secrets(verdict["reason"])[: 120 - len(prefix)]
         await self._store.append_event(
             "review_passed" if to_state == "WAITING_CI" else "review_failed",
-            issue_id, "REVIEWING", to_state,
-            idem_key=f"review-{verdict['verdict']}:{issue_id}",
+            issue_id, from_state, to_state,
+            idem_key=idem,
             result=result)
         return {"finished": True, "issue_id": issue_id,
                 "task_id": review_task_id, "to_state": to_state}
 
-    async def on_review_task_failed(self, review_task_id: str, error: str) -> None:
-        """T11 评审任务失败：REVIEWING → BLOCKED（fail-closed，审计事件）。"""
+    async def on_review_task_failed(self, review_task_id: str,
+                                    error: str) -> None:
+        """T11/T23b 评审任务失败：REVIEWING/WAITING_CI → BLOCKED（fail-closed）。
+
+        T23b：双门——stale 重评任务在途时 issue 可能已处 WAITING_CI；
+        按实际 from_state 记账，事件幂等键不变（同任务失败只记一次）。
+        """
         ctx = self._review_context.get(review_task_id)
         if ctx is None:
             return
         issue_id = ctx["issue_id"]
         issue = await self._store.get_issue(issue_id)
-        if issue is None or issue["state"] != "REVIEWING":
+        if issue is None or issue["state"] not in ("REVIEWING", "WAITING_CI"):
             return
+        from_state = issue["state"]
         try:
             await self._store.transition_issue(
                 issue_id, "BLOCKED", idem_key=f"review-task-failed:{issue_id}")
-        except IllegalTransition:
+        except (IllegalTransition, ConcurrentModificationError):
             return
         await self._store.append_event(
-            "review_task_failed", issue_id, "REVIEWING", "BLOCKED",
+            "review_task_failed", issue_id, from_state, "BLOCKED",
             idem_key=f"review-task-failed:{issue_id}",
             result=redact_secrets(error)[-120:])
+
+    # ---------- T23b stale-head 重评 ----------
+
+    async def redispatch_stale_reviews(self) -> list[dict[str, Any]]:
+        """T23b 入口：WAITING_CI issue head 移动则重派独立评审。
+
+        由主调度循环调用（与 poll 同锁）；fail-closed——单个 issue 异常
+        仅记账不阻塞循环。
+        """
+        async with self._poll_lock:
+            return await self._redispatch_stale_reviews_locked()
+
+    async def _redispatch_stale_reviews_locked(self) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for project in await self._store.list_projects():
+            repo_id = project["repo_id"]
+            if not await self._store.is_factory_enabled(repo_id):
+                continue
+            if await self._store.is_repo_paused(repo_id):
+                continue
+            for issue in await self._store.list_issues(
+                    repo_id, state="WAITING_CI"):
+                try:
+                    res = await self._redispatch_stale_review_one(issue)
+                except Exception:
+                    logger.exception(
+                        "T23b stale 重评处理 %s 失败（仅记账）",
+                        issue["issue_id"])
+                    res = {"issue_id": issue["issue_id"],
+                           "redispatched": False, "reason": "exception"}
+                results.append(res)
+        return results
+
+    async def _redispatch_stale_review_one(
+            self, issue: dict[str, Any]) -> dict[str, Any]:
+        """单 issue：head 移动则重派独立评审（head 幂等键去重，fail-closed）。"""
+        issue_id = issue["issue_id"]
+        pr_number = await self._pr_number(issue_id)
+        if pr_number is None:
+            return {"issue_id": issue_id, "redispatched": False,
+                    "reason": "pr-number-missing"}
+        last_head = await self._last_review_head(issue_id)
+        try:
+            pr = await self._gateway.read_pr(issue["repo_id"], pr_number)
+        except GhError as exc:
+            await self._store.append_event(
+                "review_read_failed", issue_id, "WAITING_CI", "WAITING_CI",
+                idem_key=f"review-read-failed:{issue_id}:{pr_number}",
+                result=redact_secrets(str(exc))[-120:])
+            return {"issue_id": issue_id, "redispatched": False,
+                    "reason": "pr-read-failed"}
+        cur_head = (pr or {}).get("head", {}).get("sha")
+        if (not cur_head or last_head is None or cur_head == last_head
+                or await self._review_inflight(issue_id)):
+            return {"issue_id": issue_id, "redispatched": False,
+                    "reason": "head-unmoved-or-inflight"}
+        dev_task = await self._last_review_dev_task(issue_id)
+        review = await self._dispatch_review(
+            issue_id, dev_task, pr_number, stale_head=cur_head)
+        if review.get("review_task_id") is None:
+            return {"issue_id": issue_id, "redispatched": False,
+                    "reason": review.get("reason", "dispatch-failed")}
+        await self._store.append_event(
+            "review_redispatched", issue_id, "WAITING_CI", "REVIEWING",
+            idem_key=f"review-redispatched:{issue_id}:{pr_number}:{cur_head}",
+            result=f"head moved {last_head or '-'} -> {cur_head}")
+        return {"issue_id": issue_id, "redispatched": True,
+                "review_task_id": review["review_task_id"]}
+
+    async def _pr_number(self, issue_id: str) -> int | None:
+        """最新 pr_open 事件 → PR 号（无记录返回 None）。"""
+        for ev in reversed(await self._store.events("pr_open", issue_id)):
+            m = _PR_OPEN_NUMBER.search(ev.get("result") or "")
+            if m:
+                return int(m.group(1))
+        return None
+
+    async def _last_review_head(self, issue_id: str) -> str | None:
+        """最近一次被接受 verdict 的 head（review_passed 事件倒扫）。"""
+        for ev in reversed(await self._store.events("review_passed", issue_id)):
+            m = _REVIEW_HEAD_SHA_RE.search(ev.get("result") or "")
+            if m:
+                return m.group(1)
+        return None
+
+    async def _last_review_dev_task(self, issue_id: str) -> str:
+        """issue 最新开发任务 ID（兜底 "-"；评审上下文 dev_task 键）。"""
+        task = await self._last_dev_task(issue_id)
+        return (task or {}).get("task_id") or "-"
+
+    async def _review_inflight(self, issue_id: str) -> bool:
+        """该 issue 是否还有在途评审任务（fail-closed，防重复派发）。
+
+        评审上下文条目对应任务未终态 → 在途；任务不可读 → 视为在途
+        （宁跳过不重派）。无匹配评审上下文 → 不在途。
+        """
+        terminal = ("completed", "failed", "cancelled", "rejected",
+                    "reported")
+        for rid, ctx in self._review_context.items():
+            if ctx.get("issue_id") != issue_id:
+                continue
+            task = await self._task_manager.get_task(rid)
+            if task is None or task.get("status") not in terminal:
+                return True
+        return False
 
     # ---------- 失败与通知 ----------
 

@@ -184,3 +184,93 @@ class TestNearMergeRebase:
             assert fake.calls == []
             evs = await store.events("rebase_refused", iid)
             assert len(evs) == 1 and "unsafe-branch" in evs[0]["result"]
+# ============================================================
+# T23b：probe_cost 零副作用预探测（不走租约、不触发 rebase）
+# ============================================================
+
+
+def _ok_queues(stdout: str = "2\n") -> dict:
+    return {
+        "fetch origin": [GitResult(True, 0, "", "")],
+        "rev-list --count": [GitResult(True, 0, stdout, "")],
+    }
+
+
+class TestT23bProbeCost:
+    """probe_cost 闸门顺序：state/project/worktree/branch/fetch/rev-list；
+    不可判定返回 None，且闸门前零 git 调用（不消耗远端）。"""
+
+    async def test_waiting_ci_cost_two(self, store):
+        iid = await _setup_merge_ready(store, gh_no=230, to_merge_ready=False)
+        fake = FakeGit(queues=_ok_queues())
+        assert await _ctrl(store, fake).probe_cost(iid) == 2
+
+    async def test_merge_ready_cost_two_and_max_cost(self, store):
+        iid = await _setup_merge_ready(store, gh_no=231, to_merge_ready=True)
+        ctrl = _ctrl(store, FakeGit(queues=_ok_queues()))
+        assert await ctrl.probe_cost(iid) == 2
+        assert ctrl.max_cost == MAX_BASE_COST == 3
+
+    async def test_unknown_issue_zero_git_calls(self, store):
+        fake = FakeGit()
+        assert await _ctrl(store, fake).probe_cost("no-such-issue") is None
+        assert fake.calls == []
+
+    async def test_state_gate_ready_returns_none(self, store):
+        await _register_project(store, REPO, CLONE, WTS)
+        issue = await store.register_issue(REPO, None, 232)
+        await store.transition_issue(issue["issue_id"], "READY")
+        fake = FakeGit()
+        assert await _ctrl(store, fake).probe_cost(issue["issue_id"]) is None
+        assert fake.calls == []
+
+    async def test_project_gate_no_fk_enforced(self, store):
+        # register_issue 不强制 project 外键：探测在 project 门 fail-closed。
+        issue = await store.register_issue(REPO, None, 233)
+        iid = issue["issue_id"]
+        for state in ("READY", "CLAIMED", "DEVELOPING", "PR_OPEN", "WAITING_CI"):
+            await store.transition_issue(iid, state)
+        fake = FakeGit()
+        assert await _ctrl(store, fake).probe_cost(iid) is None
+        assert fake.calls == []
+
+    async def test_worktree_closed_gate(self, store):
+        iid = await _setup_merge_ready(store, gh_no=234, to_merge_ready=False)
+        await store.set_worktree_state(iid, r"C:\wt\r234", "closed",
+                                      idem_key="wt-closed:234")
+        fake = FakeGit()
+        assert await _ctrl(store, fake).probe_cost(iid) is None
+        assert fake.calls == []
+
+    async def test_dual_worktree_gate(self, store):
+        iid = await _setup_merge_ready(store, gh_no=235, to_merge_ready=False)
+        await store.record_worktree(iid, r"C:\wt\r235b", "factory/issue-235",
+                                    idem_key="wt2:235")
+        fake = FakeGit()
+        assert await _ctrl(store, fake).probe_cost(iid) is None
+        assert fake.calls == []
+
+    async def test_branch_mismatch_gate(self, store):
+        iid = await _setup_merge_ready(store, gh_no=236, branch="feature/x",
+                                       to_merge_ready=False)
+        fake = FakeGit()
+        assert await _ctrl(store, fake).probe_cost(iid) is None
+        assert fake.calls == []
+
+    async def test_fetch_failure_gate(self, store):
+        iid = await _setup_merge_ready(store, gh_no=237, to_merge_ready=False)
+        fake = FakeGit(queues={"fetch origin": [GitResult(False, 1, "", "")]})
+        assert await _ctrl(store, fake).probe_cost(iid) is None
+
+    async def test_rev_list_failure_gate(self, store):
+        iid = await _setup_merge_ready(store, gh_no=238, to_merge_ready=False)
+        fake = FakeGit(queues={
+            "fetch origin": [GitResult(True, 0, "", "")],
+            "rev-list --count": [GitResult(False, 1, "", "")],
+        })
+        assert await _ctrl(store, fake).probe_cost(iid) is None
+
+    async def test_empty_rev_list_stdout_cost_zero(self, store):
+        iid = await _setup_merge_ready(store, gh_no=239, to_merge_ready=False)
+        fake = FakeGit(queues=_ok_queues(""))
+        assert await _ctrl(store, fake).probe_cost(iid) == 0

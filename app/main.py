@@ -38,6 +38,7 @@ from app.factory.intake import IntakeService
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.janitor import Janitor
 from app.factory.merge_controller import MergeController
+from app.factory.rebase import RebaseController
 from app.factory.reporting import FactoryReporter
 from app.factory.scheduler import (
     FactoryScheduler,
@@ -242,7 +243,10 @@ def create_app(
     wt = WorktreeManager(factory_store, git, holder="scheduler")
     # 票 22：终态结果回推来源对话（复用对话归档 + SSE 刷新通道；fail 隔离）
     reporter = FactoryReporter(factory_store, conv_store, hub)
-    mc = MergeController(factory_store, gateway, reporter=reporter)
+    # T23b：rebase 预探测（maybe_rebase 成本闸门；与调度器共享同一 git runner）
+    rc = RebaseController(factory_store, gateway, git)
+    mc = MergeController(
+        factory_store, gateway, rebase=rc, reporter=reporter)
     # T23：规划晋级闸门——T09 依赖 DAG 接入调度器；无闸门时 PLANNING
     # issue 永远滞留（fail-closed：planning_refused 记账，不做迁移）
     dep_gate = DependencyGate(factory_store)
@@ -406,6 +410,8 @@ def create_app(
                                 continue
                             for issue in await factory_store.list_issues(
                                     repo_id, state="WAITING_CI"):
+                                # T23b：合并前 rebase 预探测（1..max_cost 才 rebase）
+                                await mc.maybe_rebase(issue["issue_id"])
                                 await mc.attempt_merge(issue["issue_id"])
                     except Exception:
                         logger.exception(

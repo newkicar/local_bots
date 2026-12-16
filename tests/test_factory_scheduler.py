@@ -1739,3 +1739,269 @@ class TestT23PlanningPromotion:
         await sched.poll()
         assert (await store.get_issue(issue_id))["state"] == "READY"
         assert len(await store.events("planning_promoted", issue_id)) == 1
+
+# ============================================================
+# T23b：stale-head 重评（poll 同锁重派 / verdict 双门 / 幂等重放）
+# ============================================================
+
+T23B_OLD_HEAD = "1122334455667788990011223344556677889900"
+T23B_NEW_HEAD = "9900112233445566778899001122334455667788"
+T23B_MID_HEAD = "55556666777788889999aaaabbbbccccddeeff00"
+
+
+async def _t23b_full_chain(store, catalog, tmp_dir, gh_no, pr_no, db_name):
+    """READY → dispatch → dev 完成 → 评审通过(head=OLD) → WAITING_CI。
+
+    返回 (sched, tm2, gh, i, dev_task, t1)；调用方负责 close tm2。"""
+    i = await _make_ready_issue(store, gh_no=gh_no)
+    gh = FakeGh()
+    gh.pr_results = [{"url": f"https://github.com/x/y/pull/{pr_no}",
+                      "number": pr_no}]
+    gh.pr_head_sha = T23B_OLD_HEAD
+    gw = GitHubGateway(runner=gh)
+    git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                   "worktree add": [GitResult(True, 0, "", "")],
+                   "push -u": [GitResult(True, 0, "", "")]})
+    wtm = WorktreeManager(store, git)
+    holder: dict[str, Any] = {}
+
+    async def _notify(event: dict):
+        s = holder.get("sched")
+        if s:
+            await s.on_task_state(event)
+
+    tm2 = TaskManager(tmp_dir / db_name, notify=_notify)
+    await tm2.open()
+    sched = _scheduler(store, gw, wtm, tm2, git)
+    holder["sched"] = sched
+    await ensure_reviewer_identity(catalog)
+    r = await sched.dispatch(i)
+    assert r["dispatched"] is True
+    dev_task = r["task_id"]
+    assert await tm2.transition_task(dev_task, "running")
+    assert await tm2.transition_task(dev_task, "completed")
+    t1 = sched._review_tasks.get(dev_task)
+    assert t1 is not None
+    assert await tm2.transition_task(t1, "running")
+    assert await tm2.transition_task(
+        t1, "completed",
+        result=REVIEW_PASS_TEXT.replace(REVIEWER_SHA, T23B_OLD_HEAD))
+    assert (await store.get_issue(i))["state"] == "WAITING_CI"
+    return sched, tm2, gh, i, dev_task, t1
+
+
+async def _t23b_seed_waiting_ci(store, gh_no, pr_no, head,
+                                with_events=True) -> str:
+    """READY issue 手工推进到 WAITING_CI，可选种入 pr_open/review_passed 事件。"""
+    i = await _make_ready_issue(store, gh_no=gh_no)
+    for state in ("CLAIMED", "DEVELOPING", "PR_OPEN", "WAITING_CI"):
+        await store.transition_issue(i, state)
+    if with_events:
+        await store.append_event(
+            "pr_open", i, "PR_OPEN", "PR_OPEN",
+            idem_key="pr-opened:" + i,
+            result=(f"pr=https://github.com/x/y/pull/{pr_no};"
+                    f"number={pr_no}"))
+        await store.append_event(
+            "review_passed", i, "REVIEWING", "WAITING_CI",
+            idem_key="review-passed:" + i,
+            result=f"head_sha={head};diff 完整，测试通过")
+    return i
+
+
+def _t23b_seeded_sched(store, tm, gh):
+    git = FakeGit()
+    return _scheduler(store, GitHubGateway(runner=gh),
+                      WorktreeManager(store, git), tm, git)
+
+
+class TestT23bStaleHeadRedispatch:
+    """head 移动后重派独立评审：幂等去重、inflight 挡二派、闸门 fail-closed。"""
+
+    async def test_full_stale_redispatch_chain(self, store, tm, catalog,
+                                                tmp_dir):
+        sched, tm2, gh, i, dev_task, t1 = await _t23b_full_chain(
+            store, catalog, tmp_dir, 110, 511, "tasks_t23b1.db")
+        try:
+            gh.pr_head_sha = T23B_NEW_HEAD
+            res = await sched.redispatch_stale_reviews()
+            assert len(res) == 1
+            assert res[0]["redispatched"] is True
+            t2 = res[0].get("review_task_id")
+            assert t2
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
+            evs = await store.events("review_redispatched", i)
+            assert len(evs) == 1
+            assert evs[0]["idem_key"] == \
+                f"review-redispatched:{i}:511:{T23B_NEW_HEAD}"
+            assert evs[0]["result"] == \
+                f"head moved {T23B_OLD_HEAD} -> {T23B_NEW_HEAD}"
+            t2 = sched._review_tasks.get(dev_task)
+            assert t2 is not None and t2 != t1
+            assert sched._review_context[t2]["dev_task"] == dev_task
+            assert await tm2.transition_task(t2, "running")
+            assert await tm2.transition_task(
+                t2, "completed",
+                result=REVIEW_PASS_TEXT.replace(REVIEWER_SHA,
+                                                T23B_NEW_HEAD))
+            assert (await store.get_issue(i))["state"] == "WAITING_CI"
+            passed = await store.events("review_passed", i)
+            assert passed[-1]["result"].startswith(
+                f"head_sha={T23B_NEW_HEAD};")
+            res2 = await sched.redispatch_stale_reviews()
+            assert res2[0]["reason"] == "head-unmoved-or-inflight"
+            assert len(await store.events("review_redispatched", i)) == 1
+        finally:
+            await tm2.close()
+
+    async def test_pr_number_missing(self, store, tm):
+        i = await _t23b_seed_waiting_ci(store, 111, 512, T23B_OLD_HEAD,
+                                        with_events=False)
+        gh = FakeGh()
+        gh.pr_head_sha = T23B_NEW_HEAD
+        sched = _t23b_seeded_sched(store, tm, gh)
+        res = await sched.redispatch_stale_reviews()
+        assert res == [{"issue_id": i, "redispatched": False,
+                        "reason": "pr-number-missing"}]
+
+    async def test_head_unmoved(self, store, tm):
+        i = await _t23b_seed_waiting_ci(store, 112, 513, T23B_OLD_HEAD)
+        gh = FakeGh()
+        gh.pr_head_sha = T23B_OLD_HEAD
+        sched = _t23b_seeded_sched(store, tm, gh)
+        res = await sched.redispatch_stale_reviews()
+        assert res[0]["reason"] == "head-unmoved-or-inflight"
+        assert (await store.get_issue(i))["state"] == "WAITING_CI"
+
+    async def test_inflight_blocks_second_redispatch(self, store, tm,
+                                                     catalog, tmp_dir):
+        sched, tm2, gh, i, _dev_task, _ = await _t23b_full_chain(
+            store, catalog, tmp_dir, 113, 514, "tasks_t23b4.db")
+        try:
+            gh.pr_head_sha = T23B_MID_HEAD
+            res1 = await sched.redispatch_stale_reviews()
+            assert res1[0]["redispatched"] is True
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
+            # 状态回到 WAITING_CI 但 t2 仍在飞行：二派必须被挡
+            await store.transition_issue(i, "WAITING_CI")
+            gh.pr_head_sha = T23B_NEW_HEAD
+            res2 = await sched.redispatch_stale_reviews()
+            assert res2[0]["redispatched"] is False
+            assert res2[0]["reason"] == "head-unmoved-or-inflight"
+            assert (await store.get_issue(i))["state"] == "WAITING_CI"
+            assert len(await store.events("review_redispatched", i)) == 1
+        finally:
+            await tm2.close()
+
+    async def test_flag_off_noop(self, store, tm):
+        i = await _make_flag_off_issue(store, gh_no=114)
+        for state in ("CLAIMED", "DEVELOPING", "PR_OPEN", "WAITING_CI"):
+            await store.transition_issue(i, state)
+        await store.append_event(
+            "pr_open", i, "PR_OPEN", "PR_OPEN",
+            idem_key="pr-opened:" + i,
+            result="pr=https://github.com/x/y/pull/515;number=515")
+        await store.append_event(
+            "review_passed", i, "REVIEWING", "WAITING_CI",
+            idem_key="review-passed:" + i,
+            result=f"head_sha={T23B_OLD_HEAD};diff 完整，测试通过")
+        gh = FakeGh()
+        gh.pr_head_sha = T23B_NEW_HEAD
+        sched = _t23b_seeded_sched(store, tm, gh)
+        assert await sched.redispatch_stale_reviews() == []
+
+    async def test_repo_paused_noop(self, store, tm):
+        i = await _t23b_seed_waiting_ci(store, 115, 516, T23B_OLD_HEAD)
+        await store.set_repo_paused(REPO, True)
+        gh = FakeGh()
+        gh.pr_head_sha = T23B_NEW_HEAD
+        sched = _t23b_seeded_sched(store, tm, gh)
+        assert await sched.redispatch_stale_reviews() == []
+        assert (await store.get_issue(i))["state"] == "WAITING_CI"
+
+    async def test_finish_replay_same_head_idempotent(self, store, tm,
+                                                       catalog, tmp_dir):
+        sched, tm2, _gh, i, _, t1 = await _t23b_full_chain(
+            store, catalog, tmp_dir, 116, 517, "tasks_t23b6.db")
+        try:
+            # gh.pr_head_sha 保持 OLD：同 head 重放 finish（重启重放场景）
+            res = await sched.finish_review_task(t1)
+            assert res["finished"] is True
+            assert res["to_state"] == "WAITING_CI"
+            assert (await store.get_issue(i))["state"] == "WAITING_CI"
+            assert len(await store.events("review_passed", i)) == 1
+        finally:
+            await tm2.close()
+
+    async def test_finish_replay_head_moved_stale_verdict(self, store, tm,
+                                                            catalog, tmp_dir):
+        sched, tm2, gh, i, dev_task, t1 = await _t23b_full_chain(
+            store, catalog, tmp_dir, 117, 518, "tasks_t23b7.db")
+        try:
+            gh.pr_head_sha = T23B_NEW_HEAD
+            res = await sched.finish_review_task(t1)
+            assert res["finished"] is False
+            assert "已派发重评" in res["reason"]
+            evs = await store.events("review_verdict_stale", i)
+            assert len(evs) == 1
+            assert evs[0]["from_state"] == "WAITING_CI"
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
+            assert sched._review_tasks.get(dev_task) != t1
+        finally:
+            await tm2.close()
+
+    async def test_review_task_failed_dual_gate(self, store, tm, catalog,
+                                                tmp_dir):
+        i = await _make_ready_issue(store, gh_no=118)
+        gh = FakeGh()
+        gh.pr_results = [{"url": "https://github.com/x/y/pull/519",
+                          "number": 519}]
+        gh.pr_head_sha = T23B_OLD_HEAD
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks_t23b8.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_reviewer_identity(catalog)
+            r = await sched.dispatch(i)
+            dev_task = r["task_id"]
+            assert await tm2.transition_task(dev_task, "running")
+            assert await tm2.transition_task(dev_task, "completed")
+            t1 = sched._review_tasks.get(dev_task)
+            assert t1 is not None
+            assert await tm2.transition_task(t1, "running")
+            # 双门第二轴：状态被并发推进到 WAITING_CI 后评审任务才失败
+            await store.transition_issue(i, "WAITING_CI")
+            await sched.on_review_task_failed(t1, "boom")
+            assert (await store.get_issue(i))["state"] == "BLOCKED"
+            evs = await store.events("review_task_failed", i)
+            assert len(evs) == 1
+            assert evs[0]["from_state"] == "WAITING_CI"
+            assert evs[0]["to_state"] == "BLOCKED"
+        finally:
+            await tm2.close()
+
+    async def test_poll_wires_stale_redispatch(self, store, tm, catalog):
+        i = await _t23b_seed_waiting_ci(store, 119, 520, T23B_OLD_HEAD)
+        gh = FakeGh()
+        gh.pr_head_sha = T23B_NEW_HEAD
+        git = FakeGit()
+        sched = _scheduler(store, GitHubGateway(runner=gh),
+                           WorktreeManager(store, git), tm, git)
+        await ensure_reviewer_identity(catalog)
+        results = await sched.poll()
+        assert results == []
+        assert (await store.get_issue(i))["state"] == "REVIEWING"
+        assert len(await store.events("review_redispatched", i)) == 1

@@ -69,6 +69,40 @@ class RebaseController:
         finally:
             await self._store.release_lease(resource, self._holder)
 
+    @property
+    def max_cost(self) -> int:
+        """近合并成本上限(可配)。"""
+        return self._max_cost
+
+    async def probe_cost(self, issue_id: str) -> int | None:
+        """零副作用预探测：返回 base 领先 HEAD 的提交数；不可判定返回 None。"""
+        issue = await self._store.get_issue(issue_id)
+        if issue is None or issue["state"] not in ("WAITING_CI", "MERGE_READY"):
+            return None
+        proj = await self._store.get_project(issue["repo_id"])
+        if proj is None:
+            return None
+        active = [r for r in await self._store.list_worktrees(issue_id)
+                  if r.get("state") in ACTIVE_STATES]
+        if len(active) != 1:
+            return None
+        rec = active[0]
+        branch = str(rec.get("branch") or "")
+        expected = f"factory/issue-{issue['gh_issue_number']}"
+        if branch != expected:
+            return None
+        wt = rec["path"]
+        base_ref = proj["base_ref"]
+        r = await self._git.run(["-C", wt, "fetch", "origin", base_ref])
+        if not r.ok:
+            return None
+        r = await self._git.run(
+            ["-C", wt, "rev-list", "--count",
+             f"HEAD..origin/{base_ref}"])
+        if not r.ok:
+            return None
+        return int((r.stdout or "0").strip() or "0")
+
     # ---------- 租约内执行 ----------
 
     async def _run_locked(self, issue: dict[str, Any],

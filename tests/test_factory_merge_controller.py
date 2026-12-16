@@ -490,3 +490,104 @@ class TestRealGhMergeShape:
         assert (await store.get_issue(i1))["state"] == "BLOCKED"
         mrg = await store.list_merges(REPO)
         assert mrg[0]["state"] == "uncertain"
+# ============================================================
+# T23b：maybe_rebase 合并前 base 预探测闸门（cost/幂等键/prep 迁移）
+# ============================================================
+
+
+class _FakeRebase:
+    """probe_cost/run 桩：只验证闸门决策，不执行真实 rebase。"""
+
+    def __init__(self, cost: int | None = None, max_cost: int = 3,
+                 run_result: dict | None = None):
+        self.cost = cost
+        self.max_cost = max_cost
+        self.run_result = run_result or {"rebased": True, "reason": "ok"}
+        self.run_calls: list[str] = []
+
+    async def probe_cost(self, issue_id: str):
+        return self.cost
+
+    async def run(self, issue_id: str):
+        self.run_calls.append(issue_id)
+        return self.run_result
+
+
+class TestT23bMaybeRebase:
+
+    async def test_rebase_unwired(self, store):
+        i = await _make_mergeable_issue(store, gh_no=140, pr_number=44)
+        mc = _controller(store, FakeMergeGh())
+        assert await mc.maybe_rebase(i) == {
+            "rebased": False, "reason": "rebase-unwired"}
+        assert (await store.get_issue(i))["state"] == "WAITING_CI"
+
+    async def test_issue_missing(self, store):
+        fake = _FakeRebase(cost=1)
+        mc = MergeController(
+            store, GitHubGateway(runner=FakeMergeGh()), rebase=fake)
+        assert await mc.maybe_rebase("no-such-issue") == {
+            "rebased": False, "reason": "issue-missing"}
+        assert fake.run_calls == []
+
+    async def test_probe_undeterminable(self, store):
+        i = await _make_mergeable_issue(store, gh_no=142, pr_number=44)
+        fake = _FakeRebase(cost=None)
+        mc = MergeController(
+            store, GitHubGateway(runner=FakeMergeGh()), rebase=fake)
+        assert await mc.maybe_rebase(i) == {
+            "rebased": False, "reason": "probe-undeterminable"}
+        assert (await store.get_issue(i))["state"] == "WAITING_CI"
+        assert fake.run_calls == []
+
+    async def test_base_unmoved_no_event(self, store):
+        i = await _make_mergeable_issue(store, gh_no=143, pr_number=44)
+        fake = _FakeRebase(cost=0)
+        mc = MergeController(
+            store, GitHubGateway(runner=FakeMergeGh()), rebase=fake)
+        assert await mc.maybe_rebase(i) == {
+            "rebased": False, "reason": "base-unmoved"}
+        assert await store.events("rebase_skipped", i) == []
+        assert fake.run_calls == []
+
+    async def test_cost_exceeded_skip_idempotent(self, store):
+        i = await _make_mergeable_issue(store, gh_no=144, pr_number=44)
+        fake = _FakeRebase(cost=5)
+        mc = MergeController(
+            store, GitHubGateway(runner=FakeMergeGh()), rebase=fake)
+        res = await mc.maybe_rebase(i)
+        assert res == {"rebased": False, "reason": "cost-exceeded"}
+        evs = await store.events("rebase_skipped", i)
+        assert len(evs) == 1
+        assert evs[0]["idem_key"] == f"rebase-skip:{i}:5"
+        assert evs[0]["result"] == "cost-exceeded;cost=5;max=3"
+        assert fake.run_calls == []
+        await mc.maybe_rebase(i)  # 第二次：幂等键去重，不重复记账
+        assert len(await store.events("rebase_skipped", i)) == 1
+
+    async def test_cost_in_range_prep_transition(self, store):
+        i = await _make_mergeable_issue(store, gh_no=145, pr_number=44)
+        fake = _FakeRebase(cost=1)
+        mc = MergeController(
+            store, GitHubGateway(runner=FakeMergeGh()), rebase=fake)
+        res = await mc.maybe_rebase(i)
+        assert res == fake.run_result
+        assert fake.run_calls == [i]
+        assert (await store.get_issue(i))["state"] == "MERGE_READY"
+        evs = [e for e in await store.events("issue", i)
+               if e["idem_key"] == f"rebase-prep:{i}:1"]
+        assert len(evs) == 1
+        assert evs[0]["to_state"] == "MERGE_READY"
+
+    async def test_already_merge_ready_no_prep_event(self, store):
+        i = await _make_mergeable_issue(store, gh_no=146, pr_number=44)
+        await store.transition_issue(i, "MERGE_READY")
+        fake = _FakeRebase(cost=1)
+        mc = MergeController(
+            store, GitHubGateway(runner=FakeMergeGh()), rebase=fake)
+        res = await mc.maybe_rebase(i)
+        assert res == fake.run_result
+        assert fake.run_calls == [i]
+        evs = [e for e in await store.events("issue", i)
+               if (e["idem_key"] or "").startswith("rebase-prep:")]
+        assert evs == []

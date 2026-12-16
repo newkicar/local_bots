@@ -18,6 +18,8 @@ import re
 from typing import Any
 
 from app.factory.github import GhError, GitHubGateway
+from app.factory.rebase import RebaseController
+from app.factory.store import ConcurrentModificationError, IllegalTransition
 
 _HEAD_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
 _PR_NUM_RE = re.compile(r"number=(\d+)")
@@ -28,11 +30,14 @@ class MergeController:
 
     def __init__(self, store: Any, gateway: GitHubGateway,
                  merge_method: str = "merge", *,
+                 rebase: RebaseController | None = None,
                  reporter: Any = None) -> None:
         self._store = store
         self._gw = gateway
         self._merge_method = merge_method
         # 票 22：终态报告 reporter（可选；None=不回推）
+        # T23b: 可选 rebase 控制器（maybe_rebase 使用；None=未接）
+        self._rebase = rebase
         self._reporter = reporter
         # (repo, base_ref) 串行合并锁（FIFO）；_held = 合并后验证期（T13 消费）
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
@@ -86,6 +91,38 @@ class MergeController:
         was = key in self._held
         self._held.discard(key)
         return was
+
+    async def maybe_rebase(self, issue_id: str) -> dict[str, Any]:
+        """T23b：合并前 rebase 预探测——base 领先 1..max_cost 提交才 rebase。
+
+        返回 dict：rebased / reason。rebased=True 表示已完成 rebase（issue
+        回到 WAITING_CI）；rebased=False 表示无需/无法/跳过，调用方照常走
+        attempt_merge。未接 rebase 控制器返回 rebase-unwired。
+        """
+        if self._rebase is None:
+            return {"rebased": False, "reason": "rebase-unwired"}
+        issue = await self._store.get_issue(issue_id)
+        if issue is None:
+            return {"rebased": False, "reason": "issue-missing"}
+        cost = await self._rebase.probe_cost(issue_id)
+        if cost is None:
+            return {"rebased": False, "reason": "probe-undeterminable"}
+        if cost == 0:
+            return {"rebased": False, "reason": "base-unmoved"}
+        if cost > self._rebase.max_cost:
+            await self._store.append_event(
+                "rebase_skipped", issue_id, issue["state"], issue["state"],
+                idem_key=f"rebase-skip:{issue_id}:{cost}",
+                result=f"cost-exceeded;cost={cost};max={self._rebase.max_cost}")
+            return {"rebased": False, "reason": "cost-exceeded"}
+        if issue["state"] == "WAITING_CI":
+            try:
+                await self._store.transition_issue(
+                    issue_id, "MERGE_READY",
+                    idem_key=f"rebase-prep:{issue_id}:{cost}")
+            except (IllegalTransition, ConcurrentModificationError):
+                pass  # 并发已推进或状态不符：交给 attempt_merge 重读
+        return await self._rebase.run(issue_id)
 
     # ---------- 合格性重读 ----------
 
