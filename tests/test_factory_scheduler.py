@@ -51,6 +51,7 @@ class FakeGh:
         self.pr_results: list[dict] = []
         self.pr_fail: bool = False
         self.pr_head_sha: str | None = None
+        self.open_prs: list[dict] = []
 
     async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult:
         a = tuple(args)
@@ -59,21 +60,8 @@ class FakeGh:
             return GhResult(True, 0, "gh version 2.60.0\n", "")
         if a[0] == "auth" and a[1] == "status":
             return GhResult(True, 0, "Logged in to github.com as newkicar\n", "")
-        if a[0] == "api" and any("check-runs" in x for x in a):
-            return GhResult(True, 0, json.dumps({"check_runs": self.check_runs}), "")
-        if a[0] == "api" and any("issues?state=open" in x for x in a):
-            return GhResult(True, 0, json.dumps([
-                {"number": 5, "title": "既有缺陷：旧问题", "state": "open"},
-                {"number": 6, "title": "PR 混入", "state": "open",
-                 "pull_request": {"url": "https://api.github.com/x/y/pulls/6"}},
-            ], ensure_ascii=False), "")
-        if a[0] == "api" and any("pulls/" in x for x in a):
-            if self.pr_head_sha is None:
-                return GhResult(False, 1, "", "gh: Not Found (HTTP 404)")
-            num = next(str(x).split("pulls/", 1)[1] for x in a if "pulls/" in x)
-            return GhResult(True, 0, json.dumps({
-                "number": int(num), "state": "open",
-                "head": {"sha": self.pr_head_sha}}), "")
+        if a[0] == "api":
+            return await self._api(a)
         if a[0] == "pr" and a[1] == "create":
             if self.pr_fail:
                 return GhResult(False, 1, "", "gh: PR creation failed (simulated)")
@@ -83,6 +71,25 @@ class FakeGh:
                            json.dumps({"url": "https://github.com/x/y/pull/1", "number": 1}), "")
         return GhResult(True, 0, "{}", "")
 
+    async def _api(self, a: tuple[str, ...]) -> GhResult:
+        if any("check-runs" in x for x in a):
+            return GhResult(True, 0, json.dumps({"check_runs": self.check_runs}), "")
+        if any("issues?state=open" in x for x in a):
+            return GhResult(True, 0, json.dumps([
+                {"number": 5, "title": "既有缺陷：旧问题", "state": "open"},
+                {"number": 6, "title": "PR 混入", "state": "open",
+                 "pull_request": {"url": "https://api.github.com/x/y/pulls/6"}},
+            ], ensure_ascii=False), "")
+        if any("pulls?" in x for x in a):
+            return GhResult(True, 0, json.dumps(self.open_prs), "")
+        if any("pulls/" in x for x in a):
+            if self.pr_head_sha is None:
+                return GhResult(False, 1, "", "gh: Not Found (HTTP 404)")
+            num = next(str(x).split("pulls/", 1)[1] for x in a if "pulls/" in x)
+            return GhResult(True, 0, json.dumps({
+                "number": int(num), "state": "open",
+                "head": {"sha": self.pr_head_sha}}), "")
+        return GhResult(True, 0, "{}", "")
 
 # ============================================================
 # Fake Git runner
@@ -2011,3 +2018,119 @@ class TestT23bStaleHeadRedispatch:
         assert results == []
         assert (await store.get_issue(i))["state"] == "REVIEWING"
         assert len(await store.events("review_redispatched", i)) == 1
+
+# ============================================================
+# T24: re-entry cycle (NEEDS_FIX -> DEVELOPING) PR reuse
+# ============================================================
+
+
+class TestT24ReentryCycle:
+    """T24: cycle-level idempotency keys are scoped per dev task; an open PR
+    on the same head branch is reused (find_open_pr), no duplicate creation."""
+
+    async def test_second_cycle_reuses_open_pr(self, store, tm, catalog,
+                                                tmp_dir):
+        i = await _make_ready_issue(store, gh_no=83)
+        gh = FakeGh()
+        gh.pr_results = [{"url": f"https://github.com/{REPO}/pull/501",
+                          "number": 501}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks21.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_captain_identity(catalog)
+            await ensure_reviewer_identity(catalog)
+
+            # cycle 1: normal finish -> fresh PR created
+            r1 = await sched.dispatch(i)
+            assert r1["dispatched"] is True
+            dev1 = r1["task_id"]
+            assert await tm2.transition_task(dev1, "running")
+            assert await tm2.transition_task(dev1, "completed")
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
+            assert len(
+                [c for c in gh.calls if c[:2] == ("pr", "create")]) == 1
+
+            # cycle 2: NEEDS_FIX -> DEVELOPING re-entry finish
+            await store.transition_issue(i, "NEEDS_FIX")
+            await store.transition_issue(i, "DEVELOPING")
+            gh.open_prs = [{"number": 501, "state": "open"}]
+            fin = await sched.finish_dev_task(i, "T-cycle2")
+            assert fin["finished"] is True
+            assert fin["pr_number"] == 501
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
+            assert len(
+                [c for c in gh.calls if c[:2] == ("pr", "create")]) == 1
+            assert sched._review_tasks.get("T-cycle2") is not None
+            keys = [e["idem_key"]
+                    for e in await store.events("pr_open", i)]
+            assert keys == [f"pr-opened:{i}:{dev1}",
+                            f"pr-opened:{i}:T-cycle2"]
+        finally:
+            await tm2.close()
+
+    async def test_task_failed_keys_scoped_per_task(self, store, tm,
+                                                    catalog, tmp_dir):
+        i = await _make_ready_issue(store, gh_no=84)
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "tasks22.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = _scheduler(store, gw, wtm, tm2, git)
+            holder["sched"] = sched
+            await ensure_captain_identity(catalog)
+
+            r1 = await sched.dispatch(i)
+            dev1 = r1["task_id"]
+            assert await tm2.transition_task(dev1, "running")
+            assert await tm2.transition_task(
+                dev1, "failed", error="dev cycle 1 broken")
+            assert (await store.get_issue(i))["state"] == "BLOCKED"
+            ev1 = await store.events("task_failed", i)
+            assert len(ev1) == 1
+            assert ev1[0]["idem_key"] == f"task-failed:{i}:{dev1}"
+
+            # BLOCKED has no legal exit; raw update mirrors the
+            # live manual-unlock precedent
+            async with store.db.execute(
+                    "UPDATE factory_issue SET state=? "
+                    "WHERE issue_id=?", ("DEVELOPING", i)):
+                pass
+            await store.db.commit()
+
+            await sched.on_task_failed(i, "T-cycle2",
+                                       "dev cycle 2 broken")
+            assert (await store.get_issue(i))["state"] == "BLOCKED"
+            ev2 = await store.events("task_failed", i)
+            assert len(ev2) == 2
+            assert [e["idem_key"] for e in ev2] == [
+                f"task-failed:{i}:{dev1}",
+                f"task-failed:{i}:T-cycle2"]
+        finally:
+            await tm2.close()

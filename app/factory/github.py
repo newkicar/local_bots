@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 from typing import Literal, Protocol
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,39 @@ class GitHubGateway:
         return url
 
     # ---- PR -----------------------------------------------------------------
+
+    async def find_open_pr(self, repo: str, head: str) -> dict | None:
+        """按 head 分支查开放 PR（无则 None；读取失败 fail-closed 抛 GhError）。
+
+        T24 re-entry 去重：同一 head 分支已存在 PR（重试/修复循环/重启后
+        收尾重入）时复用，避免 `gh pr create` 对已有 PR 的分支重复创建
+        失败（gh 对重复 head 直接 exit 1）。取 number 最大者为确定性
+        结果（一分支一工厂 PR 约定下正常至多一条）。
+        """
+        await self.ensure_ready()
+        q = quote(head, safe='')
+        args = ["api", (f"repos/{repo}/pulls?head={q}"
+                 "&state=open&per_page=30")]
+        r = await self._runner.run(args)
+        logger.debug("gh api pulls?head rc=%d", r.exit_code)
+        if not r.ok:
+            raise self._gh_error(args, r)
+        try:
+            docs = json.loads(r.stdout)
+        except json.JSONDecodeError as exc:
+            raise GhError(
+                f"gh api PR 列表输出非 JSON："
+                f"{redact_secrets(r.stdout.strip()[-200:])}") from exc
+        if not isinstance(docs, list) or not docs:
+            return None
+        best = max(
+            (d for d in docs
+             if isinstance(d, dict) and d.get("number")),
+            key=lambda d: int(d["number"]), default=None)
+        if best is None:
+            return None
+        return {"url": f"https://github.com/{repo}/pull/{best['number']}",
+                "number": int(best["number"])}
 
     async def create_pr(
         self, repo: str, *, title: str, head: str, base: str, body: str = "",

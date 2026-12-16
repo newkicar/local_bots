@@ -618,7 +618,12 @@ class FactoryScheduler:
     # ---------- 收尾（一 issue 一 PR） ----------
 
     async def finish_dev_task(self, issue_id: str, task_id: str) -> dict[str, Any]:
-        """DEVELOPING 的 issue：push 分支 + 开 PR；非 DEVELOPING 零副作用 no-op。"""
+        """DEVELOPING 的 issue：push 分支 + 开 PR；非 DEVELOPING 零副作用 no-op。
+
+        T24：周期级幂等键按 dev task_id 作用域——重试/修复/重启后的
+        新开发周期可再次走完整条收尾链；同 head 分支已有 PR 时复用
+        （find_open_pr），不重复创建。
+        """
         issue = await self._store.get_issue(issue_id)
         if issue is None or issue["state"] != "DEVELOPING":
             state = issue["state"] if issue else "missing"
@@ -636,38 +641,45 @@ class FactoryScheduler:
         if not push.ok:
             tail = redact_secrets(((push.stderr or push.stdout) or "").strip())[-120:]
             await self._store.transition_issue(
-                issue_id, "BLOCKED", idem_key=f"push-failed:{issue_id}")
+                issue_id, "BLOCKED",
+                idem_key=f"push-failed:{issue_id}:{task_id}")
             await self._store.append_event(
                 "push_failed", issue_id, "DEVELOPING", "BLOCKED",
-                idem_key=f"push-failed:{issue_id}", result=tail)
+                idem_key=f"push-failed:{issue_id}:{task_id}", result=tail)
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                     "reason": f"push 失败: {tail}"}
 
         try:
             await self._store.transition_issue(
-                issue_id, "PR_OPEN", idem_key=f"pr-open:{issue_id}")
+                issue_id, "PR_OPEN",
+                idem_key=f"pr-open:{issue_id}:{task_id}")
         except IllegalTransition:
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                     "reason": "issue 非 DEVELOPING，跳过"}
         try:
-            pr = await self._gateway.create_pr(
-                repo, title=f"[factory] #{gh_no} ({repo})",
-                head=branch, base=proj["base_ref"],
-                body=(f"软件工厂 Captain 自动工作单（一 issue 一 PR）。\n\n"
-                      f"Closes #{gh_no}"))
+            # T24 re-entry：同 head 分支已有 PR（重试/修复/重启后重入）
+            # 则复用，避免 gh pr create 重复创建失败（fail-closed 不变）
+            pr = await self._gateway.find_open_pr(repo, branch)
+            if pr is None:
+                pr = await self._gateway.create_pr(
+                    repo, title=f"[factory] #{gh_no} ({repo})",
+                    head=branch, base=proj["base_ref"],
+                    body=(f"软件工厂 Captain 自动工作单（一 issue 一 PR）。\n\n"
+                          f"Closes #{gh_no}"))
         except GhError as exc:
             await self._store.transition_issue(
-                issue_id, "BLOCKED", idem_key=f"pr-failed:{issue_id}")
+                issue_id, "BLOCKED",
+                idem_key=f"pr-failed:{issue_id}:{task_id}")
             await self._store.append_event(
                 "pr_failed", issue_id, "PR_OPEN", "BLOCKED",
-                idem_key=f"pr-failed:{issue_id}",
+                idem_key=f"pr-failed:{issue_id}:{task_id}",
                 result=redact_secrets(str(exc))[-120:])
             pr_tail = redact_secrets(str(exc))[-120:]
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                     "reason": f"PR 失败: {pr_tail}"}
         await self._store.append_event(
             "pr_open", issue_id, "PR_OPEN", "PR_OPEN",
-            idem_key=f"pr-opened:{issue_id}",
+            idem_key=f"pr-opened:{issue_id}:{task_id}",
             result=f"pr={pr['url']};number={pr['number']}")
         # T11：PR head 稳定后自动派发独立评审任务
         try:
@@ -716,9 +728,11 @@ class FactoryScheduler:
                     "reason": "PR head 不可读，评审未派发"}
 
         from_state = issue["state"]
-        # T23b：stale 重评按 head 幂等键（同 head 去重；新 head 放行）；首评保持旧键
+        # T23b：stale 重评按 head 幂等键（同 head 去重；新 head 放行）；
+        # T24：首评键按 dev task 作用域（重试/新开发周期可再派发评审，
+        # 同周期重复调用仍去重）
         idem = (f"reviewing:{issue_id}:{stale_head}" if stale_head
-                else f"reviewing:{issue_id}")
+                else f"reviewing:{issue_id}:{dev_task_id}")
         try:
             await self._store.transition_issue(
                 issue_id, "REVIEWING", idem_key=idem)
@@ -973,12 +987,13 @@ class FactoryScheduler:
             return
         try:
             await self._store.transition_issue(
-                issue_id, "BLOCKED", idem_key=f"task-failed:{issue_id}")
+                issue_id, "BLOCKED",
+                idem_key=f"task-failed:{issue_id}:{task_id}")
         except IllegalTransition:
             return
         await self._store.append_event(
             "task_failed", issue_id, "DEVELOPING", "BLOCKED",
-            idem_key=f"task-failed:{issue_id}",
+            idem_key=f"task-failed:{issue_id}:{task_id}",
             result=redact_secrets(error)[-120:])
 
     async def on_task_state(self, event: dict[str, Any]) -> None:
