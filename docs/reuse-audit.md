@@ -57,8 +57,33 @@
 
 ## 5. 试点记录（2026-12-17）
 
-- 试点方式：隔离试点实例（独立 scratch data 目录 + 独立端口），不复用/不改写正式 factory 实例与其 DB；试点项目登记复用正式实例的授权配置 JSON（`{"auto_clean": true, "auto_merge": true, "enabled": true}`），worktree 目录独立于正式台账。
-- 结果与证据链接（PR/CI/SHA/agent-worktree 映射）：见后续提交。
+- 试点方式：隔离试点实例（独立 scratch data 目录 `.scratch/pilot-issue-4/` + 独立端口 8100），不复用/不改写正式 factory 实例与其 DB；试点项目登记复用正式实例的授权配置 JSON（`{"auto_clean": true, "auto_merge": true, "enabled": true}`），worktree 目录独立于正式台账。可复现工具（本 PR 内）：`scripts/pilot_bootstrap.ps1`（隔离实例 bootstrap：创建 3 个试点 issue、独立端口 uvicorn、有界轮询收集终态）+ `scripts/pilot_register.py`（向试点 factory DB 幂等登记项目/开关/issue）；机器可读证据存档 `.scratch/pilot-issue-4/result.json`（scratch 目录，不入库）。
+- 根因与兜底记录：
+  1. 登记 `repo_id` 为逻辑名 `pilot-issue4` → gh API 全 404、派发被 try/except 吞掉，试点停滞。兜底：22:31:16 直接 UPDATE 活库（`factory_project` 1 行 + `factory_issue` 3 行改全名 `newkicar/local-dots-factory-test`）后派发恢复；`pilot_register.py` 已按全名登记修正。
+  2. 试点 bootstrap 宿主 25min deadline 失效 → 22:33 杀 `pilot_bootstrap.ps1` 宿主、终态改手动收集；22:55 杀试点 uvicorn（pid 68148），端口 8100 释放；正式实例与 laya mcp 全程未动。
+  3. 设计行为确认：BLOCKED 终态均由任务失败（fail-closed 设计）产生，失败原因为环境瞬态（codex 流断连 / apply_patch payload 不兼容 / MCP 启动未就绪），非设计缺陷；`_MAX_DEV_RETRIES` 自动重试在场但观察窗口未覆盖整轮（见未验证项）。
+- 核心证据表（rowid 指向 `.scratch/pilot-issue-4/data/factory.db` 的 `factory_event`；时刻：标注 Z 为 UTC，未标注为本地 UTC+8）：
+
+| 证据 | 事实 | 定位 |
+|---|---|---|
+| T23 自动晋级 | 14:13:48Z 三个试点 issue 同刻 plan-promote → READY（no unresolved dependencies） | `factory_event` rowid 4-9 |
+| 滚动并发限流 | 22:31:24（=14:31:24Z）#32 `dispatch_refused: rolling limit 2 reached (in-flight=2)` | rowid 20 |
+| 槽位释放再派发 | 22:34:44（=14:34:44Z）#31 进入 PR_OPEN 等价态、滚动位释放后 #32 立即再派发 CLAIMED → DEVELOPING | rowid 24-28 |
+| #31 垂直切片全链 | #31 派发 → 开发 → commit → push 全程 3min；远端分支 `factory/issue-31`（c6b97fe）已推送 | rowid 18-23 + 远端分支核实（2026-12-17） |
+
+- 各 issue 终态 + 映射 + 链接（测试仓 `newkicar/local-dots-factory-test`，master 顶 1c9e279 = smoke 协调 PR #33 合并提交）：
+
+| 试点 issue | 终态（factory 台账） | worktree | commit / 分支 | PR / CI 链接 |
+|---|---|---|---|---|
+| #30（alpha） | BLOCKED（codex 流断连） | `worktrees/issue-30` | 6c494f3 @ factory/issue-30（仅本地，PR 未开出） | — |
+| #31（beta） | PR_OPEN（台账；实际 PR 未创建，见疑点记录） | `worktrees/issue-31` | c6b97fe @ factory/issue-31（远端分支在） | pr_open 事件记 number=33；PR #33 实为 smoke 协调 PR（head=feat/smoke-job-issue-2，14:19:52Z 创建、14:48:42Z 手动合并 → 1c9e279） |
+| #32（gamma） | BLOCKED（apply_patch payload + 流断连）；滚动位释放后再派发 | `worktrees/issue-32` | ed899a1 @ factory/issue-32（仅本地） | — |
+
+- 疑点记录（#31，如实）：试点结束后以 `gh api pulls?head=factory/issue-31&state=all` 核实 → `[]`（该分支历史上无任何 PR）；远端分支 `factory/issue-31`（c6b97fe）存在。即 #31 派发 → 开发 → commit → push 链路为真，但 **PR 创建步骤未实际落库**，pr_open 事件 number=33 系误归因至 smoke 协调 PR；台账终态 PR_OPEN 应读作 "PR 未落 + 事件编号误归因"。原记在 #31 名下 "PR CI ruff+smoke 双绿" 实为 PR #33 自身 check，非 #31 代码的 CI 记录。此为本试点的证据缺陷，如实记录；后续观察项：factory pr_open 事件应断言 PR 创建结果（PR 实际落库的幂等核验），避免误归因。
+- 未验证项：
+  1. auto_merge：#31 进入 PR_OPEN 等价态后 PR_OPEN → MERGING 自动推进未触发（无 merge_requested 事件；合并动作由主代理手动执行）——auto_merge 生效路径未验证。
+  2. BLOCKED 自动重试循环：#30/#32 失败后 `_MAX_DEV_RETRIES` 自动重试未在试点观察窗口内完成整轮。
+  3. pstack PR watcher：本机无 Bun 未切换（见 §3 施工补记），试点 watcher 维持本仓 gh 轮询。
 
 ## 6. 许可与复用登记（MIT/Apache 合规）
 
