@@ -5,6 +5,7 @@ workspace/
 __pycache__/
 *.pyc
 .pytest_cache/
+pytest-cache-files-*/
 tests/tmp_workspace/
 
 # local_dots 构建/运行产物
