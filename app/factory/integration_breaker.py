@@ -11,12 +11,21 @@
   base_verify_failed，不改状态、不熔断，可再验证。
 - 人工恢复：clear_breaker 记 integration_breaker_cleared（含 actor），
   清除后工厂恢复派发。
+
+#2 P0（判绿门禁）：
+- 必需检查集合（post_merge 组）显式声明；未配置 / merge SHA 缺失 →
+  fail-closed 拒绝（不靠猜、不回退浮动 base_ref）。
+- 同名检查与重跑取最新一条并校验其 SHA；未知 / 缺失 / 过期 / 错 SHA
+  一律不采信。
+- 仅 "failed" 桶（failure/cancelled/timed_out）触发熔断；pending /
+  nonpass / sha-mismatch / missing / unknown → base_verify_pending。
 """
 from __future__ import annotations
 
 import re
 from typing import Any
 
+from app.factory.checks_gate import evaluate_checks
 from app.factory.github import GhError, GitHubGateway
 
 #: T12 merged 事件 result 格式："sha=<sha>;pr=<n>"
@@ -53,7 +62,22 @@ class IntegrationBreaker:
         if proj is None:
             return {"verified": False, "reason": "project-missing"}
         sha, pr = await self._last_merged(issue_id)
-        check_ref = sha or proj["base_ref"]
+        if sha is None:
+            # #2 P0 fail-closed：merge SHA 缺失 → 绝不回退浮动 base_ref
+            await self._store.append_event(
+                "base_verify_failed", issue_id, "VERIFYING_BASE", "VERIFYING_BASE",
+                idem_key=f"base-verify-failed:{issue_id}:merge-sha-missing",
+                result="merge-sha-missing")
+            return {"verified": False, "reason": "merge-sha-missing"}
+        check_ref = sha
+        required = set(proj["required_checks"]["post_merge"])
+        if not required:
+            # #2 P0 fail-closed：post_merge 必需集合未配置 → 拒判绿
+            await self._store.append_event(
+                "base_verify_failed", issue_id, "VERIFYING_BASE", "VERIFYING_BASE",
+                idem_key=f"base-verify-failed:{issue_id}:required-unconfigured",
+                result=f"required-checks-unconfigured for {check_ref}")
+            return {"verified": False, "reason": "checks-unconfigured"}
         try:
             runs = await self._gw.read_checks(repo, check_ref)
         except GhError:
@@ -63,18 +87,18 @@ class IntegrationBreaker:
                 idem_key=f"base-verify-failed:{issue_id}:{check_ref}",
                 result=f"gh check-runs read failed for {check_ref}")
             return {"verified": False, "reason": "read-failed"}
-        failed = [r for r in runs if r.get("conclusion") == "failure"]
-        if failed:
+        verdict = evaluate_checks(required, runs, expected_sha=check_ref)
+        if any(v == "failed" for v in verdict["problems"].values()):
             return await self._integration_failed(
-                issue_id, repo, check_ref, pr, len(failed))
-        if runs and all(r.get("conclusion") == "success" for r in runs):
+                issue_id, repo, check_ref, pr, verdict)
+        if verdict["ok"]:
             await self._store.transition_issue(
                 issue_id, "DONE",
                 idem_key=f"base-verified:{issue_id}:{check_ref}")
             await self._store.append_event(
                 "base_verified", issue_id, "VERIFYING_BASE", "DONE",
                 idem_key=f"base-verified-event:{issue_id}:{check_ref}",
-                result=f"pr={pr};sha={check_ref};checks={len(runs)}")
+                result=f"pr={pr};sha={check_ref};checks={len(runs)};{verdict['detail']}")
             await self._release(issue_id)
             # 票 22：绿链终态 DONE 回推（fail 隔离）
             if self._reporter is not None:
@@ -83,7 +107,7 @@ class IntegrationBreaker:
         await self._store.append_event(
             "base_verify_pending", issue_id, "VERIFYING_BASE", "VERIFYING_BASE",
             idem_key=f"base-verify-pending:{issue_id}:{check_ref}",
-            result=f"checks_total={len(runs)} for {check_ref}")
+            result=f"{verdict['detail']} for {check_ref}")
         return {"verified": False, "reason": "ci-pending"}
 
     async def clear_breaker(self, repo_id: str, *,
@@ -106,8 +130,9 @@ class IntegrationBreaker:
 
     async def _integration_failed(self, issue_id: str, repo: str,
                                   check_ref: str, pr: int | None,
-                                  n_failed: int) -> dict[str, Any]:
-        detail = f"pr={pr};sha={check_ref};failure={n_failed}"
+                                  verdict: dict[str, Any]) -> dict[str, Any]:
+        n_failed = sum(1 for v in verdict["problems"].values() if v == "failed")
+        detail = f"pr={pr};sha={check_ref};failure={n_failed};{verdict['detail']}"
         await self._store.transition_issue(
             issue_id, "INTEGRATION_FAILED",
             idem_key=f"integration-failed:{issue_id}:{check_ref}")
