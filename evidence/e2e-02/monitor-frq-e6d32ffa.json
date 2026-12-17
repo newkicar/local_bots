@@ -1,0 +1,36 @@
+{
+  "final_poll_time": "2026-12-17T03:26:03",
+  "frq": {
+    "request_id": "FRQ-e6d32ffaf8e7",
+    "repo_id": "newkicar/truly-jarvis",
+    "state": "plan_failed",
+    "planner_task_id": "T6778e5181b77",
+    "plan_json": null,
+    "issues_created": null
+  },
+  "issues": [],
+  "planner_task": {
+    "task_id": "T6778e5181b77",
+    "status": "failed",
+    "result": null,
+    "error": "codex 轮次失败：Reconnecting... 1/5 (stream disconnected before completion: stream closed before response.completed)（stderr 尾部 ble server_name=\"docs-langchain\" reason=\"startup still pending; omitted from this turn\"\n2026-12-16T19:17:56.607321Z  WARN codex_mcp_startup: MCP server unavailable server_name=\"gh_grep\" reason=\"startup still pending; omitted from this turn\"\n2026-12-16T19:19:50.776070Z ERROR codex_core::tools::router: error=unsupported call: \n2026-12-16T19:22:58.706853Z ERROR codex_core::tools::router: error=write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open）"
+  },
+  "events_since_117": [
+    {
+      "event_id": 118,
+      "kind": "request",
+      "object_id": "FRQ-e6d32ffaf8e7",
+      "from_state": "created",
+      "to_state": "planning",
+      "result": null
+    },
+    {
+      "event_id": 119,
+      "kind": "request",
+      "object_id": "FRQ-e6d32ffaf8e7",
+      "from_state": "planning",
+      "to_state": "plan_failed",
+      "result": "via=failed;: error=unsupported call: \n2026-12-16T19:22:58.706853Z ERROR codex_core::tools::router: error=write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open）"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "injected_at": "2026-12-17T03:17:36.258915",
+  "elapsed_s": 18.2,
+  "message": "newkicar/truly-jarvis 这个仓库有个 bug，帮我走软件工厂修一下：\njarvis.json 配置文件损坏的时候（比如被手工改成了非法 JSON），Jarvis 启动时其实会生成一条友好的 ConfigError 提示，但提示被一整段 Python traceback 淹没，用户看不出哪个文件坏了、坏在哪里。要求：对这种可预期的 ConfigError 给出简明可操作的诊断——说清楚哪个文件损坏（路径）、解析问题是什么（行/列、错误原因），不要回显密钥；默认不打印裸 traceback，但保留获取详细调试信息的途径（例如 --debug 或环境变量开关时输出完整 traceback）；不要静默回退默认配置，不要覆盖损坏文件，不要宽泛吞掉意外异常；补上针对损坏 JSON 的测试。",
+  "conversation_id": "C600acef4bd29",
+  "response": {
+    "reply": "已经通过软件工厂提交开发任务 ✅\n\n- **仓库**: newkicar/truly-jarvis\n- **请求 ID**: FRQ-e6d32ffaf8e7\n- **规划任务**: T6778e5181b77\n- **状态**: planning（规划中）\n\n任务要求包含：\n1. 输出简明诊断（文件路径、行列位置、错误原因）\n2. 不回显密钥/敏感值\n3. 默认隐藏裸 traceback，保留 `--debug` 或环境变量开关获取完整调试信息\n4. 不静默回退默认配置、不覆盖损坏文件\n5. 不宽泛吞掉意外异常\n6. 补充针对损坏 JSON 的测试\n\n进度和结果可以在软件工厂面板查看，完成后我会有通知。",
+    "task_ids": [],
+    "conversation_id": "C600acef4bd29",
+    "title": "帮软件工厂处理一个 newkicar/t"
+  }
+}

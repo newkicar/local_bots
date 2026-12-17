@@ -1,0 +1,30 @@
+poll 0 state=DONE
+poll 1 state=DONE
+poll 2 state=DONE
+poll 3 state=DONE
+poll 4 state=DONE
+poll 5 state=DONE
+poll 6 state=DONE
+poll 7 state=DONE
+poll 8 state=DONE
+poll 9 state=DONE
+poll 10 state=DONE
+poll 11 state=DONE
+poll 12 state=DONE
+poll 13 state=DONE
+poll 14 state=DONE
+poll 15 state=DONE
+poll 16 state=DONE
+poll 17 state=DONE
+poll 18 state=DONE
+poll 19 state=DONE
+poll 20 state=DONE
+poll 21 state=DONE
+poll 22 state=DONE
+poll 23 state=DONE
+163 janitor-branch-deleted None -> deleted factory/issue-227 2026-12-17T01:27:59.109569+00:00
+164 issue DONE -> CLEANUP_ELIGIBLE  2026-12-17T01:27:59.120474+00:00
+165 issue CLEANUP_ELIGIBLE -> CLEANED  2026-12-17T01:27:59.129809+00:00
+166 janitor-cleaned DONE -> CLEANED branch=deleted;head=a7ad1627b69ffc5b99cef3764d6ce21588985a31 2026-12-17T01:27:59.135127+00:00
+poll 24 state=CLEANED
+terminal state reached: CLEANED

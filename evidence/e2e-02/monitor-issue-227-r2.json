@@ -1,0 +1,88 @@
+{
+  "end_time": "2026-12-17T03:47:41",
+  "issue": {
+    "state": "BLOCKED",
+    "prior_state": null,
+    "updated_at": "2026-12-16T19:36:23.756973+00:00"
+  },
+  "events_tail": [
+    {
+      "event_id": 132,
+      "kind": "pr_failed",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "PR_OPEN",
+      "to_state": "BLOCKED",
+      "result": "create 失败（exit 1）：pull request create failed: GraphQL: No commits between main and factory/issue-227 (createPullRequest)"
+    },
+    {
+      "event_id": 131,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "PR_OPEN",
+      "to_state": "BLOCKED",
+      "result": null
+    },
+    {
+      "event_id": 130,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "DEVELOPING",
+      "to_state": "PR_OPEN",
+      "result": null
+    },
+    {
+      "event_id": 129,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "CLAIMED",
+      "to_state": "DEVELOPING",
+      "result": null
+    },
+    {
+      "event_id": 128,
+      "kind": "task_created",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "CLAIMED",
+      "to_state": "DEVELOPING",
+      "result": "task_id=T663a11746bc9;run_id=R1bb25e951e2e;branch=factory/issue-227;worktree=d:\\python project\\local_dots\\.scratch\\factory-test\\t24-jarvis-worktrees\\issue-227"
+    },
+    {
+      "event_id": 125,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "READY",
+      "to_state": "CLAIMED",
+      "result": null
+    },
+    {
+      "event_id": 124,
+      "kind": "planning_promoted",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "PLANNING",
+      "to_state": "READY",
+      "result": "no unresolved dependencies"
+    },
+    {
+      "event_id": 123,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "PLANNING",
+      "to_state": "READY",
+      "result": null
+    }
+  ],
+  "recent_tasks": [
+    {
+      "task_id": "T663a11746bc9",
+      "status": "failed",
+      "engine": "codex",
+      "created_at": "2026-12-16T19:33:49.090229+00:00"
+    },
+    {
+      "task_id": "T96fc5c58e6ea",
+      "status": "completed",
+      "engine": "codex",
+      "created_at": "2026-12-16T19:26:50.128802+00:00"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+lint	pass	12s	https://github.com/newkicar/truly-jarvis/actions/runs/49933041504/job/153901299321	
+test (3.12)	pass	11m19s	https://github.com/newkicar/truly-jarvis/actions/runs/49933041504/job/153901298635	
+test-windows	pass	2m40s	https://github.com/newkicar/truly-jarvis/actions/runs/49933041504/job/153901299011	

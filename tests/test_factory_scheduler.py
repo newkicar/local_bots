@@ -1886,6 +1886,30 @@ class TestT23bStaleHeadRedispatch:
         assert res[0]["reason"] == "head-unmoved-or-inflight"
         assert (await store.get_issue(i))["state"] == "WAITING_CI"
 
+    async def test_first_review_missing_head_readable(self, store, tm,
+                                                      catalog):
+        """Gap-2: WAITING_CI、从未有过被接受评审(last_head=None)，
+        PR head 可读时必须派发首次评审，而不是按 head-unmoved 跳过。"""
+        i = await _t23b_seed_waiting_ci(store, 120, 521, T23B_OLD_HEAD,
+                                        with_events=False)
+        await store.append_event(
+            "pr_open", i, "PR_OPEN", "PR_OPEN",
+            idem_key="pr-opened:" + i,
+            result="pr=https://github.com/x/y/pull/521;number=521")
+        gh = FakeGh()
+        gh.pr_head_sha = T23B_OLD_HEAD
+        sched = _t23b_seeded_sched(store, tm, gh)
+        await ensure_reviewer_identity(catalog)
+        res = await sched.redispatch_stale_reviews()
+        assert res[0]["redispatched"] is True
+        assert res[0]["review_task_id"]
+        assert (await store.get_issue(i))["state"] == "REVIEWING"
+        evs = await store.events("review_redispatched", i)
+        assert len(evs) == 1
+        assert evs[0]["idem_key"] == \
+            f"review-redispatched:{i}:521:{T23B_OLD_HEAD}"
+        assert evs[0]["result"] == f"head moved - -> {T23B_OLD_HEAD}"
+
     async def test_inflight_blocks_second_redispatch(self, store, tm,
                                                      catalog, tmp_dir):
         sched, tm2, gh, i, _dev_task, _ = await _t23b_full_chain(

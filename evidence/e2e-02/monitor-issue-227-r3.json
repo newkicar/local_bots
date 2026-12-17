@@ -1,0 +1,90 @@
+{
+  "end_time": "2026-12-17T07:09:24",
+  "issue": {
+    "state": "BLOCKED",
+    "prior_state": null,
+    "updated_at": "2026-12-16T23:08:47.797334+00:00"
+  },
+  "dev_task": {
+    "task_id": "T0bbb654cc534",
+    "status": "completed",
+    "updated_at": "2026-12-16T22:36:38.836771+00:00"
+  },
+  "dev_run": {
+    "run_id": "Rf3b34bae8930",
+    "attempt": 1,
+    "state": "completed",
+    "started_at": "2026-12-16T22:26:35.874274+00:00",
+    "finished_at": "2026-12-16T22:36:38.823525+00:00",
+    "error": null
+  },
+  "worktree_head": "0001e92 feat(config): #227 启动 ConfigError 简明诊断——损坏 jarvis.json 默认不裸 traceback，--debug/JARVIS_DEBUG 全量栈，含敏感值保护与回归测试 | f8671df docs(specs): deepagents subtraction + headless event contract (#187 #189) (#212) | 0164e49 deps(#185): 可复现依赖与 headless 安装体积 — base 收缩 + gui/office/rag/desktop extras (#220)",
+  "worktree_dirty": "",
+  "events_tail": [
+    {
+      "event_id": 145,
+      "kind": "push_failed",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "DEVELOPING",
+      "to_state": "BLOCKED",
+      "result": "s://github.com/newkicar/truly-jarvis.git/': schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e)"
+    },
+    {
+      "event_id": 144,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "DEVELOPING",
+      "to_state": "BLOCKED",
+      "result": null
+    },
+    {
+      "event_id": 143,
+      "kind": "review_dispatch_skipped",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "DEVELOPING",
+      "to_state": "DEVELOPING",
+      "result": "issue state=DEVELOPING，评审派发跳过"
+    },
+    {
+      "event_id": 142,
+      "kind": "pr_open",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "PR_OPEN",
+      "to_state": "PR_OPEN",
+      "result": "pr=https://github.com/newkicar/truly-jarvis/pull/232;number=232"
+    },
+    {
+      "event_id": 141,
+      "kind": "task_retry",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "DEVELOPING",
+      "to_state": "DEVELOPING",
+      "result": "task_id=T0bbb654cc534;retry=3;prev_error=restart-reconcile: 孤儿任务（属主进程已消失，落 failed 走自动重试链）"
+    },
+    {
+      "event_id": 140,
+      "kind": "task_failed",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "DEVELOPING",
+      "to_state": "DEVELOPING",
+      "result": "restart-orphaned: 孤儿任务 T024b678ac956 落 failed，走自动重试链"
+    },
+    {
+      "event_id": 139,
+      "kind": "task_retry",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "DEVELOPING",
+      "to_state": "DEVELOPING",
+      "result": "task_id=T024b678ac956;retry=2;prev_error=codex 退出码 1（WARNING: failed to clean up stale arg0 temp dirs: 拒绝访问。 (os error 5)"
+    },
+    {
+      "event_id": 138,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "BLOCKED",
+      "to_state": "DEVELOPING",
+      "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive."
+    }
+  ],
+  "poll_count": 59
+}

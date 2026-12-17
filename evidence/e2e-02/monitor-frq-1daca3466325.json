@@ -1,0 +1,81 @@
+{
+  "end_time": "2026-12-17T03:33:45",
+  "frq": {
+    "request_id": "FRQ-1daca3466325",
+    "repo_id": "newkicar/truly-jarvis",
+    "state": "planned",
+    "planner_task_id": "T96fc5c58e6ea",
+    "plan_json": "{\"issues\": [{\"title\": \"启动 ConfigError 简明诊断：损坏 jarvis.json 默认不裸 traceback，--debug/JARVIS_DEBUG 全量栈，含敏感值保护与回归测试\", \"body\": \"【现象与根因】（只读分析实证）\\n- 复现：项目根 jarvis.json 写非法 JSON → `python -m src.main`（console 入口 jarvis，TUI/CLI 默认）或 `python -m src.gui_main`（console 入口 jarvis-gui）启动。\\n- 根因：src/config.py L461/L463 load_config() 对损坏项目 jarvis.json 抛 ConfigError（JSON 解析失败 / 顶层非对象），友好文案已含文件路径 + 行列 + 解决指引；但启动入口均未捕获 ConfigError——main.py L329（except 仅 KeyError/FileNotFoundError）、L343（except 仅 KeyError）、gui_main.py L85（except 仅 KeyError/FileNotFoundError）、L108 与 L147（无 try/except）→ 未捕获异常，完整 Python traceback 淹没文案，用户看不出哪个文件、坏在哪一行；且无 debug 开关。\\n- 相关票：#219（[P2][#197] V2 N3a 损坏 jarvis.json 的 ConfigError 启动提示被 traceback 淹没）为饱和测试记录的同一现象；本单为修复工单，合并后 #219 可关闭。\\n- grep 确认：仓库无既有 --debug 标志或 JARVIS_DEBUG 类环境变量，本单新增。\\n\\n【需求】（intake FRQ-1daca3466325）\\n1. 启动路径对可预期 ConfigError（配置文件 JSON 解析失败/顶层非对象）打印简明可操作诊断：文件路径 + 解析错误行/列 + 原因；不得回显 api_key 等敏感值（只用结构化字段 path/line/col/msg/类型名，禁止输出 JSONDecodeError.doc 或文件内容片段）。\\n2. 默认不输出裸 traceback；仅当 --debug 命令行开关或 JARVIS_DEBUG 环境变量（1/true/yes，大小写不敏感）时额外打印完整 traceback（含 cause 链）。\\n3. 硬边界：不静默回退默认配置；不覆盖/删除损坏文件；不吞非 ConfigError 异常（仍正常抛出/显示）；失败退出码 1。\\n4. 补一条「损坏 JSON 配置文件」测试，覆盖上述诊断输出与行为。\\n\\n【实现点】（file:line 锚点）\\n- src/config.py：ConfigError（L402）增结构化字段 __init__(message, *, file=None, kind=None, line=None, column=None)，仍为 RuntimeError 子类、原消息措辞不变（既有 tests/test_config.py 对「解决」+路径断言保持绿）；raise 点 L461 填 kind=\\\"json-parse\\\" + file/line/col（取自 JSONDecodeError），L463 填 kind=\\\"not-dict\\\" + file + 当前顶层类型名。\\n- 新模块 src/config_report.py（除打印外无 I/O 副作用）：\\n  * startup_debug_enabled(argv=None, environ=None) -> bool：argv 含 \\\"--debug\\\" 或 JARVIS_DEBUG ∈ {1,true,yes}（大小写不敏感）。\\n  * report_config_error(exc, argv=None, environ=None) -> int：stderr 打印简明块——「[配置] jarvis.json 损坏，启动中止」+ 文件 + 位置（第 N 行第 M 列 / 顶层类型）+ 原因（msg）+ 解决指引（修正 JSON 语法，或删除该文件回落全局 ~/.jarvis/jarvis.json + 内置默认；Jarvis 不会自动删除/覆盖）+ 提示「完整 traceback 请加 --debug 或设 JARVIS_DEBUG=1」；debug 开启时追加 traceback.print_exception(exc) 全量栈；返回 1。\\n- src/main.py::main()：L329 首次与 L343 重试 load_config() 各增 `except ConfigError as exc: return report_config_error(exc, args, os.environ)`（与既有 KeyError/FileNotFoundError 自动初始化流程并列）；L374 rest 位置参排除清单增 \\\"--debug\\\"（防被误读为 thread_id）。\\n- src/gui_main.py::main()：L85 except 链增 ConfigError 分支 → report + return 1；L108 load_config(env_overrides=...) 包 try/except ConfigError → report + return 1；L147 _make_runtime（切项目路径）catch ConfigError → 打印简明报告后 re-raise，由 GUI 既有切换失败捕获（WorkspaceController._switch_failure 链）消化，控制台不留裸栈（若该级捕获不到，调整为 manager 级捕获，契约不变）。\\n- 非 ConfigError 异常一律保持现状传播，零改动。\\n\\n【测试】\\n- 新增 tests/test_config_error_report.py：单测函数 test_corrupt_jarvis_json_startup_diagnostic（home 隔离 + 自建目录纪律：tempfile.gettempdir() 下 os.makedirs 建 base、JARVIS_HOME 指 base/jh；禁用 tmp_path/tempfile.mkdtemp）。损坏 jarvis.json 内嵌假敏感值 \\\"api_key\\\": \\\"sk-secret-TESTXYZ\\\" 及语法错误（如末尾缺右括号），同一函数覆盖：\\n  1) 默认模式 main([\\\"jarvis\\\",\\\"--cli\\\"])：rc==1；stderr 含文件路径、「第 1 行」列位置、JSON 原因与解决指引；不含 \\\"Traceback (most recent call last)\\\"；不含 sk-secret-TESTXYZ；损坏文件字节内容不变（未覆盖）。\\n  2) main([\\\"jarvis\\\",\\\"--cli\\\",\\\"--debug\\\"])：stderr 额外含完整 traceback（Traceback + ConfigError + JSONDecodeError cause 链）。\\n  3) monkeypatch env JARVIS_DEBUG=1（无 --debug）：同 2。\\n  4) 顶层 \\\"[1, 2, 3]\\\"：简明诊断（顶层非对象，当前 list），rc==1。\\n  5) monkeypatch src.main.load_config 抛 RuntimeError(\\\"boom\\\")：pytest.raises(RuntimeError)（不被吞）。\\n- 回归：tests/test_config.py 损坏配置两用例（raises_configerror / non_dict）保持绿；全量 pytest 无新增失败；ruff 干净。\\n\\n【DoD/验收】\\n- 损坏 jarvis.json + `python -m src.main` / `python -m src.gui_main`：一条简明诊断块 + 退出码 1、无裸 traceback；--debug 或 JARVIS_DEBUG=1 时全量栈可见。\\n- 既有行为零影响：首启自动初始化（KeyError/FileNotFoundError 流程）、缺键引导、TUI/CLI/GUI 正常启动、MCP/定时任务等不变。\", \"depends_on\": []}], \"plan_summary\": \"只读分析确认根因：load_config 的 ConfigError（文案已含路径+行列）在 src/main.py（L329/L343）与 src/gui_main.py（L85/L108/L147）两处启动入口均未捕获，未捕获到顶导致完整 traceback 淹没友好文案，且仓库无 debug 开关。判定为简单 bug 修复，直接产出单 issue 方案（未调用任何 skill）：ConfigError 加结构化字段 + 新增 src/config_report.py 纯函数模块（默认简明诊断、--debug/JARVIS_DEBUG 全量栈、敏感值零回显、不回落/不覆盖/不吞异常）+ 接线 5 个调用点 + 补 1 条损坏 JSON 测试（5 个子场景）。本单吸收既有缺陷票 #219，无 depends_on。\", \"skills_used\": []}",
+    "issues_created": "[227]"
+  },
+  "issues": [
+    {
+      "issue_id": "ISS-83b453f34bc1",
+      "gh_issue_number": 227,
+      "state": "CLAIMED",
+      "prior_state": null
+    }
+  ],
+  "planner_task": {
+    "task_id": "T96fc5c58e6ea",
+    "status": "completed"
+  },
+  "events_since_119": [
+    {
+      "event_id": 119,
+      "kind": "request",
+      "object_id": "FRQ-e6d32ffaf8e7",
+      "from_state": "planning",
+      "to_state": "plan_failed",
+      "result": "via=failed;: error=unsupported call: \n2026-12-16T19:22:58.706853Z ERROR codex_core::tools::router: error=write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open）"
+    },
+    {
+      "event_id": 120,
+      "kind": "request",
+      "object_id": "FRQ-1daca3466325",
+      "from_state": "created",
+      "to_state": "planning",
+      "result": null
+    },
+    {
+      "event_id": 121,
+      "kind": "request",
+      "object_id": "FRQ-1daca3466325",
+      "from_state": "planning",
+      "to_state": "planned",
+      "result": null
+    },
+    {
+      "event_id": 122,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": null,
+      "to_state": "PLANNING",
+      "result": null
+    },
+    {
+      "event_id": 123,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "PLANNING",
+      "to_state": "READY",
+      "result": null
+    },
+    {
+      "event_id": 124,
+      "kind": "planning_promoted",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "PLANNING",
+      "to_state": "READY",
+      "result": "no unresolved dependencies"
+    },
+    {
+      "event_id": 125,
+      "kind": "issue",
+      "object_id": "ISS-83b453f34bc1",
+      "from_state": "READY",
+      "to_state": "CLAIMED",
+      "result": null
+    }
+  ]
+}

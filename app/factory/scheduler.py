@@ -924,7 +924,7 @@ class FactoryScheduler:
             return {"issue_id": issue_id, "redispatched": False,
                     "reason": "pr-read-failed"}
         cur_head = (pr or {}).get("head", {}).get("sha")
-        if (not cur_head or last_head is None or cur_head == last_head
+        if (not cur_head or (last_head is not None and cur_head == last_head)
                 or await self._review_inflight(issue_id)):
             return {"issue_id": issue_id, "redispatched": False,
                     "reason": "head-unmoved-or-inflight"}

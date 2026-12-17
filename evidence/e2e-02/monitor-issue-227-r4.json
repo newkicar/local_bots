@@ -1,0 +1,2654 @@
+[
+  {
+    "at": "2026-12-17T07:32:25.545247+08:00",
+    "state": "DEVELOPING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:33:05.560306+08:00",
+    "state": "DEVELOPING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:33:45.568793+08:00",
+    "state": "DEVELOPING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:34:25.571490+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:35:05.581257+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:35:45.589925+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:36:25.604217+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:37:05.622464+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:37:45.631768+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:38:25.645352+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:39:05.651314+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:39:45.656587+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:40:25.674721+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:41:05.691949+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:41:45.702929+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:42:25.705200+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:43:05.721791+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:43:45.732987+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:44:25.737207+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:45:05.752387+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:45:45.756164+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:46:25.767110+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:47:05.769742+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:47:45.781690+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:48:25.788096+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:49:05.796345+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:49:45.804332+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:50:25.818701+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:51:05.825660+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:51:45.838024+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:52:25.845352+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:53:05.849859+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:53:45.859637+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:54:25.876223+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:55:05.889432+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:55:45.904607+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:56:25.912181+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:57:05.916238+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:57:45.929952+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:58:25.934074+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:59:05.940282+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T07:59:45.953980+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:00:25.966493+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:01:05.982184+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:01:45.999221+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:02:26.017115+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:03:06.033753+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:03:46.040011+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:04:26.051391+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:05:06.057393+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:05:46.068367+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:06:26.083956+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:07:06.102882+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:07:46.116721+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:08:26.126753+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:09:06.134187+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:09:46.139201+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:10:26.156608+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:11:06.168037+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:11:46.179790+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:12:26.192115+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:13:06.209596+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:13:46.226262+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:14:26.238142+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:15:06.242660+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:15:46.249932+08:00",
+    "state": "MERGING",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:16:26.269512+08:00",
+    "state": "WAITING_CI",
+    "issue_events_last3": [
+      {
+        "event_id": 136,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "task-failed:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T19:59:55.837482+00:00"
+      },
+      {
+        "event_id": 138,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "BLOCKED",
+        "to_state": "DEVELOPING",
+        "idem_key": null,
+        "result": "manual-unblock-r3: codex tmp DACL pollution (288 ACE / 284 DENY, cross-machine SIDs) caused codex init os-error-5, dev retry#1 failed. Non-elevated cannot fix (takeown/icacls all access-denied); awaiting UAC-elevated ACL fix + probe FILE-OK/DIR-OK, then service restart drives retry-2 via reconcile_on_restart. CAS so restart can drive.",
+        "retry_at": null,
+        "ts": "2026-12-16T20:38:50.766827+00:00"
+      },
+      {
+        "event_id": 144,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "DEVELOPING",
+        "to_state": "BLOCKED",
+        "idem_key": "push-failed:ISS-83b453f34bc1:T0bbb654cc534",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-16T23:08:47.810086+00:00"
+      }
+    ]
+  },
+  {
+    "at": "2026-12-17T08:17:06.285080+08:00",
+    "state": "BLOCKED",
+    "issue_events_last3": [
+      {
+        "event_id": 150,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "WAITING_CI",
+        "to_state": "MERGE_READY",
+        "idem_key": "rebase-prep:ISS-83b453f34bc1:1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-17T00:16:40.304047+00:00"
+      },
+      {
+        "event_id": 151,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "MERGE_READY",
+        "to_state": "NEEDS_REBASE",
+        "idem_key": "rebase-start:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-17T00:16:43.343535+00:00"
+      },
+      {
+        "event_id": 152,
+        "kind": "issue",
+        "object_id": "ISS-83b453f34bc1",
+        "from_state": "NEEDS_REBASE",
+        "to_state": "BLOCKED",
+        "idem_key": "rebase-blocked:ISS-83b453f34bc1",
+        "result": null,
+        "retry_at": null,
+        "ts": "2026-12-17T00:16:45.676989+00:00"
+      }
+    ]
+  }
+]

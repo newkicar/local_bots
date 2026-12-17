@@ -1,0 +1,8 @@
+D:/Python Project/local_dots/.scratch/factory-test/truly-jarvis                    f8671df [main]
+D:/Python Project/local_dots/.scratch/factory-test/t24-jarvis-worktrees/issue-227  a7ad162 [factory/issue-227]
+  factory/issue-209
+  factory/issue-210
+  factory/issue-211
++ factory/issue-227
+  remotes/origin/factory/issue-227
+porcelain-clean-check-done

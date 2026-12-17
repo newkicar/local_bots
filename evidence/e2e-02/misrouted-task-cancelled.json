@@ -1,0 +1,11 @@
+{
+  "note": "inject-03 NL 未点名 GitHub 仓库，Secretary 路由到 jarvis 引擎本地任务（writes_authorized），停在 waiting-approval 未实际执行；已取消（无副作用台账），改以点名 newkicar/truly-jarvis 的 NL 重新注入走工厂 intake",
+  "task": {
+    "task_id": "T604c29b990bd",
+    "status": "cancelled",
+    "engine": "jarvis",
+    "workspace": "D:\\Python Project\\truly-jarvis-main",
+    "created_at": "2026-12-16T19:15:20.265499+00:00"
+  },
+  "cancelled": true
+}

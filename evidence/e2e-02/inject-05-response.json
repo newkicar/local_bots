@@ -1,0 +1,11 @@
+{
+  "injected_at": "2026-12-17T03:26:43.909434",
+  "elapsed_s": 17.3,
+  "message": "newkicar/truly-jarvis 仓库提个开发任务（走软件工厂）：\n现象：jarvis.json 被改成非法 JSON 后，Jarvis 启动虽然会抛 ConfigError 并带一条友好文案，但完整 Python traceback 把文案淹没了，用户不知道是哪个文件、坏在哪一行。请修：启动路径对这类可预期 ConfigError 打印简明可操作诊断（文件路径 + 解析错误行/列 + 原因），不回显 api_key 之类的敏感值；默认不输出裸 traceback，--debug 或环境变量开关时保留完整输出；不得静默回退默认配置、不得覆盖损坏文件、不得吞掉意外异常；并补一条损坏 JSON 的测试。",
+  "response": {
+    "reply": "已提交到软件工厂。\n\n**任务概览**\n- 仓库：newkicar/truly-jarvis\n- 请求 ID：`FRQ-1daca3466325`\n- 规划任务：`T96fc5c58e6ea`\n- 当前状态：`planning`\n\n**需求要点**\n1. 启动路径捕获 jarvis.json 解析失败的 ConfigError，打印简明诊断：文件路径 + 行/列 + 原因\n2. 不回显 api_key 等敏感值\n3. 默认隐藏裸 traceback，`--debug` 或环境变量开关时保留完整输出\n4. 不静默回退默认配置、不覆盖损坏文件、不吞掉其他意外异常\n5. 补一条损坏 JSON 的测试\n\n进度和结果可在工厂面板查看。需要我帮你查任务状态时说一声。",
+    "task_ids": [],
+    "conversation_id": "C600acef4bd29",
+    "title": "帮软件工厂处理一个 newkicar/t"
+  }
+}

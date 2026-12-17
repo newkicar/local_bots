@@ -1,0 +1,6 @@
+D:/Python Project/local_dots/.scratch/factory-test/truly-jarvis  f8671df [main]
+
+=== git fetch --prune (01:3xZ) ===
+ - [deleted] (none) -> origin/factory/issue-227
+ branch search factory/issue-227: none found
+ worktree list: main clone only
