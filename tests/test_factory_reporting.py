@@ -37,6 +37,7 @@ from tests.test_factory_merge_controller import (
     FakeMergeGh,
     _advance_to_waiting_ci,
     _register_project,
+    _run,
 )
 from tests.test_factory_scheduler import CLONE, REPO, WTS, FakeGh
 
@@ -139,6 +140,8 @@ async def _run_green_chain(store: FactoryStore, issue_id: str,
     """绿链：auto merge（PR {pr_number}）→ VERIFYING_BASE → 主分支 CI 绿 → DONE。"""
     gh.prs[pr_number] = {"head": {"sha": HEAD}}
     gh.check_runs = list(GREEN)
+    # #2 P0：post-merge 核验精确 merge SHA，run 夹具须挂在 merged SHA 上
+    gh.check_runs_by_ref["merged-" + HEAD] = [_run("merged-" + HEAD)]
     gw = GitHubGateway(runner=gh)
     mc = MergeController(store, gw, reporter=rep)
     res = await mc.attempt_merge(issue_id)
@@ -189,7 +192,7 @@ class TestRedChain:
         gh.prs[PR_NUM2] = {"head": {"sha": HEAD}}
         gh.check_runs = list(GREEN)
         gh.check_runs_by_ref["merged-" + HEAD] = [
-            {"check_run_id": 7, "conclusion": "failure", "name": "ci"}]
+            _run("merged-" + HEAD, "failure", run_id=7)]
         gw = GitHubGateway(runner=gh)
         mc = MergeController(store, gw, reporter=rep)
         res = await mc.attempt_merge(issue)
@@ -208,7 +211,7 @@ class TestRedChain:
         assert "暂停" in text
         evs = await store.events("integration_failed", issue)
         assert evs[0]["result"] == (
-            f"pr={PR_NUM2};sha=merged-{HEAD};failure=1")
+            f"pr={PR_NUM2};sha=merged-{HEAD};failure=1;failed=ci")
 
 
 # ============================================================

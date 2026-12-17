@@ -27,7 +27,19 @@ HEAD = "abc123"
 HEAD2 = "def456"
 PR_NUM = 42
 PR_NUM2 = 43
-GREEN = [{"check_run_id": 1, "conclusion": "success", "name": "ci"}]
+def _run(ref: str, conclusion: str | None = "success", name: str = "ci",
+         run_id: int = 1, status: str | None = None,
+         completed: str = "2026-12-16T00:00:00Z") -> dict:
+    """#2 P0 check-run 夹具：须带 head_sha/id（判绿门校验 SHA + 重跑取新）。"""
+    r: dict = {"id": run_id, "check_run_id": run_id, "name": name,
+               "conclusion": conclusion, "head_sha": ref,
+               "completed_at": completed}
+    if status is not None:
+        r["status"] = status
+    return r
+
+
+GREEN = [_run(HEAD)]
 _NO_REVIEW = object()  # 哨兵：默认写“已评审当前 head”事件；显式 None=不写
 
 
@@ -151,6 +163,8 @@ async def _register_project(store, repo, clone, wts, auto_merge=False):
         repo, name="factory-test-repo", default_branch="main",
         local_clone_path=clone, worktree_root=wts, base_ref="main")
     await store.set_feature_flags(repo, enabled=True, auto_merge=auto_merge)
+    # #2 P0：判绿必需检查集合显式声明（未配置则 fail-closed 拒判绿）
+    await store.set_required_checks(repo, pre_merge=["ci"], post_merge=["ci"])
 
 
 async def _advance_to_waiting_ci(store, issue_id):
@@ -275,6 +289,8 @@ class TestSerialLock:
         gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
         gh.prs[PR_NUM2] = {"head": {"sha": HEAD2}}
         gh.check_runs = list(GREEN)
+        # #2 P0：判绿门校验 run 的 head_sha，各 head 挂各自结论
+        gh.check_runs_by_ref[HEAD2] = [_run(HEAD2)]
         mc = _controller(store, gh)
         r1, r2 = await asyncio.gather(mc.attempt_merge(i1),
                                       mc.attempt_merge(i2))
@@ -305,6 +321,8 @@ class TestSerialLock:
         gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
         gh.prs[PR_NUM2] = {"head": {"sha": HEAD2}, "base": {"ref": "main"}}
         gh.check_runs = list(GREEN)
+        # #2 P0：判绿门校验 run 的 head_sha，各 head 挂各自结论
+        gh.check_runs_by_ref[HEAD2] = [_run(HEAD2)]
         mc = _controller(store, gh)
         r1 = await mc.attempt_merge(i1)
         assert r1["merged"] is True
@@ -324,14 +342,12 @@ class TestEligibilityReread:
             ("base-mismatch", {"base": {"ref": "dev"}}, GREEN, HEAD),
             ("mergeable-not-confirmed", {"mergeable": None}, GREEN, HEAD),
             ("head-missing", {"head": {"sha": ""}}, GREEN, HEAD),
-            ("checks-not-green", None,
-             [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}],
+            ("checks-failed", None, [_run(HEAD, "failure")], HEAD),
+            ("checks-pending", None,
+             [_run(HEAD, conclusion=None, status="in_progress")],
              HEAD),
-            ("checks-not-green", None,
-             [{"check_run_id": 1, "conclusion": None,
-               "status": "in_progress"}],
-             HEAD),
-            ("checks-not-green", None, [], HEAD),
+            ("checks-pending", None, [], HEAD),
+            ("checks-pending", None, [_run(HEAD2, "success")], HEAD),
             ("no-review-passed", None, GREEN, None),
         ]
         for n, (code, pr_override, checks, review_head) in enumerate(cases):
@@ -401,13 +417,92 @@ class TestVerdictHeadMatch:
             review_head=HEAD)
         gh = FakeMergeGh()
         gh.prs[PR_NUM] = {"head": {"sha": HEAD2}}
-        gh.check_runs = list(GREEN)
+        # #2 P0：判绿门先于 verdict 门；run 须匹配当前 head 才放行
+        gh.check_runs = [_run(HEAD2)]
         res = await _controller(store, gh).attempt_merge(i1)
         assert res["merged"] is False
         assert res["reason"] == "verdict-head-mismatch"
         evs = await store.events("merge_refused", i1)
         assert any(e["result"].startswith("verdict-head-mismatch;")
                    for e in evs)
+
+
+class TestChecksGateP0:
+    """#2 P0 判绿门禁：必需集合显式、拒未知/缺失/过期/错 SHA、重跑取最新。"""
+
+    async def test_unconfigured_required_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=160, pr_number=PR_NUM)
+        await store.set_required_checks(REPO, pre_merge=[], post_merge=[])
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [_run(HEAD)]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res == {"merged": False, "reason": "checks-unconfigured"}
+        evs = await store.events("merge_refused", i)
+        assert any(e["result"].startswith("checks-unconfigured;")
+                   for e in evs)
+
+    async def test_rerun_latest_success_wins(self, store):
+        i = await _make_mergeable_issue(store, gh_no=161, pr_number=PR_NUM)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [
+            _run(HEAD, "failure", run_id=1, completed="2026-12-15T00:00:00Z"),
+            _run(HEAD, "success", run_id=2, completed="2026-12-16T00:00:00Z"),
+        ]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["merged"] is True, "重跑取最新：最新 success 放行"
+
+    async def test_rerun_latest_failure_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=162, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [
+            _run(HEAD, "success", run_id=1, completed="2026-12-15T00:00:00Z"),
+            _run(HEAD, "failure", run_id=2, completed="2026-12-16T00:00:00Z"),
+        ]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["merged"] is False
+        assert res["reason"] == "checks-failed", "重跑取最新：最新 failure 终态拒"
+
+    async def test_unknown_conclusion_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=163, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [_run(HEAD, "no_such_conclusion")]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["reason"] == "checks-pending", "未知 conclusion 不猜 → pending 拒"
+        evs = await store.events("merge_refused", i)
+        assert any("unknown=ci" in (e["result"] or "") for e in evs)
+
+    async def test_skipped_nonpass_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=164, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [_run(HEAD, "skipped")]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["reason"] == "checks-pending", "非成功终态 skipped 不采信"
+
+    async def test_cancelled_terminal_failure_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=165, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [_run(HEAD, "cancelled")]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["reason"] == "checks-failed", "cancelled 属终态失败桶"
+
+    async def test_non_required_failure_does_not_block(self, store):
+        i = await _make_mergeable_issue(store, gh_no=166, pr_number=PR_NUM)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [
+            _run(HEAD, "success", run_id=1),
+            _run(HEAD, "failure", name="lint", run_id=2),
+        ]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["merged"] is True, "仅必需集合参与判定，非必需失败不阻断"
 
 
 class TestAutoMergeFailurePaths:
