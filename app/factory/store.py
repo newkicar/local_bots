@@ -45,19 +45,23 @@ DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
 DEFAULT_REQUIRED_CHECKS: dict[str, list[str]] = {"pre_merge": [], "post_merge": []}
 
 
-def _parse_required_checks(raw: str | None) -> dict[str, list[str]]:
-    """解析 factory_project.required_checks；缺失/损坏 → 全空默认（新 dict）。"""
+def _parse_required_checks(raw: str | dict | None) -> dict[str, list[str]]:
+    """解析 factory_project.required_checks；缺失/损坏 → 全空默认（新 dict）。
+
+    接受 DB 原值（JSON 串）或 get_project 已解析的 dict（部分更新路径复用）。
+    """
     checks = dict(DEFAULT_REQUIRED_CHECKS)
-    if raw:
+    data = raw
+    if isinstance(raw, (str, bytes)):
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
             data = None
-        if isinstance(data, dict):
-            for key in checks:
-                val = data.get(key)
-                if isinstance(val, list):
-                    checks[key] = [str(x) for x in val]
+    if isinstance(data, dict):
+        for key in checks:
+            val = data.get(key)
+            if isinstance(val, list):
+                checks[key] = [str(x) for x in val]
     return checks
 
 # §6.3 合法迁移集合。PAUSED 额外 +1：可回到 prior_state 记录的现场态。
