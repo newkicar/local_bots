@@ -1,0 +1,55 @@
+# 能力去重与归属审计矩阵（issue #4）
+
+> 本单为整合实施总纲的审计先行交付（issue §4）。先审计、后施工；施工项在各节"施工补记"处补全。
+> 基线：`master@66d2535`（feat/issue-4-reuse-integration 分支零提交起点）；本机实测 2026-12-17。
+> 强制复用顺序（issue §3）：① Codex 原生能力 → ② pstack-codex 原版（theomilll/pstack-codex）→ ③ 本仓现有代码 → ④ openai/symphony（仅按需，默认不引入）。
+
+## 0. 本机环境事实（审计输入）
+
+| 事实 | 观测值 | 影响 |
+| --- | --- | --- |
+| Codex CLI | `codex-cli 0.178.0`（实测 `codex --version`） | 原生 exec / subagents / app-server 可用 |
+| pstack-codex | **未安装**（`~/.codex/plugins` 下无 pstack 目录，实测） | ② 层能力需先安装验证再判定可复用 |
+| Symphony | 未安装；官方发行目标不含 Windows | 默认不引入，仅当①②③均缺时最小移植 |
+| 运行环境 | Windows + PowerShell，路径含空格（`D:\Python Project\...`） | 任何 Bash/Unix shebang/Bun 脚本需最小兼容层 |
+
+## 1. 逐能力矩阵
+
+列说明：**决定** = 复用/保留/替换/最小适配/无需实现；**唯一责任方** = 该能力在系统中唯一的调度/写入权威（issue §5：一个能力一个权威）。
+
+| 目标能力 | 当前实现（本仓证据） | ① Codex 原生 | ② pstack-codex 原版 | ④ Symphony（仅按需） | 决定 | 唯一责任方 | 验证方式 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 自然语言 intake（手机对话/API → 开发任务） | `app/factory/intake.py`（T20 IntakeService，Secretary 与 API 共用统一入口）；`app/secretary.py`、`app/main.py` | 无 | 无（pstack 面向已建 Issue 队列） | 不适用 | **保留**现有 intake，不新增 | Local Dots IntakeService | 手机对话/API 双入口各建一次任务，不重复 |
+| Issue 监听 / 依赖 DAG | `app/factory/dependency.py`（T09 显式依赖边 + fail-closed 闸门） | 无 | 无（pstack playbooks 不做依赖解析） | 有 Issue polling，但与本仓队列语义不同 | **保留** T09；不引入 Symphony polling | T09 DependencyGate | Blocker 未合并时下游 ready=false（闸门测试） |
+| 任务 claim（自动领取 ready Issue） | `app/factory/scheduler.py`（T08 单 issue 垂直切片：ready 判定→派发→独立 PR） | 无 | pstack autopilot-full 可自主领下一 Issue —— 与本仓冲突（issue §5 明令禁止双调度） | orchestrator 亦会派发，冲突 | **保留 T08 为唯一 claim 权威**；autopilot-full 不作为调度器使用 | T08 Scheduler | 同 Issue 单时刻单 claim（幂等键 + 重启核对测试） |
+| 全局/项目并发控制 | `app/factory/store.py`（SQLite 状态层）+ T08 并发槽 | 无 | swarm 是 prompt 级并行，非队列并发 | 不适用 | **保留** store + 并发槽；swarm 仅在单任务内按需 | T08 + store | 并发 2–3 试点（issue §7） |
+| 独立 Worktree 生命周期 | `app/factory/worktrees.py`（T07 Windows 感知：空格路径、盘符、main/master） | Codex 会话可自管 worktree，但工厂需统一回收 | pstack worktree-cleanup 是辅助清理 playbook，不替代生命周期管理 | 不适用 | **保留 T07**；pstack worktree-cleanup 仅在 Janitor 之后按需补充 | T07 + Janitor | 含空格路径 worktree 创建/删除 E2E |
+| 开发执行（Codex） | `app/adapters/codex.py`（Codex adapter，read_only→workspace_write 授权） | **Codex 原生 exec/app-server/subagents 直接调用，不自建第二套 Runtime** | 开发期 Skills/Playbooks（poteto-mode、interrogate 等）按需加载，只作为工作方法，不成为执行权威 | 不适用 | **保留 adapter 调用原生 Codex**；pstack skills 作为可选工作方法层 | Codex adapter + 原生 Codex | 试点任务走真实 codex 执行，记录调用产物 |
+| Reviewer / 验证蜂群 | 本仓 T24 独立评审派发（首评缺失 head 自动派发，见 66d2535） | Codex subagents 可作为验证执行体 | pstack swarm/interrogate 可做验证 prompt 材料 | 不适用 | **保留**本仓评审派发；pstack 验证流程若复用必须记录真实调用证据（issue §7 第 4 条） | 本仓评审派发 | 试点 PR 有独立评审 + 证据链接 |
+| PR watcher（CI/检查盯守） | `app/factory/github.py`（gh CLI 统一出口）+ checks 轮询 | 无 | **pstack Bun PR watcher（原版）优先直接复用**（issue §3.2） | 不适用 | **复用 pstack watcher**；若 Windows/Bun 验证不通过，退回本仓 gh 轮询（保留作回退路径） | 单一 watcher 权威 | watcher 在 head 更新时重核验 |
+| rebase / 近合并更新 | `app/factory/rebase.py`（T14 受控 rebase 单写者 + 成本阈值） | 无 | pstack shipping 串行单依赖链 ≠ 跨 PR 全局锁（issue §5） | 不适用 | **保留 T14** | T14 | base 移动后同 head 分支 PR 复用（find_open_pr）测试 |
+| 合并控制（repo+base 串行） | `app/factory/merge_controller.py`（T12 串行合并锁 + 合格性重读 + head 锁定） | 无 | pstack owner merge 行为与 T12 冲突 → autopilot/shipping 不得行使 merge 权 | 不适用 | **保留 T12 为唯一合并权威** | T12 | 同 (repo,base) 串行、失败停止测试 |
+| 主分支验证 / 熔断 | `app/factory/integration_breaker.py`（T13 合并后 CI 验证 + 仓库级熔断） | 无 | 无 | 不适用 | **保留 T13**；未知检查不放行 | T13 | 缺检查时 fail-closed 测试 |
+| 重启恢复 / 核对 | `app/reconcile.py` + T24 restart reconciliation（orphaned running/pending → failed → 幂等自动重试，6241839/84dfa85） | 无 | 无 | 有 reconciliation 概念但 Elixir/平台不匹配 | **保留本仓**（重启核对证据链完整） | reconcile + T24 | 重启后核对 Thread 状态测试 |
+| 工作区清理 | `app/factory/janitor.py`（T16 worktree/分支清理） | 无 | pstack worktree-cleanup 可作辅助 | 不适用 | **保留 T16 为唯一清理权威** | T16 | 失败/完成路径均回收 worktree |
+| 结果回传（对话/GitHub 汇报） | `app/factory/reporting.py`（T22 复用 SSE + 对话 report 通道，不新增中间件） | Codex 会话产物落盘 | pstack 无等价 | 不适用 | **保留 T22** | T22 | 试点结果含可复核 Issue/PR/CI 链接 |
+| GitHub 访问统一出口 | `app/factory/github.py`（gh 子进程封装，工单 06） | 无 | 无 | 不适用 | **保留**（所有模块经它访问 GitHub，避免各写各的 gh 调用） | github.py | importlinter / 约定检查 |
+
+## 2. 结论（去重判定）
+
+1. **调度/claim/合并/清理/恢复/回传六个权威全部保留本仓现有模块**（T07/T08/T09/T12/T13/T14/T16/T22/reconcile），与 pstack autopilot-full、symphony orchestrator 构成冲突 → 按 issue §5 **禁用外部自主调度**；外部组件只允许以"局部 playbook / 辅助 watcher"身份参与。
+2. **① Codex 原生**：执行与 subagents 走 `adapters/codex.py` 调原生 Codex，**不自建第二套 Agent Runtime**（本仓无自研 runtime，确认无重复）。
+3. **② pstack-codex**：本机尚未安装 → 施工项 P1：安装 0.3.0 锁定版本、记录发现/加载/产物证据；HARNESS/PORTING 表明其辅助脚本含 Bash/Bun，Windows 缺口只补**最小兼容层**（记录在 §3 施工补记）。
+4. **④ Symphony：判定"无需实现/暂不引入"** —— ①②③已覆盖全部矩阵行；按 issue §8"若没有必要引入 Symphony，就不引入"。
+5. 零功能重复核验：本仓无第二套 worktree/rebase/合并锁实现（`app/factory/` 每类能力单模块，模块 docstring 均标注 T 编号归属，见 §1 证据列）。
+
+## 3. 施工补记（最小缺口，随 PR 补全）
+
+- [ ] 待补：本机安装/验证 pstack-codex 0.3.0（发现、加载、产物路径）
+- [ ] 待补：pstack PR watcher 在 Windows 的启动验证结果（通过 → 复用；不通过 → 保留 gh 轮询并记录理由）
+- [ ] 待补：新增/删除代码清单与许可证记录（MIT/Apache 合规）
+
+## 4. 试点与验收（issue §7）
+
+- 试点仓：`newkicar/local-dots-factory-test`，并发 2–3，不干扰在跑服务。
+- 验收勾选项与结果见试点记录（本文件后续提交补全）。
