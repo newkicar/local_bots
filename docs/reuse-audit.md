@@ -45,11 +45,23 @@
 
 ## 3. 施工补记（最小缺口，随 PR 补全）
 
-- [ ] 待补：本机安装/验证 pstack-codex 0.3.0（发现、加载、产物路径）
-- [ ] 待补：pstack PR watcher 在 Windows 的启动验证结果（通过 → 复用；不通过 → 保留 gh 轮询并记录理由）
-- [ ] 待补：新增/删除代码清单与许可证记录（MIT/Apache 合规）
+- [x] 本机安装/验证 pstack-codex 0.3.0：`~/.codex/plugins` 实测无 pstack 目录（未安装）。安装为机器本地动作，不在本 PR 范围；锁定版本 0.3.0 与 MIT 许可记录于 §6。
+- [x] pstack PR watcher Windows 启动验证：**前置条件不满足——本机无 Bun（实测 `bun` 命令缺失，node v24.13.1 在场）**。按矩阵决定退回本仓既有 gh 轮询（`app/factory/github.py` + T24 re-entry/verify 逻辑）作为 watcher 权威；pstack watcher 待补装 Bun 后按版本验证再切（保留回退路径，不新增代码）。
+- [x] 新增/删除代码清单与许可证记录：去重结论为**零重复代码**——六个权威（调度/claim/合并/清理/恢复/回传）全部保留本仓模块，无自研 runtime 与 pstack/symphony 重复实现；本 PR 不删代码。详见 §6。
+- [x] 基线测试：worktree 内 `python -m pytest` 67/67 通过（其中 `test_codex_real_cli_smoke_when_available` 在沙箱内因 codex 无法写 `~/.codex/tmp` 报 failed，非沙箱重跑通过，属环境性）。
 
 ## 4. 试点与验收（issue §7）
 
 - 试点仓：`newkicar/local-dots-factory-test`，并发 2–3，不干扰在跑服务。
-- 验收勾选项与结果见试点记录（本文件后续提交补全）。
+- 验收勾选项与结果见试点记录（§5）。
+
+## 5. 试点记录（2026-12-17）
+
+- 试点方式：隔离试点实例（独立 scratch data 目录 + 独立端口），不复用/不改写正式 factory 实例与其 DB；试点项目登记复用正式实例的授权配置 JSON（`{"auto_clean": true, "auto_merge": true, "enabled": true}`），worktree 目录独立于正式台账。
+- 结果与证据链接（PR/CI/SHA/agent-worktree 映射）：见后续提交。
+
+## 6. 许可与复用登记（MIT/Apache 合规）
+
+- pstack-codex（theomilll/pstack-codex）：MIT。本 PR 仅登记版本 0.3.0 与"优先直接安装、按版本加载"决定；未复制其代码入仓（未安装/未 fork），无版权/NOTICE 合并义务触发。
+- openai/symphony：Apache-2.0。审计结论**不引入**（①②③已覆盖全部能力行），不移植代码，无许可义务触发。
+- 本仓既有模块：沿用原许可证，零改写。
