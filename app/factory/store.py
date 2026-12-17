@@ -41,6 +41,29 @@ import aiosqlite
 DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
                                         "auto_clean": False}
 
+# #2 P0：必需检查集合（显式声明判绿依据；未配置 → 判绿门禁拒绝，不靠猜）
+DEFAULT_REQUIRED_CHECKS: dict[str, list[str]] = {"pre_merge": [], "post_merge": []}
+
+
+def _parse_required_checks(raw: str | dict | None) -> dict[str, list[str]]:
+    """解析 factory_project.required_checks；缺失/损坏 → 全空默认（新 dict）。
+
+    接受 DB 原值（JSON 串）或 get_project 已解析的 dict（部分更新路径复用）。
+    """
+    checks = dict(DEFAULT_REQUIRED_CHECKS)
+    data = raw
+    if isinstance(raw, (str, bytes)):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = None
+    if isinstance(data, dict):
+        for key in checks:
+            val = data.get(key)
+            if isinstance(val, list):
+                checks[key] = [str(x) for x in val]
+    return checks
+
 # §6.3 合法迁移集合。PAUSED 额外 +1：可回到 prior_state 记录的现场态。
 _ISSUE_TRANSITIONS: dict[str, frozenset[str]] = {
     "PLANNING": frozenset({"WAITING_DEPENDENCY", "READY", "BLOCKED", "PAUSED", "CANCELLED"}),
@@ -87,6 +110,7 @@ CREATE TABLE IF NOT EXISTS factory_project(
     worktree_root TEXT NOT NULL,
     base_ref TEXT NOT NULL,
     feature_flags TEXT NOT NULL,
+    required_checks TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -200,6 +224,13 @@ class FactoryStore:
                 await self._db.execute(
                     f"ALTER TABLE factory_request ADD COLUMN {col} TEXT")
                 await self._db.commit()
+        # #2 P0：旧库补齐 factory_project.required_checks 列（幂等）
+        async with self._db.execute("PRAGMA table_info(factory_project)") as cur:
+            proj_cols = {r[1] for r in await cur.fetchall()}
+        if "required_checks" not in proj_cols:
+            await self._db.execute(
+                "ALTER TABLE factory_project ADD COLUMN required_checks TEXT")
+            await self._db.commit()
 
     async def close(self) -> None:
         if self._db is not None:
@@ -223,7 +254,8 @@ class FactoryStore:
     # ---------- 项目与功能开关 ----------
     _PROJECT_COLS = (
         "repo_id", "name", "default_branch", "local_clone_path",
-        "worktree_root", "base_ref", "feature_flags", "created_at", "updated_at",
+        "worktree_root", "base_ref", "feature_flags", "required_checks",
+        "created_at", "updated_at",
     )
 
     async def upsert_project(self, repo_id: str, *, name: str, default_branch: str,
@@ -262,6 +294,7 @@ class FactoryStore:
             return None
         d = dict(zip(self._PROJECT_COLS, row))
         d["feature_flags"] = json.loads(d["feature_flags"] or "{}")
+        d["required_checks"] = _parse_required_checks(d.get("required_checks"))
         return d
 
     async def list_projects(self) -> list[dict[str, Any]]:
@@ -273,6 +306,8 @@ class FactoryStore:
         for row in rows:
             d = dict(zip(self._PROJECT_COLS, row))
             d["feature_flags"] = json.loads(d["feature_flags"] or "{}")
+            d["required_checks"] = _parse_required_checks(
+                d.get("required_checks"))
             out.append(d)
         return out
 
@@ -352,6 +387,38 @@ class FactoryStore:
     async def is_repo_paused(self, repo_id: str) -> bool:
         """暂停标志；未注册仓库返回 False（与 get_feature_flags 一致，不抛异常）。"""
         return bool((await self.get_feature_flags(repo_id)).get("repo_paused"))
+
+    # ---------- #2 P0：必需检查集合（显式声明，判绿门禁依据） ----------
+    async def set_required_checks(self, repo_id: str, *,
+                                  pre_merge: list[str] | None = None,
+                                  post_merge: list[str] | None = None
+                                  ) -> dict[str, list[str]]:
+        """显式声明判绿所需的必需检查集合；None = 保留现值（部分更新）。
+
+        未注册仓库抛 KeyError（与 set_feature_flags 一致）。
+        """
+        p = await self.get_project(repo_id)
+        if p is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        checks = _parse_required_checks(p.get("required_checks"))
+        if pre_merge is not None:
+            checks["pre_merge"] = [str(x) for x in pre_merge]
+        if post_merge is not None:
+            checks["post_merge"] = [str(x) for x in post_merge]
+        await self.db.execute(
+            "UPDATE factory_project SET required_checks=?, updated_at=?"
+            " WHERE repo_id=?", (json.dumps(checks, sort_keys=True), _now(),
+            repo_id),
+        )
+        await self.db.commit()
+        return checks
+
+    async def get_required_checks(self, repo_id: str) -> dict[str, list[str]]:
+        """未注册仓库返回全空默认（与 get_feature_flags 一致，不抛异常）。"""
+        p = await self.get_project(repo_id)
+        if p is None:
+            return dict(DEFAULT_REQUIRED_CHECKS)
+        return p["required_checks"]
 
     # ---------- 请求（幂等键去重） ----------
     _REQUEST_COLS = (

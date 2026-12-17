@@ -17,6 +17,7 @@ import asyncio
 import re
 from typing import Any
 
+from app.factory.checks_gate import evaluate_checks
 from app.factory.github import GhError, GitHubGateway
 from app.factory.rebase import RebaseController
 from app.factory.store import ConcurrentModificationError, IllegalTransition
@@ -60,6 +61,8 @@ class MergeController:
         if proj is None:
             return {"merged": False, "reason": "project-missing"}
         base_ref = proj["base_ref"]
+        # #2 P0：必需检查集合显式声明（pre_merge 组）；未配置 → 拒绝判绿
+        required = set(proj["required_checks"]["pre_merge"])
         # T13 熔断闸门：仓库级熔断激活 → 拒绝新合并（闸门先于合并锁获取）
         if await self._store.is_integration_breaker_active(repo):
             return await self._refuse(issue, "breaker-set")
@@ -72,7 +75,8 @@ class MergeController:
             if issue["state"] != "WAITING_CI":
                 return await self._refuse(
                     issue, f"state-{issue['state'].lower()}")
-            pr_number, head, refused = await self._eligibility(issue, base_ref)
+            pr_number, head, refused = await self._eligibility(
+                issue, base_ref, required)
             if refused is not None:
                 code, detail = refused
                 return await self._refuse(issue, code, detail)
@@ -126,10 +130,13 @@ class MergeController:
 
     # ---------- 合格性重读 ----------
 
-    async def _eligibility(self, issue: dict[str, Any],
-                          base_ref: str) -> tuple[int | None, str | None,
-                                                   tuple[str, str | None] | None]:
-        """按序重读合格性：返回 (pr_number, head, 拒绝码)；拒绝码 None 即全过。"""
+    async def _eligibility(self, issue: dict[str, Any], base_ref: str,
+                           required: set[str]) -> tuple[int | None, str | None,
+                                                    tuple[str, str | None] | None]:
+        """按序重读合格性：返回 (pr_number, head, 拒绝码)；拒绝码 None 即全过。
+
+        required：#2 P0 显式必需检查集合（pre_merge 组）；空集合 → 拒判绿。
+        """
         issue_id = issue["issue_id"]
         pr_number = await self._pr_number(issue_id)
         if pr_number is None:
@@ -142,7 +149,8 @@ class MergeController:
         code, head = self._pr_gate(pr, base_ref)
         if code is not None:
             return pr_number, None, (code, None)
-        code, detail = await self._checks_gate(issue["repo_id"], head)
+        code, detail = await self._checks_gate(
+            issue["repo_id"], head, required)
         if code is not None:
             return pr_number, head, (code, detail)
         code, detail = await self._verdict_gate(issue_id, head)
@@ -169,16 +177,28 @@ class MergeController:
             return "head-missing", None
         return None, head
 
-    async def _checks_gate(self, repo: str,
-                           head: str) -> tuple[str | None, str | None]:
+    async def _checks_gate(self, repo: str, head: str,
+                           required: set[str]) -> tuple[str | None,
+                                                            str | None]:
+        """#2 P0 判绿门禁：必需集合显式、fail-closed、精确 head SHA。
+
+        - 必需集合未配置（空）→ 拒判绿（不靠猜）；
+        - 未知 / 缺失 / 过期（非当前 head 的结论）/ SHA 不匹配 → 拒；
+        - 终态失败（failed 桶）→ checks-failed；
+        - 其余（pending/nonpass/missing/...）→ checks-pending。
+        """
+        if not required:
+            return "checks-unconfigured", f"head={head}"
         try:
             runs = await self._gw.read_checks(repo, head)
         except GhError:
-            return "checks-read-failed", None
-        if not self._checks_green(runs):
-            green = sum(1 for r in runs if r.get("conclusion") == "success")
-            return "checks-not-green", f"runs={len(runs)};green={green}"
-        return None, None
+            return "checks-read-failed", f"head={head}"
+        verdict = evaluate_checks(required, runs, expected_sha=head)
+        if verdict["ok"]:
+            return None, None
+        if any(v == "failed" for v in verdict["problems"].values()):
+            return "checks-failed", verdict["detail"]
+        return "checks-pending", verdict["detail"]
 
     async def _verdict_gate(self, issue_id: str,
                             head: str) -> tuple[str | None, str | None]:
@@ -189,13 +209,6 @@ class MergeController:
             return ("verdict-head-mismatch",
                     f"verdict={verdict_head};current={head}")
         return None, None
-
-    @staticmethod
-    def _checks_green(runs: list[dict]) -> bool:
-        """严格绿：至少一条检查且全部 conclusion=="success"。"""
-        if not runs:
-            return False
-        return all(r.get("conclusion") == "success" for r in runs)
 
     # ---------- 合并执行 ----------
 

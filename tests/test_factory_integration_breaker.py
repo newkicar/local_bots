@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import uuid
 from pathlib import Path
 
@@ -36,6 +35,7 @@ from tests.test_factory_merge_controller import (
     FakeMergeGh,
     _make_mergeable_issue,
     _register_project,
+    _run,
 )
 from tests.test_factory_scheduler import FakeGit
 
@@ -119,7 +119,7 @@ class TestGreenPath:
     async def test_green_ci_done_and_dispatch_continues(self, store, tm, tmp_dir):
         i1, mc = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=201)
         gh = BreakerFakeGh()
-        gh.check_runs_by_ref[MERGED_SHA] = list(GREEN)
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA)]
         breaker = IntegrationBreaker(store, GitHubGateway(runner=gh))
         out = await breaker.verify_base_ci(i1)
         assert out["verified"] is True
@@ -141,7 +141,7 @@ class TestBreakerPath:
     """验收框 2：CI 红 → INTEGRATION_FAILED + 仓库级熔断，新派发停止。"""
 
     async def test_red_ci_breaks_repo_and_stops_dispatch(self, store, tm, tmp_dir):
-        red = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+        red = [_run(MERGED_SHA, "failure")]
         i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=203,
                                            red=red)
         gh = BreakerFakeGh()
@@ -166,7 +166,7 @@ class TestBreakerEvents:
     """验收框 3：熔断事件流水——触发 PR/commit 可查。"""
 
     async def test_breaker_event_history(self, store, tmp_dir):
-        red = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+        red = [_run(MERGED_SHA, "failure")]
         i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=205,
                                            red=red)
         gh = BreakerFakeGh()
@@ -186,7 +186,7 @@ class TestManualRecovery:
     """验收框 4：人工恢复——记事件，工厂继续。"""
 
     async def test_clear_breaker_resumes_factory(self, store, tm, tmp_dir):
-        red = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+        red = [_run(MERGED_SHA, "failure")]
         i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=206,
                                            red=red)
         gh = BreakerFakeGh()
@@ -214,6 +214,50 @@ class TestManualRecovery:
         assert was is False
 
 
+class TestBreakerP0:
+    """#2 P0：post_merge 必需集合显式 + 精确 merge SHA 核验 + fail-closed。"""
+
+    async def test_merge_sha_missing_refused(self, store, tmp_dir):
+        i1 = await _make_mergeable_issue(store, gh_no=220, pr_number=PR_NUM)
+        for st in ("MERGE_READY", "MERGING", "VERIFYING_BASE"):
+            await store.transition_issue(i1, st)
+        gh = BreakerFakeGh()
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA)]
+        out = await IntegrationBreaker(
+            store, GitHubGateway(runner=gh)).verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "merge-sha-missing"}
+        assert (await store.get_issue(i1))["state"] == "VERIFYING_BASE"
+        assert await store.is_integration_breaker_active(REPO) is False
+        evs = await store.events("base_verify_failed", i1)
+        assert len(evs) == 1 and evs[0]["result"] == "merge-sha-missing"
+
+    async def test_post_merge_unconfigured_refused(self, store, tmp_dir):
+        i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=221)
+        await store.set_required_checks(REPO, pre_merge=["ci"], post_merge=[])
+        gh = BreakerFakeGh()
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA)]
+        out = await IntegrationBreaker(
+            store, GitHubGateway(runner=gh)).verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "checks-unconfigured"}
+        assert (await store.get_issue(i1))["state"] == "VERIFYING_BASE"
+        evs = await store.events("base_verify_failed", i1)
+        assert len(evs) == 1
+        assert "required-checks-unconfigured" in evs[0]["result"]
+
+    async def test_stale_success_keeps_pending(self, store, tmp_dir):
+        i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=222)
+        gh = BreakerFakeGh()
+        # 旧 head（HEAD）的结论不产生于 post-merge SHA → sha-mismatch 不采信
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(HEAD)]
+        out = await IntegrationBreaker(
+            store, GitHubGateway(runner=gh)).verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "ci-pending"}
+        assert (await store.get_issue(i1))["state"] == "VERIFYING_BASE"
+        assert await store.is_integration_breaker_active(REPO) is False
+        evs = await store.events("base_verify_pending", i1)
+        assert len(evs) == 1 and "sha-mismatch=ci" in evs[0]["result"]
+
+
 class TestBreakerGuardsMerge:
     """熔断期间 attempt_merge 拒绝新合并（与调度门一致的仓库级闸门）。"""
 
@@ -235,7 +279,7 @@ class TestPendingAndReadFailure:
         i1, _ = await _merged_to_verifying(store, BreakerFakeGh(), gh_no=211)
         gh = BreakerFakeGh()
         gh.check_runs_by_ref[MERGED_SHA] = [
-            {"check_run_id": 9, "conclusion": None, "name": "ci"}]
+            _run(MERGED_SHA, conclusion=None, status="in_progress")]
         out = await IntegrationBreaker(
             store, GitHubGateway(runner=gh)).verify_base_ci(i1)
         assert out == {"verified": False, "reason": "ci-pending"}
@@ -263,12 +307,13 @@ class TestWebFactoryPanel:
         from app.main import create_app
         from app.settings import Settings
 
+        # 本机 tmp 目录偶发 WinError 5 残留锁：每次运行用唯一子目录，不做 rmtree
         base = ROOT / "tests" / "tmp_workspace" / "factory_breaker_api"
-        shutil.rmtree(base, ignore_errors=True)
-        os.makedirs(base / "data")
+        d = base / uuid.uuid4().hex[:8]
+        os.makedirs(d / "data")
         settings = Settings(
-            ld_data_dir=str(base / "data"),
-            ld_workspace_dir=str(base / "workspace"),
+            ld_data_dir=str(d / "data"),
+            ld_workspace_dir=str(d / "workspace"),
             ld_api_token="test-token",
             _env_file=None,
         )
@@ -325,7 +370,7 @@ class TestWebFactoryPanel:
         assert ".factory-row" in css
 
 
-RED = [{"check_run_id": 1, "conclusion": "failure", "name": "ci"}]
+RED = [_run(MERGED_SHA, "failure")]
 
 
 def _scheduler_mc(store, gh, tm, mc):
@@ -342,7 +387,7 @@ class TestSchedulerLiveTrigger:
     async def test_poll_green_dispatches_next(self, store, tm):
         gh = BreakerFakeGh()
         i1, mc = await _merged_to_verifying(store, gh, gh_no=213)
-        gh.check_runs_by_ref[MERGED_SHA] = list(GREEN)
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA)]
         i2 = await _make_ready_issue(store, gh_no=214)
         results = await _scheduler_mc(store, gh, tm, mc).poll()
         assert [r["issue_id"] for r in results if r["dispatched"]] == [i2]
