@@ -732,13 +732,28 @@ def create_app(
         }
 
     @app.get("/api/factory/status", dependencies=[auth])
-    async def factory_status() -> dict[str, Any]:
+    async def factory_status(
+            conversation_id: str | None = None) -> dict[str, Any]:
+        """工厂面板状态；可选 conversation_id 将 issue 统计圈定到该对话。
+
+        仓库行 / 熔断 / feature flag 始终全局；发现类 issue
+        （request_id=None）只出现在不带 conversation_id 的全量视图。
+        """
+        conv_issues: dict[str, list[dict[str, Any]]] = {}
+        if conversation_id is not None:
+            for iss in await factory_store.list_issues_by_conversation(
+                    conversation_id):
+                conv_issues.setdefault(iss["repo_id"], []).append(iss)
         rows = []
         for p in await factory_store.list_projects():
             repo = p["repo_id"]
             flags = p["feature_flags"]
             counts: dict[str, int] = {}
-            for iss in await factory_store.list_issues(repo):
+            if conversation_id is not None:
+                pool = conv_issues.get(repo, [])
+            else:
+                pool = await factory_store.list_issues(repo)
+            for iss in pool:
                 counts[iss["state"]] = counts.get(iss["state"], 0) + 1
             rows.append({
                 "repo_id": repo,
@@ -749,7 +764,8 @@ def create_app(
                 "integration_breaker": bool(flags.get("integration_breaker")),
                 "issue_counts": counts,
             })
-        return {"breaker_active": any(r["integration_breaker"] for r in rows),
+        return {"conversation": conversation_id,
+                "breaker_active": any(r["integration_breaker"] for r in rows),
                 "projects": rows}
 
     @app.post("/api/factory/breaker/clear", dependencies=[auth])
