@@ -632,6 +632,26 @@ class FactoryStore:
             rows = await cur.fetchall()
         return [dict(zip(self._ISSUE_COLS, r)) for r in rows]
 
+    async def list_issues_by_conversation(
+            self, conversation_id: str) -> list[dict[str, Any]]:
+        """指定对话驱动的 request 产出的 issue（JOIN factory_request）。
+
+        发现类 issue（request_id=None 直接登记）不经过 factory_request，
+        内连接天然将其排除：只出现在全量视图（list_issues）。
+        """
+        cols = ", ".join(
+            f"factory_issue.{c}" for c in self._ISSUE_COLS)
+        async with self.db.execute(
+            f"SELECT {cols} FROM factory_issue "
+            "JOIN factory_request "
+            "ON factory_request.request_id = factory_issue.request_id "
+            "WHERE factory_request.conversation_id=? "
+            "ORDER BY factory_issue.gh_issue_number",
+            (conversation_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._ISSUE_COLS, r)) for r in rows]
+
     async def add_dependency(self, repo_id: str, gh_issue_number: int,
                               depends_on: int) -> None:
         """登记显式依赖边（幂等；(repo, issue, depends_on) 唯一）。"""

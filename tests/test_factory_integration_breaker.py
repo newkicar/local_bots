@@ -369,6 +369,55 @@ class TestWebFactoryPanel:
         assert "/api/factory/status" in js
         assert ".factory-row" in css
 
+    def test_factory_status_conversation_filter(self):
+        """factory-conv-filter：issue 统计随 conversation_id 圈定；发现类仅全量视图。"""
+        from app.main import create_app
+        from app.settings import Settings
+
+        # 与 test_factory_status_and_clear_api 同纪律：唯一子目录，不做 rmtree
+        base = ROOT / "tests" / "tmp_workspace" / "factory_conv_filter"
+        d = base / uuid.uuid4().hex[:8]
+        os.makedirs(d / "data")
+        settings = Settings(
+            ld_data_dir=str(d / "data"),
+            ld_workspace_dir=str(d / "workspace"),
+            ld_api_token="test-token",
+            _env_file=None,
+        )
+
+        async def seed() -> None:
+            s = FactoryStore(settings.factory_db_path)
+            await s.init()
+            await _register_project(s, REPO, CLONE, WTS, auto_merge=True)
+            req = await s.create_request(REPO, "batch", conversation_id="c1")
+            await s.register_issue(REPO, req["request_id"], 101)
+            # 发现类 issue：request_id=None 直接登记，只属全量视图
+            await s.register_issue(REPO, None, 202)
+            await s.close()
+
+        asyncio.run(seed())
+        with TestClient(create_app(settings, {"fake": FakeEngine()})) as c:
+            h = {"Authorization": "Bearer test-token"}
+            full = c.get("/api/factory/status", headers=h).json()
+            assert full["conversation"] is None
+            row = next(p for p in full["projects"] if p["repo_id"] == REPO)
+            assert sum(row["issue_counts"].values()) == 2
+
+            scoped = c.get("/api/factory/status?conversation_id=c1",
+                          headers=h).json()
+            assert scoped["conversation"] == "c1"
+            srow = next(p for p in scoped["projects"] if p["repo_id"] == REPO)
+            assert sum(srow["issue_counts"].values()) == 1
+            # 仓库行 / 开关字段保持全局：scoped 与 full 视图须完全一致（除 issue_counts）
+            row_nocounts = {k: v for k, v in row.items() if k != "issue_counts"}
+            srow_nocounts = {k: v for k, v in srow.items() if k != "issue_counts"}
+            assert srow_nocounts == row_nocounts
+
+            empty = c.get("/api/factory/status?conversation_id=nope",
+                         headers=h).json()
+            erow = next(p for p in empty["projects"] if p["repo_id"] == REPO)
+            assert erow["issue_counts"] == {}
+
 
 RED = [_run(MERGED_SHA, "failure")]
 

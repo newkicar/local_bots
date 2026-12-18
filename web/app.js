@@ -758,10 +758,19 @@ H("btn-refresh-results").addEventListener("click", refreshResults);
 
 /* ---------- 工厂面板 ---------- */
 async function refreshFactory() {
+  // 工单 factory-conv-filter：随左侧对话圈定——activeConv 非空时按对话统计 issue
+  const conv = state.activeConv;
+  const q = conv ? "?conversation_id=" + encodeURIComponent(conv) : "";
   let st;
-  try { st = await api("/api/factory/status"); } catch { return; }
+  try { st = await api("/api/factory/status" + q); } catch { return; }
   const box = H("factory-list");
   box.innerHTML = "";
+  if (conv) {
+    const note = document.createElement("div");
+    note.className = "muted";
+    note.textContent = "当前对话范围：仅统计由本对话驱动的 issue（gh 发现类属全局）";
+    box.appendChild(note);
+  }
   const projects = st.projects || [];
   if (!projects.length) { box.innerHTML = '<div class="empty">暂无登记工厂仓库</div>'; return; }
   for (const p of projects) box.appendChild(factoryRow(p));
