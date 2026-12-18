@@ -125,6 +125,12 @@ class FactoryBreakerClear(BaseModel):
     repo_id: str
 
 
+class FactoryRequiredChecks(BaseModel):
+    repo_id: str
+    pre_merge: list[str | dict[str, Any]] | None = None
+    post_merge: list[str | dict[str, Any]] | None = None
+
+
 class FactoryIntakeRequest(BaseModel):
     repo_id: str
     description: str
@@ -767,6 +773,7 @@ def create_app(
                 "auto_merge": bool(flags.get("auto_merge")),
                 "auto_clean": bool(flags.get("auto_clean")),
                 "integration_breaker": bool(flags.get("integration_breaker")),
+                "required_checks": p["required_checks"],
                 "issue_counts": counts,
             })
         return {"conversation": conversation_id,
@@ -786,6 +793,20 @@ def create_app(
                 await factory_store.is_integration_breaker_active(
                     body.repo_id),
         }
+
+    @app.post("/api/factory/required-checks", dependencies=[auth])
+    async def factory_required_checks(
+            body: FactoryRequiredChecks) -> dict[str, Any]:
+        """#7 Part 2：声明/修改判绿必需检查集合（str 或 {name, app_id} 形态）。"""
+        if await factory_store.get_project(body.repo_id) is None:
+            raise HTTPException(status_code=404, detail="project not registered")
+        try:
+            checks = await factory_store.set_required_checks(
+                body.repo_id, pre_merge=body.pre_merge,
+                post_merge=body.post_merge)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"repo_id": body.repo_id, "required_checks": checks}
 
     @app.post("/api/factory/intake", status_code=202, dependencies=[auth])
     async def factory_intake_submit(body: FactoryIntakeRequest) -> dict[str, Any]:

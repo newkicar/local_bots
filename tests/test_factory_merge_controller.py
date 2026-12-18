@@ -27,13 +27,26 @@ HEAD = "abc123"
 HEAD2 = "def456"
 PR_NUM = 42
 PR_NUM2 = 43
+
+# #7 Part 2 来源身份门禁：可信 check run 的来源 app id（GitHub App 维度）。
+CI_APP_ID = 20001
+OTHER_APP_ID = 20002
+
+
 def _run(ref: str, conclusion: str | None = "success", name: str = "ci",
          run_id: int = 1, status: str | None = None,
-         completed: str = "2026-12-16T00:00:00Z") -> dict:
-    """#2 P0 check-run 夹具：须带 head_sha/id（判绿门校验 SHA + 重跑取新）。"""
+         completed: str = "2026-12-16T00:00:00Z",
+         app: int | None = CI_APP_ID) -> dict:
+    """#2 P0 check-run 夹具：须带 head_sha/id（判绿门校验 SHA + 重跑取新）。
+
+    app（#7 Part 2 来源身份）：check run 的 GitHub App id（JSON 的 app.id
+    字段）；None = 该 run 无来源 app 身份（no-app 反向用例）。
+    """
     r: dict = {"id": run_id, "check_run_id": run_id, "name": name,
                "conclusion": conclusion, "head_sha": ref,
                "completed_at": completed}
+    if app is not None:
+        r["app"] = {"id": app}
     if status is not None:
         r["status"] = status
     return r
@@ -163,8 +176,12 @@ async def _register_project(store, repo, clone, wts, auto_merge=False):
         repo, name="factory-test-repo", default_branch="main",
         local_clone_path=clone, worktree_root=wts, base_ref="main")
     await store.set_feature_flags(repo, enabled=True, auto_merge=auto_merge)
-    # #2 P0：判绿必需检查集合显式声明（未配置则 fail-closed 拒判绿）
-    await store.set_required_checks(repo, pre_merge=["ci"], post_merge=["ci"])
+    # #2 P0：判绿必需检查集合显式声明（未配置则 fail-closed 拒判绿）；
+    # #7 Part 2：条目携带可信来源 app 身份（str 条目 = 未声明 → 拒判绿）
+    await store.set_required_checks(
+        repo,
+        pre_merge=[{"name": "ci", "app_id": CI_APP_ID}],
+        post_merge=[{"name": "ci", "app_id": CI_APP_ID}])
 
 
 async def _advance_to_waiting_ci(store, issue_id):
@@ -686,3 +703,136 @@ class TestT23bMaybeRebase:
         evs = [e for e in await store.events("issue", i)
                if (e["idem_key"] or "").startswith("rebase-prep:")]
         assert evs == []
+
+
+class TestChecksGateAppId:
+    """#7 Part 2 来源身份门禁：wrong-app / no-app / str 条目 fail-closed。"""
+
+    async def test_wrong_app_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=301, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [_run(HEAD, app=OTHER_APP_ID)]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res == {"merged": False, "reason": "checks-pending"}
+        assert gh.merge_calls == []
+        assert (await store.get_issue(i))["state"] == "WAITING_CI"
+        evs = await store.events("merge_refused", i)
+        assert any("wrong-app=ci" in (e["result"] or "") for e in evs)
+
+    async def test_no_app_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=302, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [_run(HEAD, app=None)]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["reason"] == "checks-pending"
+        evs = await store.events("merge_refused", i)
+        assert any("no-app=ci" in (e["result"] or "") for e in evs)
+
+    async def test_str_entry_unconfigured_refused(self, store):
+        i = await _make_mergeable_issue(store, gh_no=303, pr_number=PR_NUM)
+        # str 条目 = 来源身份未声明 → 即使 run 带正确 app 也拒
+        await store.set_required_checks(REPO, pre_merge=["ci"],
+                                        post_merge=["ci"])
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = [_run(HEAD)]
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res["reason"] == "checks-pending"
+        evs = await store.events("merge_refused", i)
+        assert any("app-unconfigured=ci" in (e["result"] or "")
+                   for e in evs)
+
+
+class TestLeaseRestart:
+    """#7 Part 2 合并租约持久化（跨重启）：DB 租约保持 (repo, base) 串行。"""
+
+    async def test_db_lease_refuses_new_attempt(self, store):
+        i = await _make_mergeable_issue(store, gh_no=304, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        await store.acquire_lease(f"merge:{REPO}:main", "factory", 3600)
+        res = await _controller(store, gh).attempt_merge(i)
+        assert res == {"merged": False,
+                       "reason": "prior-base-in-progress"}
+        assert gh.merge_calls == []
+        evs = await store.events("merge_refused", i)
+        assert any(e["result"] ==
+                   "prior-base-in-progress;lease-holder=factory"
+                   for e in evs)
+
+    async def test_lease_scoped_per_repo_base(self, store):
+        # REPO 上的租约不影响 REPO2 的合并
+        i2 = await _make_mergeable_issue(
+            store, gh_no=305, pr_number=PR_NUM2,
+            head_sha=HEAD2, review_head=HEAD2, repo=REPO2)
+        await store.set_feature_flags(REPO2, auto_merge=True)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM2] = {"head": {"sha": HEAD2}}
+        gh.check_runs_by_ref[HEAD2] = [_run(HEAD2)]
+        await store.acquire_lease(f"merge:{REPO}:main", "factory", 3600)
+        res = await _controller(store, gh).attempt_merge(i2)
+        assert res["merged"] is True
+        assert (await store.get_issue(i2))["state"] == "VERIFYING_BASE"
+        assert await store.lease_holder(f"merge:{REPO2}:main") == "factory"
+        assert await store.lease_holder(f"merge:{REPO}:main") == "factory"
+
+    async def test_lease_per_repo_base_reverse(self, store):
+        # REPO2 上的租约不挡 REPO；REPO 合并后两把租约并存
+        i1 = await _make_mergeable_issue(store, gh_no=306, pr_number=PR_NUM)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        await store.acquire_lease(f"merge:{REPO2}:main", "factory", 3600)
+        res = await _controller(store, gh).attempt_merge(i1)
+        assert res["merged"] is True
+        assert await store.lease_holder(f"merge:{REPO2}:main") == "factory"
+        assert await store.lease_holder(f"merge:{REPO}:main") == "factory"
+
+    async def test_restart_blocks_second_issue_via_db_lease(self, store):
+        i1 = await _make_mergeable_issue(store, gh_no=307,
+                                         pr_number=PR_NUM)
+        i2 = await _make_mergeable_issue(store, gh_no=308,
+                                         pr_number=PR_NUM2)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.prs[PR_NUM2] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        mc_a = _controller(store, gh)
+        assert (await mc_a.attempt_merge(i1))["merged"] is True
+        # 重启模拟：新控制器内存层为空，DB 租约仍挡同 (repo, base)
+        mc_b = _controller(store, gh)
+        res2 = await mc_b.attempt_merge(i2)
+        assert res2 == {"merged": False,
+                        "reason": "prior-base-in-progress"}
+        assert await store.lease_holder(f"merge:{REPO}:main") == "factory"
+        evs = await store.events("merge_refused", i2)
+        assert any(e["result"] ==
+                   "prior-base-in-progress;lease-holder=factory"
+                   for e in evs)
+
+    async def test_release_after_verify_across_instances(self, store):
+        i1 = await _make_mergeable_issue(store, gh_no=308,
+                                         pr_number=PR_NUM)
+        i2 = await _make_mergeable_issue(store, gh_no=309,
+                                         pr_number=PR_NUM2)
+        gh = FakeMergeGh()
+        gh.prs[PR_NUM] = {"head": {"sha": HEAD}}
+        gh.prs[PR_NUM2] = {"head": {"sha": HEAD}}
+        gh.check_runs = list(GREEN)
+        await store.set_feature_flags(REPO, auto_merge=True)
+        mc_a = _controller(store, gh)
+        assert (await mc_a.attempt_merge(i1))["merged"] is True
+        mc_b = _controller(store, gh)
+        assert (await mc_b.attempt_merge(i2))["reason"] == \
+            "prior-base-in-progress"
+        # 新实例可释放 DB 租约（内存 discard 无命中 + DB 释放成功）
+        assert await mc_b.release_after_verify(i1) is True
+        assert await store.lease_holder(f"merge:{REPO}:main") is None
+        res = await mc_b.attempt_merge(i2)
+        assert res["merged"] is True
+        assert (await store.get_issue(i2))["state"] == "VERIFYING_BASE"

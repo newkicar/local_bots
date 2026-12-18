@@ -38,14 +38,20 @@ from typing import Any
 
 import aiosqlite
 
+from app.factory.checks_gate import _coerce_app_id
+
 DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
                                  "auto_clean": False, "issue_discovery": True}
 
 # #2 P0：必需检查集合（显式声明判绿依据；未配置 → 判绿门禁拒绝，不靠猜）
-DEFAULT_REQUIRED_CHECKS: dict[str, list[str]] = {"pre_merge": [], "post_merge": []}
+DEFAULT_REQUIRED_CHECKS: dict[str, list[str | dict[str, Any]]] = (
+    {"pre_merge": [], "post_merge": []}
+)
 
 
-def _parse_required_checks(raw: str | dict | None) -> dict[str, list[str]]:
+def _parse_required_checks(
+    raw: str | dict | None,
+) -> dict[str, list[str | dict[str, Any]]]:
     """解析 factory_project.required_checks；缺失/损坏 → 全空默认（新 dict）。
 
     接受 DB 原值（JSON 串）或 get_project 已解析的 dict（部分更新路径复用）。
@@ -61,8 +67,56 @@ def _parse_required_checks(raw: str | dict | None) -> dict[str, list[str]]:
         for key in checks:
             val = data.get(key)
             if isinstance(val, list):
-                checks[key] = [str(x) for x in val]
+                checks[key] = [_normalize_required_entry(x) for x in val]
     return checks
+
+
+def _normalize_required_entry(entry: Any) -> str | dict[str, Any]:
+    """读路径归一（fail-soft，永不抛）：str 原样；dict 归一为 {name, app_id}。
+
+    #7 Part 2：旧 JSON 可能含纯 str 条目或 {"name", "app_id"} dict 条目；
+    读路径统一归一为两种形态，app_id 归一为 int 或 None（不可表示 →
+    None，fail-closed，不猜）。
+    """
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        name = entry.get("name")
+        return {
+            "name": name if isinstance(name, str) else "",
+            "app_id": _coerce_app_id(entry.get("app_id")),
+        }
+    return str(entry)
+
+
+def _validate_required_entry(entry: Any) -> str | dict[str, Any]:
+    """写路径校验必需检查条目；非法条目抛 ValueError（不落库）。
+
+    - str：须非空，原样返回（旧式形态）；
+    - dict：name 须非空 str；app_id 可缺省/None（存为
+      {"name": ..., "app_id": None} = 来源身份未声明，fail-closed），
+      否则须可归一为 int（bool/float/非数字串拒收）；
+    - 其他类型 → ValueError。
+    """
+    if isinstance(entry, str):
+        if not entry:
+            raise ValueError("required-check entry name must be non-empty")
+        return entry
+    if isinstance(entry, dict):
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("required-check entry needs a non-empty 'name'")
+        if "app_id" not in entry or entry.get("app_id") is None:
+            return {"name": name, "app_id": None}
+        app_id = _coerce_app_id(entry.get("app_id"))
+        if app_id is None:
+            raise ValueError(
+                f"required-check '{name}': app_id not representable: "
+                f"{entry.get('app_id')!r}")
+        return {"name": name, "app_id": app_id}
+    raise ValueError(
+        f"required-check entry must be str or dict, got {type(entry).__name__}")
+
 
 # §6.3 合法迁移集合。PAUSED 额外 +1：可回到 prior_state 记录的现场态。
 _ISSUE_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -393,21 +447,23 @@ class FactoryStore:
 
     # ---------- #2 P0：必需检查集合（显式声明，判绿门禁依据） ----------
     async def set_required_checks(self, repo_id: str, *,
-                                  pre_merge: list[str] | None = None,
-                                  post_merge: list[str] | None = None
-                                  ) -> dict[str, list[str]]:
+                                  pre_merge: list[str | dict[str, Any]] | None = None,
+                                  post_merge: list[str | dict[str, Any]] | None = None
+                                  ) -> dict[str, list[str | dict[str, Any]]]:
         """显式声明判绿所需的必需检查集合；None = 保留现值（部分更新）。
 
         未注册仓库抛 KeyError（与 set_feature_flags 一致）。
+        条目可为 str（旧式）或 {"name", "app_id"} dict（#7 Part 2 来源身份）；
+        非法条目抛 ValueError（校验先行，不落库）。
         """
         p = await self.get_project(repo_id)
         if p is None:
             raise KeyError(f"project not registered: {repo_id}")
         checks = _parse_required_checks(p.get("required_checks"))
         if pre_merge is not None:
-            checks["pre_merge"] = [str(x) for x in pre_merge]
+            checks["pre_merge"] = [_validate_required_entry(x) for x in pre_merge]
         if post_merge is not None:
-            checks["post_merge"] = [str(x) for x in post_merge]
+            checks["post_merge"] = [_validate_required_entry(x) for x in post_merge]
         await self.db.execute(
             "UPDATE factory_project SET required_checks=?, updated_at=?"
             " WHERE repo_id=?", (json.dumps(checks, sort_keys=True), _now(),
@@ -416,7 +472,9 @@ class FactoryStore:
         await self.db.commit()
         return checks
 
-    async def get_required_checks(self, repo_id: str) -> dict[str, list[str]]:
+    async def get_required_checks(
+        self, repo_id: str,
+    ) -> dict[str, list[str | dict[str, Any]]]:
         """未注册仓库返回全空默认（与 get_feature_flags 一致，不抛异常）。"""
         p = await self.get_project(repo_id)
         if p is None:

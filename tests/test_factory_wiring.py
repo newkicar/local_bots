@@ -275,3 +275,42 @@ def test_factory_components_constructed_before_app():
     assert isinstance(app.state.factory_worktrees, WorktreeManager)
     assert isinstance(app.state.factory_merge_controller, MergeController)
     assert isinstance(app.state.factory_stop, asyncio.Event)
+
+
+def test_required_checks_api_endpoints():
+    """#7 Part 2：required-checks 端点 404/422/200 + status 暴露配置。"""
+    settings = _settings("t19_required_checks",
+                         ld_factory_scheduler_enabled=False,
+                         ld_factory_janitor_enabled=False)
+    _seed(settings, "PLANNING")
+    app = create_app(settings, engines={"codex": FakeEngine()})
+    h = {"Authorization": "Bearer test-token"}
+    with TestClient(app) as c:
+        r = c.post("/api/factory/required-checks",
+                   json={"repo_id": "other/repo",
+                         "pre_merge": ["ci"]},
+                   headers=h)
+        assert r.status_code == 404
+        r = c.post("/api/factory/required-checks",
+                   json={"repo_id": REPO,
+                         "pre_merge": [{"name": "ci",
+                                        "app_id": True}]},
+                   headers=h)
+        assert r.status_code == 422
+        assert "app_id" in r.json()["detail"]
+        r = c.post("/api/factory/required-checks",
+                   json={"repo_id": REPO,
+                         "pre_merge": [{"name": "ci", "app_id": 43}],
+                         "post_merge": ["ci"]},
+                   headers=h)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["repo_id"] == REPO
+        assert body["required_checks"]["pre_merge"] == \
+            [{"name": "ci", "app_id": 43}]
+        assert body["required_checks"]["post_merge"] == ["ci"]
+        s = c.get("/api/factory/status", headers=h).json()
+        row = next(p for p in s["projects"] if p["repo_id"] == REPO)
+        assert row["required_checks"] == {
+            "pre_merge": [{"name": "ci", "app_id": 43}],
+            "post_merge": ["ci"]}
