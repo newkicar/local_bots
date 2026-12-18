@@ -13,10 +13,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
@@ -53,6 +55,15 @@ class FakeGh:
         self.pr_fail: bool = False
         self.pr_head_sha: str | None = None
         self.open_prs: list[dict] = []
+        # #7 Part 1 PR 身份复读门禁：复读字段注入（head/base 默认取最近
+        # create/find 的身份，正向用例不受影响；覆盖即触发对应阻塞）
+        self.pr_state: str = "open"
+        self.pr_head_ref: str | None = None
+        self.pr_head_repo: str | None = None
+        self.pr_base_ref: str | None = None
+        self.pr_read_fail: bool = False
+        self.last_head: str | None = None
+        self.last_base: str = "main"
 
     async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult:
         a = tuple(args)
@@ -64,6 +75,10 @@ class FakeGh:
         if a[0] == "api":
             return await self._api(a)
         if a[0] == "pr" and a[1] == "create":
+            if "--head" in a:
+                self.last_head = a[a.index("--head") + 1]
+            if "--base" in a:
+                self.last_base = a[a.index("--base") + 1]
             if self.pr_fail:
                 return GhResult(False, 1, "", "gh: PR creation failed (simulated)")
             if self.pr_results:
@@ -84,14 +99,34 @@ class FakeGh:
                  "pull_request": {"url": "https://api.github.com/x/y/pulls/6"}},
             ], ensure_ascii=False), "")
         if any("pulls?" in x for x in a):
+            m = re.search(
+                r"pulls\?head=([^&]*)", next(x for x in a if "pulls?" in x))
+            if m:
+                self.last_head = unquote(m.group(1))
             return GhResult(True, 0, json.dumps(self.open_prs), "")
         if any("pulls/" in x for x in a):
+            if self.pr_read_fail:
+                return GhResult(False, 1, "", "gh: API error (simulated)")
             if self.pr_head_sha is None:
                 return GhResult(False, 1, "", "gh: Not Found (HTTP 404)")
-            num = next(str(x).split("pulls/", 1)[1] for x in a if "pulls/" in x)
+            path = next(x for x in a if "pulls/" in x)
+            # repos/<owner>/<repo>/pulls/<num>：仓库全名取 /pulls/ 之前
+            # （#7 Part 1 身份复读门禁依赖此值）
+            repo_name = path[len("repos/"):].rsplit("/pulls/", 1)[0]
+            num = int(path.rsplit("/", 1)[1])
+            head_ref = (self.pr_head_ref if self.pr_head_ref is not None
+                        else self.last_head)
+            head_repo = (self.pr_head_repo if self.pr_head_repo is not None
+                         else repo_name)
+            base_ref = (self.pr_base_ref if self.pr_base_ref is not None
+                        else self.last_base)
             return GhResult(True, 0, json.dumps({
-                "number": int(num), "state": "open",
-                "head": {"sha": self.pr_head_sha}}), "")
+                "number": num,
+                "state": self.pr_state,
+                "head": {"sha": self.pr_head_sha, "ref": head_ref,
+                         "repo": {"full_name": head_repo}},
+                "base": {"ref": base_ref,
+                         "repo": {"full_name": repo_name}}}), "")
         return GhResult(True, 0, "{}", "")
 
 # ============================================================
@@ -303,6 +338,7 @@ class TestReadyFullChain:
 
         gh = FakeGh()
         gh.pr_results = [{"url": "https://github.com/x/y/pull/99", "number": 99}]
+        gh.pr_head_sha = REVIEWER_SHA  # #7：身份复读门禁全过 → 自动派发评审
         gw = GitHubGateway(runner=gh)
         git = FakeGit({
             "worktree list": [GitResult(True, 0, "", "")],
@@ -330,7 +366,8 @@ class TestReadyFullChain:
         await tm2.transition_task(task_id, "running")
         await tm2.transition_task(task_id, "completed")
         got = await store.get_issue(issue_id)
-        assert got["state"] == "PR_OPEN"
+        # #7：身份复读全过 → pr_open + 评审派发 → REVIEWING
+        assert got["state"] == "REVIEWING"
 
         pr_calls = [c for c in gh.calls if c[0] == "pr" and c[1] == "create"]
         assert len(pr_calls) == 1
@@ -773,6 +810,8 @@ def _gh_prs(count: int) -> FakeGh:
         {"url": f"https://github.com/x/y/pull/{3000 + i}", "number": 3000 + i}
         for i in range(count)
     ]
+    # #7 Part 1：正向链需通过 PR 身份复读门禁（head.sha 可读）
+    gh.pr_head_sha = REVIEWER_SHA
     return gh
 
 
@@ -812,7 +851,8 @@ class TestT10RollingConcurrency:
             assert await tm2.transition_task(task1, "running")
             assert await tm2.transition_task(task1, "completed")
             # task1 completed → on_task_state → poll 自动补位
-            assert (await store.get_issue(i1))["state"] == "PR_OPEN"
+            # #7：身份复读全过 → pr_open + 评审派发 → REVIEWING
+            assert (await store.get_issue(i1))["state"] == "REVIEWING"
             assert (await store.get_issue(i2))["state"] == "DEVELOPING"
             assert (await store.get_issue(i3))["state"] == "DEVELOPING"
         finally:
@@ -921,6 +961,9 @@ class TestT10RollingConcurrency:
         await tm2.open()
         try:
             gh = _gh_prs(4)
+            gh.pr_head_sha = None  # #7：门禁复读 404 → BLOCKED（fail-closed）
+            # 若复读放行，派发的评审任务会被 FakeEngine 执行且 verdict 无效，
+            # 触发 T23b stale 重评链使 eng.executed 不确定；故意钉死 404
             gw = GitHubGateway(runner=gh)
             git = FakeGit()
             wtm = WorktreeManager(store, git)
@@ -960,8 +1003,8 @@ class TestT10RollingConcurrency:
                 # 工厂侧额度独立性由 test_rolling_limit_two_and_backfill 覆盖
                 # （inflight_count 只数工厂 issue，与 Dispatcher 任务池独立）。
                 assert len(eng.executed) == 10
-                assert (await store.get_issue(i1))["state"] == "PR_OPEN"
-                assert (await store.get_issue(i2))["state"] == "PR_OPEN"
+                assert (await store.get_issue(i1))["state"] == "BLOCKED"
+                assert (await store.get_issue(i2))["state"] == "BLOCKED"
                 pr_creates = [c for c in gh.calls
                               if len(c) > 1 and c[0] == "pr" and c[1] == "create"]
                 assert len(pr_creates) == 2
@@ -1001,7 +1044,7 @@ class TestT10RollingConcurrency:
             task1 = res[0]["task_id"]
             assert await tm2.transition_task(task1, "running")
             assert await tm2.transition_task(task1, "completed")
-            assert (await store.get_issue(i1))["state"] == "PR_OPEN"
+            assert (await store.get_issue(i1))["state"] == "REVIEWING"
             assert (await store.get_issue(i2))["state"] == "DEVELOPING"
             assert (await store.get_issue(i3))["state"] == "READY"
         finally:
@@ -1494,11 +1537,11 @@ class TestT11FailClosed:
         finally:
             await tm2.close()
 
-    async def test_head_unreadable_review_not_dispatched(self, store, tm, catalog, tmp_dir):
+    async def test_pr_head_unreadable_gate_blocks(self, store, tm, catalog, tmp_dir):
         i106 = await _make_ready_issue(store, gh_no=106)
         gh = FakeGh()
         gh.pr_results = [{"url": "https://github.com/x/y/pull/508", "number": 508}]
-        gh.pr_head_sha = None  # PR head 始终不可读
+        gh.pr_head_sha = None  # PR 复读 404（head 始终不可读）
         gw = GitHubGateway(runner=gh)
         git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
                        "worktree add": [GitResult(True, 0, "", "")],
@@ -1524,10 +1567,11 @@ class TestT11FailClosed:
             assert await tm2.transition_task(dev_task, "running")
             assert await tm2.transition_task(dev_task, "completed")
             got = await store.get_issue(i106)
-            assert got["state"] == "PR_OPEN", (
-                f"head 不可读时评审不派发，issue 应留 PR_OPEN，实际 {got['state']}")
+            assert got["state"] == "BLOCKED", (
+                f"PR 复读 404 应被门禁阻塞，实际 {got['state']}")
+            assert len(await store.events("pr_identity_rejected", i106)) == 1
+            assert len(await store.events("pr_open", i106)) == 0
             assert sched._review_tasks.get(dev_task) is None
-            assert len(await store.events("review_unboundable", i106)) == 1
         finally:
             await tm2.close()
 
@@ -2245,3 +2289,124 @@ class TestIssueDiscovery:
         got = await store.set_feature_flags(REPO, issue_discovery=False)
         assert got["issue_discovery"] is False
         assert (await store.get_feature_flags(REPO))["issue_discovery"] is False
+class TestPrIdentityGate:
+    """#7 Part 1：PR 身份复读门禁——6 项全过才 pr_open + 派发，否则阻塞。"""
+
+    async def _drive(self, store, tm, catalog, tmp_dir, *, gh_no,
+                     db_suffix, **gh_overrides):
+        i = await _make_ready_issue(store, gh_no=gh_no)
+        gh = FakeGh()
+        gh.pr_results = [{"url": f"https://github.com/{REPO}/pull/{900 + gh_no}",
+                          "number": 900 + gh_no}]
+        gh.pr_head_sha = REVIEWER_SHA
+        for attr, val in gh_overrides.items():
+            setattr(gh, attr, val)
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / f"{db_suffix}.db", notify=_notify)
+        await tm2.open()
+        sched = _scheduler(store, gw, wtm, tm2, git)
+        holder["sched"] = sched
+        await ensure_reviewer_identity(catalog)
+        r = await sched.dispatch(i)
+        dev = r["task_id"]
+        assert await tm2.transition_task(dev, "running")
+        assert await tm2.transition_task(dev, "completed")
+        return i, gh, sched, dev, tm2
+
+    async def _assert_blocked(self, store, sched, i, dev, *, fragment):
+        got = await store.get_issue(i)
+        assert got["state"] == "BLOCKED", f"实际 {got['state']}"
+        evs = await store.events("pr_identity_rejected", i)
+        assert len(evs) == 1 and fragment in evs[0]["result"]
+        assert await store.events("pr_open", i) == []
+        assert sched._review_tasks.get(dev) is None
+
+    async def test_read_failure_blocks(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=71, db_suffix="i7a",
+            pr_read_fail=True)
+        try:
+            await self._assert_blocked(store, sched, i, dev, fragment="复读失败")
+        finally:
+            await tm2.close()
+
+    async def test_pr_closed_blocks(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=72, db_suffix="i7b",
+            pr_state="closed")
+        try:
+            await self._assert_blocked(store, sched, i, dev,
+                                      fragment="state=closed")
+        finally:
+            await tm2.close()
+
+    async def test_head_ref_mismatch_blocks(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=73, db_suffix="i7c",
+            pr_head_ref="evil/ref")
+        try:
+            await self._assert_blocked(store, sched, i, dev,
+                                       fragment="head.ref")
+        finally:
+            await tm2.close()
+
+    async def test_fork_head_blocks(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=74, db_suffix="i7d",
+            pr_head_repo="someone/fork")
+        try:
+            await self._assert_blocked(store, sched, i, dev, fragment="fork")
+        finally:
+            await tm2.close()
+
+    async def test_base_ref_mismatch_blocks(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=75, db_suffix="i7e",
+            pr_base_ref="develop")
+        try:
+            await self._assert_blocked(store, sched, i, dev,
+                                       fragment="base.ref")
+        finally:
+            await tm2.close()
+
+    async def test_empty_head_sha_blocks(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=76, db_suffix="i7f",
+            pr_head_sha="")   # 空字符串（非 None——None 是 404 用例）
+        try:
+            await self._assert_blocked(store, sched, i, dev,
+                                       fragment="head.sha")
+        finally:
+            await tm2.close()
+
+    async def test_pr_gone_404_blocks(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=77, db_suffix="i7h",
+            pr_head_sha=None)
+        try:
+            await self._assert_blocked(store, sched, i, dev, fragment="404")
+        finally:
+            await tm2.close()
+
+    async def test_all_pass_pr_open_and_dispatch(self, store, tm, catalog, tmp_dir):
+        i, _gh, sched, dev, tm2 = await self._drive(
+            store, tm, catalog, tmp_dir, gh_no=70, db_suffix="i7g")
+        try:
+            got = await store.get_issue(i)
+            assert got["state"] == "REVIEWING", f"实际 {got['state']}"
+            assert len(await store.events("pr_open", i)) == 1
+            assert await store.events("pr_identity_rejected", i) == []
+            assert sched._review_tasks.get(dev) is not None
+        finally:
+            await tm2.close()
