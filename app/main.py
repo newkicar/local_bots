@@ -736,8 +736,10 @@ def create_app(
             conversation_id: str | None = None) -> dict[str, Any]:
         """工厂面板状态；可选 conversation_id 将 issue 统计圈定到该对话。
 
-        仓库行 / 熔断 / feature flag 始终全局；发现类 issue
-        （request_id=None）只出现在不带 conversation_id 的全量视图。
+        带 conversation_id 的对话视图只返回该对话名下至少 1 个 issue
+        的项目（breaker_active 随可见行聚合）；仓库 / 熔断 / feature flag
+        字段本身仍是全局值；发现类 issue（request_id=None）只出现在不带
+        conversation_id 的全量视图，全量视图统计口径不变。
         """
         conv_issues: dict[str, list[dict[str, Any]]] = {}
         if conversation_id is not None:
@@ -750,7 +752,10 @@ def create_app(
             flags = p["feature_flags"]
             counts: dict[str, int] = {}
             if conversation_id is not None:
-                pool = conv_issues.get(repo, [])
+                pool = conv_issues.get(repo)
+                if pool is None:
+                    # 对话视图：只保留该对话名下至少 1 个 issue 的项目
+                    continue
             else:
                 pool = await factory_store.list_issues(repo)
             for iss in pool:

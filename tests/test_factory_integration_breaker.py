@@ -31,6 +31,7 @@ from tests.test_factory_merge_controller import (
     HEAD,
     PR_NUM,
     REPO,
+    REPO2,
     WTS,
     FakeMergeGh,
     _make_mergeable_issue,
@@ -413,11 +414,62 @@ class TestWebFactoryPanel:
             srow_nocounts = {k: v for k, v in srow.items() if k != "issue_counts"}
             assert srow_nocounts == row_nocounts
 
+            # #10：该对话名下无登记 issue -> 对话视图项目列表为空，
+            #       不再为未被对话动过的仓库占行
             empty = c.get("/api/factory/status?conversation_id=nope",
                          headers=h).json()
-            erow = next(p for p in empty["projects"] if p["repo_id"] == REPO)
-            assert erow["issue_counts"] == {}
+            assert empty["projects"] == []
 
+
+    def test_factory_status_conversation_hides_projects_without_issues(self):
+        """#10：对话视图只返回该对话名下至少 1 个 issue 的项目。
+
+        对话 c1 在项目 A（REPO）名下有 1 个 issue、项目 B（REPO2）
+        名下 0 个 -> 带 c1 的响应 projects 仅含 A；不带参数的全量
+        响应 projects 含 A、B 且统计为全量。
+        """
+        from app.main import create_app
+        from app.settings import Settings
+
+        # 同纪律：唯一子目录，不做 rmtree
+        base = ROOT / "tests" / "tmp_workspace" / "factory_conv_hide"
+        d = base / uuid.uuid4().hex[:8]
+        os.makedirs(d / "data")
+        settings = Settings(
+            ld_data_dir=str(d / "data"),
+            ld_workspace_dir=str(d / "workspace"),
+            ld_api_token="test-token",
+            _env_file=None,
+        )
+
+        async def seed() -> None:
+            s = FactoryStore(settings.factory_db_path)
+            await s.init()
+            # 项目 A：对话 c1 名下 1 个 issue + 1 个发现类（只属全量视图）
+            await _register_project(s, REPO, CLONE, WTS, auto_merge=True)
+            req = await s.create_request(REPO, "batch", conversation_id="c1")
+            await s.register_issue(REPO, req["request_id"], 301)
+            await s.register_issue(REPO, None, 302)
+            # 项目 B：0 个 issue
+            await _register_project(s, REPO2, CLONE, WTS, auto_merge=False)
+            await s.close()
+
+        asyncio.run(seed())
+        with TestClient(create_app(settings, {"fake": FakeEngine()})) as c:
+            h = {"Authorization": "Bearer test-token"}
+            scoped = c.get("/api/factory/status?conversation_id=c1",
+                          headers=h).json()
+            assert scoped["conversation"] == "c1"
+            assert [p["repo_id"] for p in scoped["projects"]] == [REPO]
+            assert sum(scoped["projects"][0]["issue_counts"].values()) == 1
+
+            full = c.get("/api/factory/status", headers=h).json()
+            assert full["conversation"] is None
+            assert {p["repo_id"] for p in full["projects"]} == {REPO, REPO2}
+            arow = next(p for p in full["projects"] if p["repo_id"] == REPO)
+            assert sum(arow["issue_counts"].values()) == 2
+            brow = next(p for p in full["projects"] if p["repo_id"] == REPO2)
+            assert brow["issue_counts"] == {}
 
 RED = [_run(MERGED_SHA, "failure")]
 
