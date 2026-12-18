@@ -39,7 +39,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
-                                        "auto_clean": False}
+                                 "auto_clean": False, "issue_discovery": True}
 
 # #2 P0：必需检查集合（显式声明判绿依据；未配置 → 判绿门禁拒绝，不靠猜）
 DEFAULT_REQUIRED_CHECKS: dict[str, list[str]] = {"pre_merge": [], "post_merge": []}
@@ -322,7 +322,8 @@ class FactoryStore:
 
     async def set_feature_flags(self, repo_id: str, *, enabled: bool | None = None,
                                 auto_merge: bool | None = None,
-                                auto_clean: bool | None = None) -> dict[str, Any]:
+                                auto_clean: bool | None = None,
+                                issue_discovery: bool | None = None) -> dict[str, Any]:
         p = await self.get_project(repo_id)
         if p is None:
             raise KeyError(f"project not registered: {repo_id}")
@@ -334,6 +335,8 @@ class FactoryStore:
             flags["auto_merge"] = auto_merge
         if auto_clean is not None:
             flags["auto_clean"] = auto_clean
+        if issue_discovery is not None:
+            flags["issue_discovery"] = issue_discovery
         await self.db.execute(
             "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
             (json.dumps(flags, sort_keys=True), _now(), repo_id),

@@ -495,6 +495,9 @@ class FactoryScheduler:
         async with self._poll_lock:
             # T13 修复：锁内先复核在飞 VERIFYING_BASE（live trigger），再派发
             await self._verify_bases_locked()
+            # 远端 issue 发现：把该仓库尚未入台账的 open issue 登记为 PLANNING；
+            # 后续晋级交给下方 _promote_planning_locked 既有逻辑
+            await self._discover_remote_issues()
             # T23：规划晋级——PLANNING/WAITING_DEPENDENCY issue 过依赖闸门
             # 晋级 READY/WAITING_DEPENDENCY；闸门未接或校验失败 fail-closed
             # （仅记账事件，不做状态迁移）
@@ -517,6 +520,47 @@ class FactoryScheduler:
                     if not r["dispatched"] and "rolling limit" in r.get("reason", ""):
                         break
             return results
+
+    # ---------- remote issue discovery (PLANNING) ----------
+
+    async def _discover_remote_issues(self) -> None:
+        """Register remote open issues missing from the local ledger.
+
+        Lock-internal; switch: repo-level flag issue_discovery (default True,
+        off-able per repo).  gh api failure only warns, does not break poll;
+        dedup via register_issue (repo, gh_no) uniqueness; first registration
+        writes the None->PLANNING event (same idem key not rewritten); the
+        same-poll promotion is handed to _promote_planning_locked.
+        """
+        for project in await self._store.list_projects():
+            repo_id = project["repo_id"]
+            if not await self._store.is_factory_enabled(repo_id):
+                continue
+            if await self._store.is_repo_paused(repo_id):
+                continue
+            flags = await self._store.get_feature_flags(repo_id)
+            if not flags.get("issue_discovery", True):
+                continue
+            try:
+                open_issues = await self._gateway.list_open_issues(repo_id, 100)
+            except GhError as e:
+                logger.warning(
+                    "remote issue discovery failed (skip round) %s: %s",
+                    repo_id, e)
+                continue
+            known = {i["gh_issue_number"]
+                     for i in await self._store.list_issues(repo_id)}
+            for item in open_issues:
+                gh_no = item.get("number")
+                if not isinstance(gh_no, int) or gh_no in known:
+                    continue
+                await self._store.register_issue(
+                    repo_id, None, gh_no,
+                    idem_key=f"issue-discover:{repo_id}:{gh_no}")
+                logger.info(
+                    "remote issue registered to ledger %s#%s",
+                    repo_id, gh_no)
+
 
     # ---------- T23：规划晋级（PLANNING → 闸门判定 → READY） ----------
 

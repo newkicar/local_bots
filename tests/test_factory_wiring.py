@@ -83,7 +83,7 @@ def _seed(settings: Settings, state: str, *, gh_no: int = 1,
                                        default_branch="main",
                                        local_clone_path=CLONE,
                                        worktree_root=WTS, base_ref="main")
-            await store.set_feature_flags(REPO, enabled=True)
+            await store.set_feature_flags(REPO, enabled=True, issue_discovery=False)
             issue = await store.register_issue(REPO, None, gh_no)
             iid = issue["issue_id"]
             # register_issue 落库即 PLANNING；入 DEVELOPING 须走
