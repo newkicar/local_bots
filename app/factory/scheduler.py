@@ -29,6 +29,7 @@ from typing import Any
 from app.factory.dependency import DependencyError
 from app.factory.github import GhError, GitHubGateway, redact_secrets
 from app.factory.integration_breaker import IntegrationBreaker
+from app.factory.pr_verify import verify_pr_identity
 from app.factory.store import (
     ConcurrentModificationError,
     FactoryStore,
@@ -661,6 +662,36 @@ class FactoryScheduler:
 
     # ---------- 收尾（一 issue 一 PR） ----------
 
+    async def _verify_pr_identity(
+        self, issue_id: str, task_id: str, repo: str, branch: str,
+        base_ref: str, pr: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """#7 Part 1：find/create_pr 后复读 6 项身份；全过返回 None。
+
+        任一失败（含复读 GhError/404）fail-closed：issue 转 BLOCKED、记
+        pr_identity_rejected 阻塞事件（写明原因）并返回失败结果；不写
+        pr_open、不派发 reviewer、不进 CI/合并。
+        """
+        try:
+            reread = await self._gateway.read_pr(repo, pr["number"])
+        except GhError as exc:
+            identity_reasons = [f"PR 复读失败: {redact_secrets(str(exc))[-120:]}"]
+        else:
+            identity_reasons = verify_pr_identity(
+                reread, repo=repo, head_ref=branch, base_ref=base_ref)
+        if identity_reasons:
+            identity_tail = redact_secrets(";".join(identity_reasons))[-120:]
+            await self._store.transition_issue(
+                issue_id, "BLOCKED",
+                idem_key=f"pr-identity:{issue_id}:{task_id}")
+            await self._store.append_event(
+                "pr_identity_rejected", issue_id, "PR_OPEN", "BLOCKED",
+                idem_key=f"pr-identity:{issue_id}:{task_id}",
+                result=identity_tail)
+            return {"finished": False, "issue_id": issue_id, "task_id": task_id,
+                    "reason": f"PR 身份复读失败: {identity_tail}"}
+        return None
+
     async def finish_dev_task(self, issue_id: str, task_id: str) -> dict[str, Any]:
         """DEVELOPING 的 issue：push 分支 + 开 PR；非 DEVELOPING 零副作用 no-op。
 
@@ -721,6 +752,14 @@ class FactoryScheduler:
             pr_tail = redact_secrets(str(exc))[-120:]
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                     "reason": f"PR 失败: {pr_tail}"}
+        # #7 Part 1：PR 身份复读门禁——find/create 后复读 6 项身份（仓库归属、
+        # state=open、head.ref=factory/issue-N、拒 fork、base.ref=项目 base_ref、
+        # head.sha 非空），全过才写 pr_open 事件并派发 reviewer；任一失败
+        # fail-closed：记 pr_identity_rejected 阻塞事件，不派发、不进 CI/合并
+        rejected = await self._verify_pr_identity(
+            issue_id, task_id, repo, branch, proj["base_ref"], pr)
+        if rejected is not None:
+            return rejected
         await self._store.append_event(
             "pr_open", issue_id, "PR_OPEN", "PR_OPEN",
             idem_key=f"pr-opened:{issue_id}:{task_id}",
