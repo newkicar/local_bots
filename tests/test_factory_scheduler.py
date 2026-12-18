@@ -45,8 +45,9 @@ WTS = r"C:\clones\test\wts"
 class FakeGh:
     """Records argv; dispatches by shape; check_runs / pr queues assignable."""
 
-    def __init__(self):
+    def __init__(self, *, issues_fail: bool = False):
         self.calls: list[tuple] = []
+        self.issues_fail = issues_fail
         self.check_runs: list[dict] = []
         self.pr_results: list[dict] = []
         self.pr_fail: bool = False
@@ -75,6 +76,8 @@ class FakeGh:
         if any("check-runs" in x for x in a):
             return GhResult(True, 0, json.dumps({"check_runs": self.check_runs}), "")
         if any("issues?state=open" in x for x in a):
+            if self.issues_fail:
+                return GhResult(False, 1, "", "gh: API error (simulated)")
             return GhResult(True, 0, json.dumps([
                 {"number": 5, "title": "既有缺陷：旧问题", "state": "open"},
                 {"number": 6, "title": "PR 混入", "state": "open",
@@ -169,7 +172,7 @@ async def _make_ready_issue(store: FactoryStore, gh_no: int = 1) -> str:
     await store.upsert_project(REPO, name="test-repo", default_branch="main",
                                local_clone_path=CLONE, worktree_root=WTS,
                                base_ref="main")
-    await store.set_feature_flags(REPO, enabled=True)
+    await store.set_feature_flags(REPO, enabled=True, issue_discovery=False)
     issue = await store.register_issue(REPO, None, gh_no)
     await store.transition_issue(issue["issue_id"], "READY")
     return issue["issue_id"]
@@ -180,7 +183,7 @@ async def _make_nonready_issue(store: FactoryStore, state: str = "PLANNING",
     await store.upsert_project(REPO, name="test-repo", default_branch="main",
                                local_clone_path=CLONE, worktree_root=WTS,
                                base_ref="main")
-    await store.set_feature_flags(REPO, enabled=True)
+    await store.set_feature_flags(REPO, enabled=True, issue_discovery=False)
     issue = await store.register_issue(REPO, None, gh_no)
     if state != "PLANNING":
         await store.transition_issue(issue["issue_id"], state)
@@ -190,7 +193,7 @@ async def _make_flag_off_issue(store: FactoryStore, gh_no: int = 10) -> str:
     await store.upsert_project(REPO, name="test-repo", default_branch="main",
                                local_clone_path=CLONE, worktree_root=WTS,
                                base_ref="main")
-    await store.set_feature_flags(REPO, enabled=False)
+    await store.set_feature_flags(REPO, enabled=False, issue_discovery=False)
     issue = await store.register_issue(REPO, None, gh_no)
     await store.transition_issue(issue["issue_id"], "READY")
     return issue["issue_id"]
@@ -2158,3 +2161,87 @@ class TestT24ReentryCycle:
                 f"task-failed:{i}:T-cycle2"]
         finally:
             await tm2.close()
+
+
+
+# ============================================================
+# T25: remote issue discovery (poll discovers remote open issues)
+# ============================================================
+
+
+class TestIssueDiscovery:
+    """poll() finds remote open issues missing from the ledger, registers PLANNING."""
+
+    async def _sched(self, store, tm, gh=None, gate=None):
+        gh = gh or FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        kw = {"dependency_check": gate} if gate is not None else {}
+        return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw), gh
+
+    async def _seed_project(self, store, *, enabled=True, discover=None):
+        await store.upsert_project(REPO, name="test-repo", default_branch="main",
+                                   local_clone_path=CLONE, worktree_root=WTS,
+                                   base_ref="main")
+        kw = {"enabled": enabled}
+        if discover is not None:
+            kw["issue_discovery"] = discover
+        await store.set_feature_flags(REPO, **kw)
+
+    async def test_discovered_issue_registered_planning(self, store, tm, catalog, tmp_dir):
+        """issue_discovery default on: remote #5 not in ledger -> poll registers it PLANNING."""
+        await self._seed_project(store)
+        sched, _ = await self._sched(store, tm)
+        await sched.poll()
+        rows = await store.list_issues(REPO, state="PLANNING")
+        assert [r["gh_issue_number"] for r in rows] == [5]
+        evs = await store.events("issue", rows[0]["issue_id"])
+        assert len(evs) == 1
+        assert evs[0]["from_state"] is None and evs[0]["to_state"] == "PLANNING"
+
+    async def test_known_remote_issue_not_reregistered(self, store, tm, catalog, tmp_dir):
+        """Remote #5 already in ledger (normal path): poll dedupes, events stay at 1."""
+        await self._seed_project(store)
+        i = await store.register_issue(REPO, None, 5)
+        sched, _ = await self._sched(store, tm)
+        await sched.poll()
+        assert len(await store.list_issues(REPO)) == 1
+        assert len(await store.events("issue", i["issue_id"])) == 1
+
+    async def test_gh_api_failure_no_crash_no_register(self, store, tm, catalog, tmp_dir):
+        """gh api failure: poll survives, nothing registered."""
+        await self._seed_project(store)
+        sched, _ = await self._sched(store, tm, gh=FakeGh(issues_fail=True))
+        await sched.poll()
+        assert await store.list_issues(REPO) == []
+
+    async def test_discovery_flag_off_not_registered(self, store, tm, catalog, tmp_dir):
+        """issue_discovery=False: remote issues are not registered."""
+        await self._seed_project(store, discover=False)
+        sched, _ = await self._sched(store, tm)
+        await sched.poll()
+        assert await store.list_issues(REPO) == []
+
+    async def test_discovered_issue_promotes_ready_with_gate(self, store, tm, catalog, tmp_dir):
+        """Gate wired: discovered #5 promotes PLANNING -> READY in the same poll."""
+        await self._seed_project(store)
+        gh = FakeGh()
+        gh.check_runs = [{"check_run_id": 1, "conclusion": "failure", "name": "lint"}]
+        sched, _ = await self._sched(store, tm, gh=gh,
+                                     gate=DependencyGate(store).unresolved)
+        res = await sched.poll()
+        rows = await store.list_issues(REPO)
+        assert [r["gh_issue_number"] for r in rows] == [5]
+        assert rows[0]["state"] == "READY"
+        # base CI red keeps dispatch out of the door (no task created)
+        assert res and all(not r["dispatched"] for r in res)
+
+    async def test_flag_default_and_override(self, store):
+        """Default flags carry issue_discovery=True; set_feature_flags overrides."""
+        await self._seed_project(store)
+        flags = await store.get_feature_flags(REPO)
+        assert flags["issue_discovery"] is True
+        got = await store.set_feature_flags(REPO, issue_discovery=False)
+        assert got["issue_discovery"] is False
+        assert (await store.get_feature_flags(REPO))["issue_discovery"] is False
