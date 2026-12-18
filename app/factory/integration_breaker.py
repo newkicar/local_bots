@@ -18,14 +18,15 @@
 - 同名检查与重跑取最新一条并校验其 SHA；未知 / 缺失 / 过期 / 错 SHA
   一律不采信。
 - 仅 "failed" 桶（failure/cancelled/timed_out）触发熔断；pending /
-  nonpass / sha-mismatch / missing / unknown → base_verify_pending。
+  nonpass / sha-mismatch / missing / unknown / wrong-app / no-app /
+  app-unconfigured → base_verify_pending（不判绿也不熔断）。
 """
 from __future__ import annotations
 
 import re
 from typing import Any
 
-from app.factory.checks_gate import evaluate_checks
+from app.factory.checks_gate import evaluate_checks, required_app_map
 from app.factory.github import GhError, GitHubGateway
 
 #: T12 merged 事件 result 格式："sha=<sha>;pr=<n>"
@@ -70,7 +71,9 @@ class IntegrationBreaker:
                 result="merge-sha-missing")
             return {"verified": False, "reason": "merge-sha-missing"}
         check_ref = sha
-        required = set(proj["required_checks"]["post_merge"])
+        entries = proj["required_checks"]["post_merge"]
+        app_map = required_app_map(entries)
+        required = set(app_map)
         if not required:
             # #2 P0 fail-closed：post_merge 必需集合未配置 → 拒判绿
             await self._store.append_event(
@@ -87,7 +90,8 @@ class IntegrationBreaker:
                 idem_key=f"base-verify-failed:{issue_id}:{check_ref}",
                 result=f"gh check-runs read failed for {check_ref}")
             return {"verified": False, "reason": "read-failed"}
-        verdict = evaluate_checks(required, runs, expected_sha=check_ref)
+        verdict = evaluate_checks(
+            required, runs, expected_sha=check_ref, app_ids=app_map)
         if any(v == "failed" for v in verdict["problems"].values()):
             return await self._integration_failed(
                 issue_id, repo, check_ref, pr, verdict)

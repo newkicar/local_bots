@@ -315,3 +315,81 @@ async def test_human_transition_idempotent_replay(store):
                                        idem_key="ht:403")
     assert got["state"] == "VERIFYING_BASE"
     assert len(await store.events("human_transition", i["issue_id"])) == 1
+
+# #7 Part 2：必需检查条目形态（str 旧式 / dict 携带来源 app id）
+REQUIRED_ENTRIES = [
+    "ci",
+    {"name": "build", "app_id": 43},
+    {"name": "lint", "app_id": "44"},
+    {"name": "doc"},
+]
+REQUIRED_NORMALIZED = [
+    "ci",
+    {"name": "build", "app_id": 43},
+    {"name": "lint", "app_id": 44},
+    {"name": "doc", "app_id": None},
+]
+
+
+async def _ensure_project(store):
+    """store fixture 未注册项目；required-checks 按项目落库（与
+    set_feature_flags 一致，未注册抛 KeyError）。"""
+    await store.upsert_project(
+        REPO, name="factory-test-repo", default_branch="main",
+        local_clone_path=r"C:\clones\test",
+        worktree_root=r"C:\clones\test\wts", base_ref="main")
+
+
+async def test_required_checks_roundtrip(store):
+    await _ensure_project(store)
+    got = await store.set_required_checks(
+        REPO, pre_merge=REQUIRED_ENTRIES,
+        post_merge=[{"name": "ci", "app_id": None}])
+    assert got["pre_merge"] == REQUIRED_NORMALIZED
+    assert got["post_merge"] == [{"name": "ci", "app_id": None}]
+    assert await store.get_required_checks(REPO) == {
+        "pre_merge": REQUIRED_NORMALIZED,
+        "post_merge": [{"name": "ci", "app_id": None}]}
+
+
+async def test_required_checks_invalid_entries_rejected(store):
+    await _ensure_project(store)
+    await store.set_required_checks(REPO, pre_merge=REQUIRED_ENTRIES,
+                                    post_merge=[{"name": "ci"}])
+    bad = [
+        "",
+        {"name": ""},
+        {"name": 7},
+        {"app_id": 1},
+        {"name": "ci", "app_id": True},
+        {"name": "ci", "app_id": 4.5},
+        {"name": "ci", "app_id": "abc"},
+        42,
+        ["nested"],
+    ]
+    for entry in bad:
+        with pytest.raises(ValueError):
+            await store.set_required_checks(REPO, pre_merge=[entry])
+        # 校验先行、一条非法整次拒绝：原值保留
+        assert (await store.get_required_checks(REPO))["pre_merge"] == \
+            REQUIRED_NORMALIZED
+
+
+async def test_required_checks_survive_reopen(store):
+    await _ensure_project(store)
+    await store.set_required_checks(REPO, pre_merge=REQUIRED_ENTRIES,
+                                    post_merge=[])
+    s2 = FactoryStore(BASE / "factory.db")
+    try:
+        await s2.init()
+        assert await s2.get_required_checks(REPO) == {
+            "pre_merge": REQUIRED_NORMALIZED, "post_merge": []}
+    finally:
+        await s2.close()
+
+
+async def test_required_checks_unregistered_repo(store):
+    with pytest.raises(KeyError):
+        await store.set_required_checks("other/repo", pre_merge=["ci"])
+    assert await store.get_required_checks("other/repo") == {
+        "pre_merge": [], "post_merge": []}

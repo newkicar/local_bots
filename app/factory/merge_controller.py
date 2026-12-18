@@ -10,6 +10,9 @@
 - auto_merge 默认关闭：合格性全过仅迁 MERGE_READY 并留事件，人工合并；
   auto_merge 开启才发起合并（MERGING → VERIFYING_BASE / BLOCKED）。
 - T13 熔断闸门：仓库级熔断（integration_breaker）激活时拒绝新合并。
+- #7 Part 2：合并占用租约持久化（factory_lease 表）：重启后内存层
+  清空，(repo, base) 串行合并约束仍由 DB 租约保持；判绿门禁可选
+  按检查来源 app 身份校验（str 条目 = 未配置，fail-closed）。
 """
 from __future__ import annotations
 
@@ -17,13 +20,25 @@ import asyncio
 import re
 from typing import Any
 
-from app.factory.checks_gate import evaluate_checks
+from app.factory.checks_gate import evaluate_checks, required_app_map
 from app.factory.github import GhError, GitHubGateway
 from app.factory.rebase import RebaseController
 from app.factory.store import ConcurrentModificationError, IllegalTransition
 
 _HEAD_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
 _PR_NUM_RE = re.compile(r"number=(\d+)")
+
+
+# #7 Part 2：合并占用租约（跨重启）：单实例部署由本进程独占持租；
+# 重启后内存层清空，DB 租约仍保持 (repo, base) 串行合并；
+# TTL 兜底防租约卡死（超期可被抢占）。
+LEASE_HOLDER = "factory"
+LEASE_TTL_S = 86400.0
+
+
+def _lease_resource(repo: str, base_ref: str) -> str:
+    """租约资源键：merge:<repo>:<base_ref>（每个目标分支一把租约）。"""
+    return f"merge:{repo}:{base_ref}"
 
 
 class MergeController:
@@ -62,13 +77,24 @@ class MergeController:
             return {"merged": False, "reason": "project-missing"}
         base_ref = proj["base_ref"]
         # #2 P0：必需检查集合显式声明（pre_merge 组）；未配置 → 拒绝判绿
-        required = set(proj["required_checks"]["pre_merge"])
+        # #7 Part 2：条目可携带来源 app id；str 条目 → 未配置，fail-closed
+        entries = proj["required_checks"]["pre_merge"]
+        app_map = required_app_map(entries)
+        required = set(app_map)
         # T13 熔断闸门：仓库级熔断激活 → 拒绝新合并（闸门先于合并锁获取）
         if await self._store.is_integration_breaker_active(repo):
             return await self._refuse(issue, "breaker-set")
         async with self._lock_for(repo, base_ref):
             if (repo, base_ref) in self._held:
                 return await self._refuse(issue, "prior-base-in-progress")
+            # #7 Part 2：租约层（跨重启）：重启后内存层空，DB 持久租约
+            # 仍保持 (repo, base) 串行——仅持租者可释放。
+            holder = await self._store.lease_holder(
+                _lease_resource(repo, base_ref))
+            if holder is not None:
+                return await self._refuse(
+                    issue, "prior-base-in-progress",
+                    detail=f"lease-holder={holder}")
             for other in await self._store.list_issues(repo, state="MERGING"):
                 if other["issue_id"] != issue_id:
                     return await self._refuse(issue, "prior-merge-in-progress")
@@ -76,7 +102,7 @@ class MergeController:
                 return await self._refuse(
                     issue, f"state-{issue['state'].lower()}")
             pr_number, head, refused = await self._eligibility(
-                issue, base_ref, required)
+                issue, base_ref, required, app_ids=app_map)
             if refused is not None:
                 code, detail = refused
                 return await self._refuse(issue, code, detail)
@@ -94,7 +120,11 @@ class MergeController:
         key = (issue["repo_id"], proj["base_ref"])
         was = key in self._held
         self._held.discard(key)
-        return was
+        # #7 Part 2：DB 租约一并释放（跨重启）；内存层曾持有或
+        # DB 层释放成功即视为已释放。
+        released = await self._store.release_lease(
+            _lease_resource(*key), LEASE_HOLDER)
+        return was or released
 
     async def maybe_rebase(self, issue_id: str) -> dict[str, Any]:
         """T23b：合并前 rebase 预探测——base 领先 1..max_cost 提交才 rebase。
@@ -131,11 +161,15 @@ class MergeController:
     # ---------- 合格性重读 ----------
 
     async def _eligibility(self, issue: dict[str, Any], base_ref: str,
-                           required: set[str]) -> tuple[int | None, str | None,
-                                                    tuple[str, str | None] | None]:
+                           required: set[str],
+                           app_ids: dict[str, int | None] | None = None
+                           ) -> tuple[int | None, str | None,
+                                      tuple[str, str | None] | None]:
         """按序重读合格性：返回 (pr_number, head, 拒绝码)；拒绝码 None 即全过。
 
         required：#2 P0 显式必需检查集合（pre_merge 组）；空集合 → 拒判绿。
+        app_ids：#7 Part 2 期望来源身份映射（必需名 → 期望 app id）；
+        未配置/不匹配均落 pending 桶（fail-closed，不判绿也不熔断）。
         """
         issue_id = issue["issue_id"]
         pr_number = await self._pr_number(issue_id)
@@ -150,7 +184,7 @@ class MergeController:
         if code is not None:
             return pr_number, None, (code, None)
         code, detail = await self._checks_gate(
-            issue["repo_id"], head, required)
+            issue["repo_id"], head, required, app_ids=app_ids)
         if code is not None:
             return pr_number, head, (code, detail)
         code, detail = await self._verdict_gate(issue_id, head)
@@ -178,14 +212,17 @@ class MergeController:
         return None, head
 
     async def _checks_gate(self, repo: str, head: str,
-                           required: set[str]) -> tuple[str | None,
-                                                            str | None]:
+                           required: set[str],
+                           app_ids: dict[str, int | None] | None = None
+                           ) -> tuple[str | None, str | None]:
         """#2 P0 判绿门禁：必需集合显式、fail-closed、精确 head SHA。
 
         - 必需集合未配置（空）→ 拒判绿（不靠猜）；
         - 未知 / 缺失 / 过期（非当前 head 的结论）/ SHA 不匹配 → 拒；
         - 终态失败（failed 桶）→ checks-failed；
         - 其余（pending/nonpass/missing/...）→ checks-pending。
+        - app_ids 给定时按来源 app 身份校验（#7 Part 2）：wrong-app / no-app /
+          app-unconfigured 均落 checks-pending（不判绿、不熔断）。
         """
         if not required:
             return "checks-unconfigured", f"head={head}"
@@ -193,7 +230,8 @@ class MergeController:
             runs = await self._gw.read_checks(repo, head)
         except GhError:
             return "checks-read-failed", f"head={head}"
-        verdict = evaluate_checks(required, runs, expected_sha=head)
+        verdict = evaluate_checks(required, runs, expected_sha=head,
+                                  app_ids=app_ids)
         if verdict["ok"]:
             return None, None
         if any(v == "failed" for v in verdict["problems"].values()):
@@ -318,6 +356,10 @@ class MergeController:
             idem_key=f"merged:{issue_id}:{head}",
             result=f"sha={merged_sha};pr={pr_number}")
         self._held.add((repo, base_ref))
+        # #7 Part 2：占用租约持久化（跨重启）：confirmed 合并才持租，
+        # 直到 release_after_verify 释放；uncertain/failed 路径不持租。
+        await self._store.acquire_lease(
+            _lease_resource(repo, base_ref), LEASE_HOLDER, LEASE_TTL_S)
         return {"merged": True, "head_sha": head,
                 "merge_commit_sha": merged_sha}
 

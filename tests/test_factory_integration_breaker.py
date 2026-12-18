@@ -26,9 +26,11 @@ from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
 from tests.fakes import FakeEngine
 from tests.test_factory_merge_controller import (
+    CI_APP_ID,
     CLONE,
     GREEN,
     HEAD,
+    OTHER_APP_ID,
     PR_NUM,
     REPO,
     REPO2,
@@ -521,3 +523,68 @@ class TestSchedulerLiveTrigger:
         assert "actor=web" in evs[0]["result"]
         assert await ib.clear_breaker(REPO) is False
         assert len(await store.events("integration_breaker_cleared", REPO)) == 1
+
+
+class TestBreakerAppGate:
+    """#7 Part 2 合并后来源身份门禁：pending 桶（wrong-app/no-app/
+    app-unconfigured）→ ci-pending + 租约保持；红/绿照常释放租约。"""
+
+    async def test_wrong_app_pending_keeps_lease(self, store):
+        gh = BreakerFakeGh()
+        i1, mc = await _merged_to_verifying(store, gh, gh_no=311)
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA,
+                                                 app=OTHER_APP_ID)]
+        ib = IntegrationBreaker(store, GitHubGateway(runner=gh), mc)
+        out = await ib.verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "ci-pending"}
+        assert (await store.get_issue(i1))["state"] == "VERIFYING_BASE"
+        assert await store.is_integration_breaker_active(REPO) is False
+        evs = await store.events("base_verify_pending", i1)
+        assert len(evs) == 1 and "wrong-app=ci" in evs[0]["result"]
+        # 未判绿不释放租约：(repo, base) 串行约束保持
+        assert await store.lease_holder(f"merge:{REPO}:main") == "factory"
+
+    async def test_str_entry_unconfigured_pending_keeps_lease(self, store):
+        gh = BreakerFakeGh()
+        i1, mc = await _merged_to_verifying(store, gh, gh_no=312)
+        await store.set_required_checks(
+            REPO, pre_merge=[{"name": "ci", "app_id": CI_APP_ID}],
+            post_merge=["ci"])
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA)]
+        ib = IntegrationBreaker(store, GitHubGateway(runner=gh), mc)
+        out = await ib.verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "ci-pending"}
+        evs = await store.events("base_verify_pending", i1)
+        assert len(evs) == 1 and "app-unconfigured=ci" in evs[0]["result"]
+        assert await store.lease_holder(f"merge:{REPO}:main") == "factory"
+
+    async def test_no_app_pending_keeps_lease(self, store):
+        gh = BreakerFakeGh()
+        i1, mc = await _merged_to_verifying(store, gh, gh_no=313)
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA, app=None)]
+        ib = IntegrationBreaker(store, GitHubGateway(runner=gh), mc)
+        out = await ib.verify_base_ci(i1)
+        assert out["reason"] == "ci-pending"
+        evs = await store.events("base_verify_pending", i1)
+        assert len(evs) == 1 and "no-app=ci" in evs[0]["result"]
+        assert await store.lease_holder(f"merge:{REPO}:main") == "factory"
+
+    async def test_green_releases_lease(self, store):
+        gh = BreakerFakeGh()
+        i1, mc = await _merged_to_verifying(store, gh, gh_no=314)
+        gh.check_runs_by_ref[MERGED_SHA] = [_run(MERGED_SHA)]
+        ib = IntegrationBreaker(store, GitHubGateway(runner=gh), mc)
+        out = await ib.verify_base_ci(i1)
+        assert out == {"verified": True}
+        assert (await store.get_issue(i1))["state"] == "DONE"
+        assert await store.lease_holder(f"merge:{REPO}:main") is None
+
+    async def test_red_breaker_releases_lease(self, store):
+        gh = BreakerFakeGh()
+        i1, mc = await _merged_to_verifying(store, gh, gh_no=315, red=RED)
+        ib = IntegrationBreaker(store, GitHubGateway(runner=gh), mc)
+        out = await ib.verify_base_ci(i1)
+        assert out == {"verified": False, "reason": "integration-failed"}
+        assert (await store.get_issue(i1))["state"] == "INTEGRATION_FAILED"
+        assert await store.is_integration_breaker_active(REPO) is True
+        assert await store.lease_holder(f"merge:{REPO}:main") is None

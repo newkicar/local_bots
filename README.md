@@ -210,6 +210,20 @@ powershell -File scripts\cloudflare_tunnel.ps1 run
 - 清理器（janitor）默认只列清单，不删东西。
   打开自动清理后，也要 9 项安全条件全过才删。
 
+### 质量门禁（最小质量配置）
+
+- 判绿（允许合并 / 主分支验证）按仓库的"必需检查"配置执行；
+  未配置 = fail-closed，拒绝判绿。
+- 配置用 `POST /api/factory/required-checks`：
+  - 字符串条目（如 `"ci"`）= 未声明可信来源，该检查项永久拒判（fail-closed）；
+  - 字典条目 `{"name": "ci", "app_id": 43}` 声明可信 CI 应用来源，
+    只认携带该 app id 的 check-run；来源不符或缺失都拒。
+  - 校验失败（如非法 app_id）整次拒绝，原配置不变。
+- `GET /api/factory/status` 查生效配置（每个项目行的 `required_checks`）。
+- 合并租约已持久化：键为 repo + base 分支，服务重启后串行约束仍然生效。
+- **单实例运行约束**：租约持有者写死为 "factory"，多个服务实例会互抢租约，
+  本版本只支持单实例运行。
+
 ### 验收状态（2026-12-17）
 
 完整闭环在真实仓库 newkicar/truly-jarvis 跑通：
