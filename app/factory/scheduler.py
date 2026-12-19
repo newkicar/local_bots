@@ -30,6 +30,11 @@ from app.factory.dependency import DependencyError
 from app.factory.github import GhError, GitHubGateway, redact_secrets
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.pr_verify import verify_pr_identity
+from app.factory.retry_snapshot import (
+    build_worktree_snapshot,
+    render_retry_instruction,
+    snapshot_status,
+)
 from app.factory.store import (
     ConcurrentModificationError,
     FactoryStore,
@@ -41,7 +46,7 @@ from app.factory.worktrees import (
     WorktreeError,
     WorktreeManager,
 )
-from app.task_manager import TaskManager, _now
+from app.task_manager import InvalidTransition, TaskManager, _now
 
 logger = logging.getLogger(__name__)
 
@@ -273,6 +278,11 @@ def compute_sandbox_root(clone_path: str, worktree_root: str) -> str:
     if head.endswith(":"):
         return head + ntpath.sep + ntpath.sep.join(rest)
     return ntpath.sep + ntpath.sep.join(common)
+
+
+def _prev_error_tail(task: dict[str, Any], limit: int = 200) -> str:
+    """#18：上一 run 错误尾部（failed task 的 error 字段，脱敏）。"""
+    return redact_secrets(str(task.get("error") or "")).strip()[-limit:]
 
 
 class SchedulerError(RuntimeError):
@@ -1264,9 +1274,29 @@ class FactoryScheduler:
                     return task
         return None
 
+    async def _retry_pr_state(self, issue_id: str, repo: str) -> str:
+        """#18：重试快照 PR 状态（none/open/merged/unknown）；读失败 fail-soft。"""
+        pr_number = await self._pr_number(issue_id)
+        if pr_number is None:
+            return "none"
+        try:
+            pr = await self._gateway.read_pr(repo, pr_number)
+        except GhError as exc:
+            logger.warning("重试快照 PR 读取失败（fail-soft）: %s",
+                           redact_secrets(str(exc)))
+            return "unknown"
+        if pr is None:
+            return "unknown"
+        return "merged" if pr.get("merged") else str(pr.get("state") or "unknown")
+
     async def _retry_dev_task(self, row: dict[str, Any],
                               task: dict[str, Any]) -> str:
-        """自动重试：新建开发任务（复用既有 worktree 路径），记 task_retry 事件。"""
+        """自动重试：复用既有 worktree，记 task_retry 事件。
+
+        #18：重试前生成只读 worktree 进度快照并按「接着做」框架注入指令；
+        线程可 resume 时优先 resume（followup，快照作内容层兜底）；快照
+        全失败降级普通重试（fail-soft，原因入事件/台账）。
+        """
         issue_id = row["issue_id"]
         gh_no = row["gh_issue_number"]
         repo = row["repo_id"]
@@ -1279,27 +1309,58 @@ class FactoryScheduler:
             except IllegalTransition:
                 pass
         proj = await self._store.get_project(repo)
-        worktree = (str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
-                    if proj else f"issue-{gh_no}")
-        sandbox_root = (
-            compute_sandbox_root(proj["local_clone_path"], proj["worktree_root"])
-            if proj else None)
-        new_task = await self._task_manager.create_task(
-            instruction=captain_instruction(
-                repo_id=repo, gh_issue_number=gh_no,
-                branch=f"factory/issue-{gh_no}", worktree_path=worktree),
-            engine="codex",
-            workspace=worktree,
-            sandbox_root=sandbox_root,
-            writes_authorized=True,
-            agent_id=self._agent_id,
-        )
+        base_ref = proj["base_ref"] if proj else "main"
+        if proj:
+            worktree = str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
+            sandbox_root = compute_sandbox_root(
+                proj["local_clone_path"], proj["worktree_root"])
+        else:
+            worktree = f"issue-{gh_no}"
+            sandbox_root = None
+        base_instruction = captain_instruction(
+            repo_id=repo, gh_issue_number=gh_no,
+            branch=f"factory/issue-{gh_no}", worktree_path=worktree)
+        # #18：只读进度快照（fail-soft：三节 git 全失败 -> None -> 降级普通重试）
+        pr_state = await self._retry_pr_state(issue_id, repo)
+        snapshot = await build_worktree_snapshot(
+            git=self._git, worktree_path=worktree, base_ref=base_ref,
+            pr_state=pr_state, prev_error=_prev_error_tail(task))
+        instruction = render_retry_instruction(
+            snapshot, base_instruction=base_instruction)
+        # #17/#18：engine_thread_id 创建即写库——线程可 resume 优先
+        # followup（同任务新 Run，codex 侧 codex exec resume 读持久线程）；
+        # 快照注入为内容层兜底；resume 不可用回退新建任务
+        path = "new-task"
+        new_task: dict[str, Any] | None = None
+        can_resume = bool(task.get("engine_thread_id")) and task.get("engine") == "codex"
+        if can_resume:
+            try:
+                new_task = await self._task_manager.followup_task(
+                    task["task_id"], instruction)
+                path = "resume"
+            except (InvalidTransition, KeyError):
+                new_task = None
+        if new_task is None:
+            new_task = await self._task_manager.create_task(
+                instruction=instruction,
+                engine="codex",
+                workspace=worktree,
+                sandbox_root=sandbox_root,
+                writes_authorized=True,
+                agent_id=self._agent_id,
+            )
         self._task_issue[new_task["task_id"]] = issue_id
+        # #18：快照状态写新 run 的 side_effects 台账（run 元数据可验证）
+        await self._task_manager.append_side_effect(
+            new_task["runs"][-1]["run_id"],
+            {"kind": "retry_snapshot", "retry": retries,
+             "path": path, "snapshot": snapshot_status(snapshot)})
         await self._store.append_event(
             "task_retry", issue_id, row["state"], row["state"],
             idem_key=f"task-retry:{issue_id}:{retries}",
             result=(f"task_id={new_task['task_id']};retry={retries};"
-                    f"prev_error={redact_secrets(str(task.get('error') or 'unknown'))[:80]}"))
+                    f"prev_error={redact_secrets(str(task.get('error') or 'unknown'))[:80]};"
+                    f"path={path};snapshot={snapshot_status(snapshot)}"))
         return f"retry-{retries}"
 
     async def _reconcile_review_side(self, row: dict[str, Any]) -> str:
