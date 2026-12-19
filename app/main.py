@@ -234,14 +234,12 @@ def create_app(
     router = AgentRouter(catalog, trust, available_engines=set(resolved_engines),
                          routing_mode=settings.ld_agent_routing_mode,
                          catalog_enabled=settings.ld_agent_catalog_enabled)
-    # #22: 启动 fail-fast 校验 CLI 钉选路径（缺失/不可执行 → 拒绝启动）；
-    # 仅生产路径（engines=None 走真实 CodexAdapter）执行——测试注入 engines 时
-    # 跳过，避免测试依赖本机真实 CLI
+    # #22: CLI 钉选校验推迟到 lifespan 启动执行（fail-fast：校验失败 → 中止启动）；
+    # import / create_app 永不抛（CI 无 codex CLI 的环境也能安全 import 本模块）。
+    # cli_metadata 为可变持有者：lifespan 校验通过后填充 cli_path/cli_version，
+    # SubmissionService 引用同一 dict，submit 时即可写入任务元数据
     cli_metadata: dict[str, str] = {}
-    if engines is None and "codex" in resolved_engines:
-        cli_path, cli_version = validate_cli(settings.ld_codex_cli)
-        cli_metadata["cli_path"] = cli_path
-        cli_metadata["cli_version"] = cli_version
+    cli_validation_required = engines is None and "codex" in resolved_engines
     submission = SubmissionService(
         tm, router, settings,
         cli_metadata=cli_metadata,
@@ -303,6 +301,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # #22: CLI 钉选 fail-fast 校验（仅生产路径；engines 注入的测试路径跳过）。
+        # 校验失败 → CliValidationError 中止启动，服务不进入运行状态
+        if cli_validation_required:
+            cli_path, cli_version = validate_cli(settings.ld_codex_cli)
+            cli_metadata["cli_path"] = cli_path
+            cli_metadata["cli_version"] = cli_version
+            logger.info(
+                "lifespan codex CLI 校验通过: %s (%s)", cli_path, cli_version
+            )
         # 分步限时护栏（防僵尸）：uvicorn 先绑端口后跑 lifespan，任一环节挂起则端口
         # LISTENING 但所有请求永久挂起；自启 netstat-only 守卫见 LISTENING 跳过重启
         # → 僵尸状态持续到人工干预。故：挂起步骤必须限时。
@@ -499,6 +506,7 @@ def create_app(
     app.state.catalog = catalog
     app.state.router = router
     app.state.submission = submission
+    app.state.cli_metadata = cli_metadata
     app.state.trust = trust
     app.state._bg_tasks: set[asyncio.Task] = set()
     # #20：MCP 状态 registry 暴露给 /api/mcp/servers（last-observation，进程内）

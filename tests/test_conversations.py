@@ -25,6 +25,7 @@ from app.memory import MAX_ENTRIES, MemoryStore
 from app.secretary import Secretary
 from app.settings import Settings
 from app.task_manager import TaskManager
+from tests.fakes import make_fake_cli
 
 BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tmp_workspace")
 
@@ -38,6 +39,8 @@ def _settings(name: str, **kw) -> Settings:
         ld_data_dir=os.path.join(d, "data"),
         ld_workspace_dir=os.path.join(d, "workspace"),
         ld_api_token="test-token",
+        # #22: 生产路径 lifespan fail-fast CLI 钉选校验——fake CLI 保证无 codex 环境（CI）也绿
+        ld_codex_cli=make_fake_cli(os.path.join(BASE, "fake_codex_cli")),
         _env_file=None,
         **kw,
     )

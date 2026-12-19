@@ -1,12 +1,17 @@
 """#22: CLI 钉选校验与任务元数据测试。"""
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.cli_validator import CliValidationError, validate_cli
+from app.main import create_app
+from app.settings import Settings
 from app.task_manager import TaskManager
+from tests.fakes import make_fake_cli
 
 
 @pytest.fixture
@@ -15,22 +20,6 @@ def fake_cli_dir() -> str:
     base = Path(__file__).parent / "tmp_workspace" / "cli_validator_test"
     base.mkdir(parents=True, exist_ok=True)
     return str(base)
-
-
-def _make_fake_cli(dir_path: str, version: str = "0.178.0") -> str:
-    """创建 fake CLI 脚本（Python shim）并返回其 .cmd 路径。"""
-    p = Path(dir_path) / "fake_cli.py"
-    lines = [
-        "import sys",
-        "print('WARNING: some noise line', file=sys.stderr)",
-        "print('WARNING: another noise', file=sys.stderr)",
-        f"print('codex-cli {version}')",
-        "sys.exit(0)",
-    ]
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    cmd = p.with_suffix(".cmd")
-    cmd.write_text(f'python "{p!s}" %*\n', encoding="utf-8")
-    return str(cmd)
 
 
 class TestValidateCli:
@@ -43,7 +32,7 @@ class TestValidateCli:
             validate_cli(fake_cli_dir)
 
     def test_success_with_noisy_output(self, fake_cli_dir: str):
-        fake_cmd = _make_fake_cli(fake_cli_dir, version="0.178.0")
+        fake_cmd = make_fake_cli(fake_cli_dir, version="0.178.0")
         path, version = validate_cli(fake_cmd, timeout_s=10.0)
         assert version == "0.178.0"
         assert path == fake_cmd
@@ -108,7 +97,46 @@ class TestTaskCliMetadata:
 
 
 class TestStartupValidationWiring:
-    """#22 验收②: 路径缺失/不可执行 → 服务启动报明确错误。"""
+    """#22 验收②: 钉选路径缺失/不可执行 → 启动 fail-fast 报明确错误。
+
+    校验在 lifespan 启动时执行: import / create_app 永不抛（CI 无 codex CLI 环境可
+    安全 import app.main）; 仅真实服务启动才 fail-fast 拒绝。"""
+
+    @staticmethod
+    def _settings(name: str, ld_codex_cli: str) -> Settings:
+        d = Path(__file__).parent / "tmp_workspace" / f"cli_wiring_{name}"
+        shutil.rmtree(d, ignore_errors=True)
+        (d / "data").mkdir(parents=True, exist_ok=True)
+        (d / "workspace").mkdir(parents=True, exist_ok=True)
+        return Settings(
+            ld_data_dir=d / "data",
+            ld_workspace_dir=d / "workspace",
+            ld_api_token="test-token",
+            ld_codex_cli=ld_codex_cli,
+            _env_file=None,
+        )
+
+    def test_create_app_no_raise_on_invalid_cli(self):
+        """(a) LD_CODEX_CLI 无效: create_app 不抛, cli_metadata 保持空。"""
+        settings = self._settings("invalid", "D:/nonexistent/path/to/codex.cmd")
+        app = create_app(settings)
+        assert app.state.cli_metadata == {}
+
+    def test_lifespan_startup_fail_fast(self):
+        """(b) 生产路径 lifespan 启动校验失败 → CliValidationError 中止启动。"""
+        settings = self._settings("failfast", "D:/nonexistent/path/to/codex.cmd")
+        app = create_app(settings)
+        with pytest.raises(CliValidationError), TestClient(app):
+            pass
+
+    def test_lifespan_success_fills_cli_metadata(self, fake_cli_dir: str):
+        """(c) 校验通过 → cli_path/cli_version 写入任务元数据持有者。"""
+        fake = make_fake_cli(fake_cli_dir, version="0.178.0")
+        settings = self._settings("ok", fake)
+        app = create_app(settings)
+        with TestClient(app):
+            pass
+        assert app.state.cli_metadata == {"cli_path": fake, "cli_version": "0.178.0"}
 
     def test_validate_cli_missing_clear_error(self):
         with pytest.raises(CliValidationError) as exc_info:

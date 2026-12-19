@@ -43,8 +43,9 @@ class SubmissionService:
         self._router = router
         self._settings = settings
         self._default_engine = default_engine
-        # #22: CLI 钉选元数据（启动校验通过后注入; None = 不记录）
-        self._cli_metadata = cli_metadata or {}
+        # #22: CLI 钉选元数据持有者（lifespan 校验通过后由 main 填充; None = 不记录）。
+        # 保留调用方传入 dict 的身份，使 lifespan 的填充对后续 submit 可见
+        self._cli_metadata = cli_metadata if cli_metadata is not None else {}
 
     async def submit(
         self,
