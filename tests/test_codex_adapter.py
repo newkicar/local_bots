@@ -40,8 +40,14 @@ class FakeStderr:
     def __init__(self, data: bytes) -> None:
         self._d = data
 
-    async def read(self) -> bytes:
-        return self._d
+    async def read(self, n: int = -1) -> bytes:
+        # #20：兼容分块观测（read(65536)）与旧路径全量读（read() → n=-1）
+        if n < 0:
+            out, self._d = self._d, b""
+            return out
+        out = self._d[:n]
+        self._d = self._d[n:]
+        return out
 
 
 class FakeProc:

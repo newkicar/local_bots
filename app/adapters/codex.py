@@ -39,6 +39,7 @@ from contextlib import suppress
 from typing import Any
 
 from app.adapters.base import EngineAdapter, EngineError, RunHooks
+from app.adapters.codex_mcp import McpTiering, filter_mcp_startup_lines
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,12 @@ def canonical_case_path(p: str) -> str:
         rebuilt = parent + child
     return rebuilt if rebuilt != norm else p
 
+def _consume_cancelled_task(task: asyncio.Task) -> None:
+    """#20：被取消的 stderr 观测任务收尾（吞 CancelledError，防未处理异常告警）。"""
+    with suppress(asyncio.CancelledError):
+        task.result()
+
+
 class _PopenPipe:
     """单根 Popen 管道：阻塞 read 经线程池执行。
 
@@ -197,9 +204,11 @@ class CodexAdapter(EngineAdapter):
 
     name = "codex"
 
-    def __init__(self, cli: str = "codex", *, spawn: SpawnFn | None = None) -> None:
+    def __init__(self, cli: str = "codex", *, spawn: SpawnFn | None = None,
+                 mcp_tiering: McpTiering | None = None) -> None:
         self._cli = cli
         self._spawn = spawn  # 注入后跳过 shutil.which 检查（可测试）
+        self._mcp_tiering = mcp_tiering  # #20：MCP 依赖分级（None = 不观测，原路径）
 
     def capabilities(self) -> dict[str, Any]:
         """能力面如实上报（票 10）：codex exec CLI 只能以默认 profile 顶层启动。
@@ -265,10 +274,20 @@ class CodexAdapter(EngineAdapter):
         if resume_note:
             prompt = f"{prompt}\n[恢复备注] {resume_note}" if prompt else f"[恢复备注] {resume_note}"
         proc = None
+        observer = None
+        stderr_task: asyncio.Task | None = None
         try:
             proc = await self._start(cmd, ws)
             self._write_stdin_sync(proc, prompt)
             await self._drain_stdin(proc)
+            if self._mcp_tiering is not None:
+                # #20：MCP 依赖观测（并发 drain stderr；required 不可用 → 观测侧终止进程树）
+                observer = self._mcp_tiering.new_observer(
+                    str(run.get("run_id") or ""), hooks)
+                stderr_task = asyncio.create_task(
+                    self._observe_stderr(proc, observer,
+                                         injected=self._spawn is not None),
+                    name="codex-stderr-observe")
             final_text: str | None = None
             turn_fail: str | None = None
 
@@ -317,7 +336,14 @@ class CodexAdapter(EngineAdapter):
             if linebuf:
                 await consume(linebuf)  # EOF 后残留行可能不以换行结尾
             rc = await proc.wait()
-            err_tail = (await self._read_stderr(proc))[-500:].strip()
+            if observer is not None:
+                # #20：stderr 已由观测任务 drain；尾部过滤 MCP 噪声，required 失败 fast-fail
+                err_tail = filter_mcp_startup_lines(
+                    await stderr_task)[-500:].strip()
+                if observer.required_failed is not None:
+                    raise EngineError(observer.failure_message)
+            else:
+                err_tail = (await self._read_stderr(proc))[-500:].strip()
             if turn_fail:
                 raise EngineError(
                     f"codex 轮次失败：{turn_fail}"
@@ -329,10 +355,12 @@ class CodexAdapter(EngineAdapter):
         except asyncio.CancelledError:
             # 取消/关停：终止子进程树后原样抛出（Dispatcher 落 cancelled/interrupted）
             self._kill_tree(proc, injected=self._spawn is not None)
+            self._discard_stderr_task(stderr_task)  # #20：收尾未完成的 stderr 观测任务
             raise
         except BaseException:
             # 其他崩溃路径（EngineError / 解析异常等）：同样终止子进程树，防孤儿 CLI 残留
             self._kill_tree(proc, injected=self._spawn is not None)
+            self._discard_stderr_task(stderr_task)  # #20：收尾未完成的 stderr 观测任务
             raise
 
     async def reconcile_running(self, task: dict[str, Any], run: dict[str, Any],
@@ -417,6 +445,37 @@ class CodexAdapter(EngineAdapter):
             return ""
         raw = await proc.stderr.read()
         return raw.decode("utf-8", errors="replace") if raw else ""
+
+    async def _observe_stderr(self, proc: Any, observer: Any, *,
+                              injected: bool) -> str:
+        """#20：分块 drain stderr 逐行喂 MCP 观测器；required 不可用即终止子进程树。"""
+        if proc.stderr is None:
+            return ""
+        chunks: list[bytes] = []
+        buf = b""
+        while True:
+            chunk = await proc.stderr.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                await observer.feed_line(line.decode("utf-8", errors="replace"))
+            if observer.required_failed is not None:
+                self._kill_tree(proc, injected=injected)
+                break
+        if buf:
+            await observer.feed_line(buf.decode("utf-8", errors="replace"))
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _discard_stderr_task(task: asyncio.Task | None) -> None:
+        """#20：未完成的 stderr 观测任务收尾（cancel + 吞其 CancelledError）。"""
+        if task is None or task.done():
+            return
+        task.cancel()
+        task.add_done_callback(_consume_cancelled_task)
 
     @staticmethod
     def _kill_tree(proc: Any, *, injected: bool) -> None:

@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     # 与引擎级上限 ld_max_concurrent_runs 相互独立；
     # 有效并发 = 两者交集（rolling 门先限在飞数，引擎队列再限 Run 总数）
     ld_factory_rolling_limit: int = 2
+    # #20：codex 远端 MCP server required 声明（分号分隔；默认空 = 全 optional ≈ 现状降级）
+    ld_mcp_required_servers: str = ""
 
     @property
     def tasks_db_path(self) -> Path:

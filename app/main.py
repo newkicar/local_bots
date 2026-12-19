@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 from app.adapters.base import EngineAdapter
 from app.adapters.codex import CodexAdapter
+from app.adapters.codex_mcp import McpTiering, parse_required_servers
 from app.adapters.jarvis import JarvisAdapter
 from app.agents.catalog import AgentCatalog, InvalidAgentTransition
 from app.agents.discovery import DiscoveryProvider
@@ -165,10 +166,11 @@ class AgentSyncRequest(BaseModel):
     scope: str = "user"
 
 
-def _default_engines(settings: Settings) -> dict[str, EngineAdapter]:
+def _default_engines(settings: Settings,
+                    mcp_tiering: McpTiering | None = None) -> dict[str, EngineAdapter]:
     """票 02 挂 codex（外部 CLI，经 mimo2codex 网关）；票 05 在此加 jarvis。测试注入假引擎。"""
     return {
-        "codex": CodexAdapter(cli=settings.ld_codex_cli),
+        "codex": CodexAdapter(cli=settings.ld_codex_cli, mcp_tiering=mcp_tiering),
         "jarvis": JarvisAdapter(settings.checkpoints_db_path),
     }
 
@@ -213,7 +215,9 @@ def create_app(
     memory = MemoryStore(settings.memory_path)
     bl = Blacklist(settings.blacklist_path)
     factory_store = FactoryStore(settings.factory_db_path)
-    resolved_engines = _default_engines(settings) if engines is None else engines
+    # #20：MCP 依赖分级（required 名单来自 settings；空 = 全 optional ≈ 现状降级）
+    mcp_tiering = McpTiering(parse_required_servers(settings.ld_mcp_required_servers))
+    resolved_engines = _default_engines(settings, mcp_tiering) if engines is None else engines
     trust = ProjectTrustService(catalog, trust_required=settings.ld_project_trust_required)
     router = AgentRouter(catalog, trust, available_engines=set(resolved_engines),
                          routing_mode=settings.ld_agent_routing_mode,
@@ -472,6 +476,8 @@ def create_app(
     app.state.submission = submission
     app.state.trust = trust
     app.state._bg_tasks: set[asyncio.Task] = set()
+    # #20：MCP 状态 registry 暴露给 /api/mcp/servers（last-observation，进程内）
+    app.state.mcp_tiering = mcp_tiering
     # 票 19：工厂服务组件暴露（对象在上方已构造，此处 app 才存在）
     app.state.factory_gateway = gateway
     app.state.factory_worktrees = wt
@@ -737,6 +743,11 @@ def create_app(
             "queued": await tm.queued_count(),
             "active": len(await tm.active_task_ids()),
         }
+
+    @app.get("/api/mcp/servers", dependencies=[auth])
+    async def mcp_server_status() -> dict[str, Any]:
+        """#20：MCP server 启动/可用状态（last-observation；required 名单来自配置）。"""
+        return app.state.mcp_tiering.snapshot()
 
     @app.get("/api/factory/status", dependencies=[auth])
     async def factory_status(
