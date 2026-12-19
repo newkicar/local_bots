@@ -1050,6 +1050,21 @@ class TestT10RollingConcurrency:
         finally:
             await tm2.close()
 
+    async def test_rolling_limit_clamp_boundaries(self, store, tmp_dir):
+        """票 21 边界：0 钳制为 1；1 保持；大值原样保留（public property 暴露生效值）。"""
+        tm2 = TaskManager(tmp_dir / "tasks_t10_bounds.db")
+        await tm2.open()
+        try:
+            gw = GitHubGateway(runner=FakeGh())
+            git = FakeGit()
+            wtm = WorktreeManager(store, git)
+            for limit, expected in ((0, 1), (1, 1), (100, 100)):
+                sched = _scheduler(store, gw, wtm, tm2, git,
+                                   rolling_limit=limit)
+                assert sched.rolling_limit == expected
+        finally:
+            await tm2.close()
+
 # ============================================================
 # T11: 独立评审任务（PR head 稳定后派发；verdict 绑定 head SHA）
 # ============================================================

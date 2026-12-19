@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     # 票 19：工厂调度器服务接线——周期循环（poll / 基线 CI 复核 / auto_merge 合并尝试）
     ld_factory_scheduler_enabled: bool = True
     ld_factory_scheduler_interval_s: int = 300
+    # 票 21：跨仓库在飞并发上限（rolling gate），重启生效，默认 2
+    # 与引擎级上限 ld_max_concurrent_runs 相互独立；
+    # 有效并发 = 两者交集（rolling 门先限在飞数，引擎队列再限 Run 总数）
+    ld_factory_rolling_limit: int = 2
 
     @property
     def tasks_db_path(self) -> Path:

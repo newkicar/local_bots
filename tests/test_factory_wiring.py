@@ -314,3 +314,28 @@ def test_required_checks_api_endpoints():
         assert row["required_checks"] == {
             "pre_merge": [{"name": "ci", "app_id": 43}],
             "post_merge": ["ci"]}
+
+
+def test_factory_status_rolling_limit_default_and_override():
+    """票 21：status API 返回当前 rolling_limit；默认 2，env 覆写重启生效。"""
+    settings = _settings("t21_rolling_default",
+                         ld_factory_scheduler_enabled=False,
+                         ld_factory_janitor_enabled=False)
+    _seed(settings, "PLANNING")
+    app = create_app(settings, engines={"codex": FakeEngine()})
+    h = {"Authorization": "Bearer test-token"}
+    with TestClient(app) as c:
+        assert app.state.factory_scheduler.rolling_limit == 2
+        s = c.get("/api/factory/status", headers=h).json()
+        assert s["rolling_limit"] == 2
+
+    settings5 = _settings("t21_rolling_override",
+                          ld_factory_scheduler_enabled=False,
+                          ld_factory_janitor_enabled=False,
+                          ld_factory_rolling_limit=5)
+    _seed(settings5, "PLANNING")
+    app5 = create_app(settings5, engines={"codex": FakeEngine()})
+    with TestClient(app5) as c:
+        assert app5.state.factory_scheduler.rolling_limit == 5
+        s = c.get("/api/factory/status", headers=h).json()
+        assert s["rolling_limit"] == 5
