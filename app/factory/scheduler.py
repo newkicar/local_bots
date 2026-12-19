@@ -1412,6 +1412,37 @@ class FactoryScheduler:
                 "pr_number": int(pr), "worktree": worktree,
                 "branch": f"factory/issue-{gh_no}"}
 
+    # ---------- 票 16：解除 BLOCKED 重新派发薄入口（复用既有重试链） ----------
+
+    async def last_dev_task(self, issue_id: str) -> dict[str, Any] | None:
+        """票 16 公开入口：issue 最新开发任务（无任务史返回 None）。"""
+        return await self._last_dev_task(issue_id)
+
+    async def retry_dev_task(self, issue_id: str) -> dict[str, Any]:
+        """票 16 公开入口：开发任务经既有重试链重新派发。
+
+        幂等键 task-retry:{issue_id}:{n} 去重（retries 为 task_retry 事件
+        计数 + 1）；无任务史 -> 不重派并返回 reason（调用方回退 READY+dispatch）。
+        """
+        async with self._poll_lock:
+            row = await self._store.get_issue(issue_id)
+            if row is None:
+                raise SchedulerError(f"issue {issue_id} 不存在")
+            task = await self._last_dev_task(issue_id)
+            if task is None:
+                return {"redispatched": False,
+                        "reason": "no-dev-task-history"}
+            result = await self._retry_dev_task(row, task)
+            return {"redispatched": True, "result": result}
+
+    async def redispatch_review(self, issue_id: str) -> dict[str, Any]:
+        """票 16 公开入口：评审经既有重派链重新派发（fail-closed）。"""
+        async with self._poll_lock:
+            row = await self._store.get_issue(issue_id)
+            if row is None:
+                raise SchedulerError(f"issue {issue_id} 不存在")
+            return {"issue_id": issue_id,
+                    "result": await self._redispatch_review(row)}
     # ---------- 暂停/恢复（T15） ----------
 
     async def pause_repo(self, repo_id: str) -> dict[str, Any]:

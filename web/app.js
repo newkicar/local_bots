@@ -794,6 +794,29 @@ function factoryRow(p) {
       } catch (err) { alert("清除熔断失败：" + err.message); }
     });
   }
+  const blocked = p.blocked_issues || [];
+  for (const b of blocked) {
+    const card = document.createElement("div");
+    card.className = "factory-blocked kv";
+    card.innerHTML =
+      '<b style="color:var(--bad)">BLOCKED #' + esc(b.gh_issue_number) + "</b> " +
+      '<span class="muted">' + esc(b.issue_id) + "</span> " +
+      '<input class="factory-unblock-reason" type="text" placeholder="解除理由（必填）" /> ' +
+      '<label class="muted"><input type="checkbox" class="factory-unblock-redispatch" /> 解除后重新派发</label> ' +
+      '<button class="ghost factory-unblock-btn" type="button">解除阻塞</button>';
+    card.querySelector(".factory-unblock-btn").addEventListener("click", async () => {
+      const reason = card.querySelector(".factory-unblock-reason").value.trim();
+      if (!reason) { alert("请填写解除理由"); return; }
+      const doRedispatch = card.querySelector(".factory-unblock-redispatch").checked;
+      if (doRedispatch && !confirm("解除后随即重新派发（走既有重试链），确认？")) return;
+      try {
+        await api("/api/factory/issues/" + encodeURIComponent(b.issue_id) + "/unblock",
+                  { method: "POST", body: JSON.stringify({ reason, redispatch: doRedispatch }) });
+        refreshFactory();
+      } catch (err) { alert("解除阻塞失败：" + err.message); }
+    });
+    row.appendChild(card);
+  }
   return row;
 }
 

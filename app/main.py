@@ -43,11 +43,16 @@ from app.factory.rebase import RebaseController
 from app.factory.reporting import FactoryReporter
 from app.factory.scheduler import (
     FactoryScheduler,
+    SchedulerError,
     ensure_captain_identity,
     ensure_planner_identity,
     ensure_reviewer_identity,
 )
 from app.factory.store import FactoryStore
+from app.factory.unblock import (
+    UnblockConflictError,
+    UnblockService,
+)
 from app.factory.worktrees import (
     GitRunner,
     SubprocessGitRunner,
@@ -162,6 +167,12 @@ class FactoryJanitorRequest(BaseModel):
     delete_branches: bool = False
 
 
+class FactoryUnblockRequest(BaseModel):
+    # 票 16：解除理由（必填，空 -> 400）；redispatch 时随解除走既有重试链
+    reason: str = ""
+    redispatch: bool = False
+
+
 class AgentSyncRequest(BaseModel):
     scope: str = "user"
 
@@ -265,6 +276,8 @@ def create_app(
         dependency_check=dep_gate.unresolved, merge_controller=mc,
         reporter=reporter,
         rolling_limit=settings.ld_factory_rolling_limit)
+    # 票 16：解除 BLOCKED + 重新派发（人工决策通道，human_transition 留审计）
+    unblock = UnblockService(factory_store, scheduler)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
     intake = IntakeService(
@@ -485,6 +498,7 @@ def create_app(
     app.state.factory_scheduler = scheduler
     app.state.factory_stop = factory_stop
     app.state.factory_intake = intake
+    app.state.factory_unblock = unblock  # 票 16
 
     async def _auth(request: Request) -> None:
         header = request.headers.get("authorization", "")
@@ -787,6 +801,10 @@ def create_app(
                 "integration_breaker": bool(flags.get("integration_breaker")),
                 "required_checks": p["required_checks"],
                 "issue_counts": counts,
+                "blocked_issues": [
+                    {"issue_id": i["issue_id"],
+                     "gh_issue_number": i["gh_issue_number"]}
+                    for i in pool if i["state"] == "BLOCKED"],
             })
         return {"conversation": conversation_id,
                 "breaker_active": any(r["integration_breaker"] for r in rows),
@@ -836,6 +854,24 @@ def create_app(
                           task_manager=tm, holder="janitor-web")
         return await janitor.clean(body.repo_id, confirm=body.confirm,
                                    delete_branches=body.delete_branches)
+
+    @app.post("/api/factory/issues/{issue_id}/unblock", dependencies=[auth])
+    async def factory_issue_unblock(
+            body: FactoryUnblockRequest, issue_id: str) -> dict[str, Any]:
+        """票 16：解除 BLOCKED issue 至前阻塞状态（可随既有链重新派发）。"""
+        svc = app.state.factory_unblock
+        try:
+            return await svc.unblock(
+                issue_id, reason=body.reason, redispatch=body.redispatch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail=f"issue not found: {issue_id}")
+        except UnblockConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except SchedulerError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
 
     @app.get("/api/events", dependencies=[auth])
     async def events() -> StreamingResponse:
