@@ -50,11 +50,11 @@ local_dots/
 
 ### Issue tracker
 
-Issues live as local markdown files under `.scratch/<feature-slug>/` (repo has origin remote newkicar/local_bots; dev tickets stay local — dual-tracker split in docs/agents/issue-tracker.md; same local convention as the sibling Jarvis repo). See `docs/agents/issue-tracker.md`.
+All issues for this repo live on GitHub: https://github.com/newkicar/local_bots/issues (file with `gh issue create`; clear proxy env vars first). The `.scratch/<feature-slug>/` local-ticket convention is retired as of 2026-12-19 — existing `.scratch/` tickets are frozen as read-only reference, no new local tickets. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Five canonical role strings, label string equals role name: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+Five canonical role strings, label string equals role name, used verbatim as GitHub issue labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
