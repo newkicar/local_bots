@@ -259,7 +259,8 @@ def create_app(
     scheduler = FactoryScheduler(
         factory_store, gateway, wt, tm, git_runner=git,
         dependency_check=dep_gate.unresolved, merge_controller=mc,
-        reporter=reporter)
+        reporter=reporter,
+        rolling_limit=settings.ld_factory_rolling_limit)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
     intake = IntakeService(
@@ -778,6 +779,7 @@ def create_app(
             })
         return {"conversation": conversation_id,
                 "breaker_active": any(r["integration_breaker"] for r in rows),
+                "rolling_limit": scheduler.rolling_limit,
                 "projects": rows}
 
     @app.post("/api/factory/breaker/clear", dependencies=[auth])

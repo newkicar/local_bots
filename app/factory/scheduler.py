@@ -308,6 +308,11 @@ class FactoryScheduler:
         self._reporter = reporter
         self._poll_lock = asyncio.Lock()
 
+    @property
+    def rolling_limit(self) -> int:
+        """生效的在飞并发上限（构造入参 0 被钳制为 1；票 21 status API 暴露）。"""
+        return self._rolling_limit
+
     # ---------- 就绪判定 ----------
 
     async def evaluate_readiness(self, issue_id: str) -> dict[str, Any]:
