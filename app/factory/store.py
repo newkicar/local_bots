@@ -1056,6 +1056,67 @@ class FactoryStore:
             rows = await cur.fetchall()
         return [dict(zip(self._EVENT_COLS, r)) for r in rows]
 
+    async def list_events(self, *, object_ids: list[str] | None = None,
+                          kinds: list[str] | None = None,
+                          limit: int = 200,
+                          before: int | None = None) -> list[dict[str, Any]]:
+        """监控台只读事件聚合查询（按 event_id 降序，游标分页）。
+
+        before：游标（仅取 event_id 严格小于该值的事件）；object_ids /
+        kinds：IN 过滤；limit：单页行数上限。
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if object_ids:
+            clauses.append(
+                "object_id IN (" + ",".join("?" for _ in object_ids) + ")")
+            params.extend(object_ids)
+        if kinds:
+            clauses.append("kind IN (" + ",".join("?" for _ in kinds) + ")")
+            params.extend(kinds)
+        if before is not None:
+            clauses.append("event_id < ?")
+            params.append(before)
+        sql = (
+            f"SELECT {', '.join(self._EVENT_COLS)} FROM factory_event"
+            + ((" WHERE " + " AND ".join(clauses)) if clauses else "")
+            + " ORDER BY event_id DESC LIMIT ?"
+        )
+        params.append(limit)
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._EVENT_COLS, r)) for r in rows]
+
+    async def list_all_worktrees(self) -> list[dict[str, Any]]:
+        """全量 worktree 台账行（ORDER BY worktree_id；监控台消费）。"""
+        async with self.db.execute(
+            f"SELECT {', '.join(self._WORKTREE_COLS)} "
+            "FROM factory_worktree ORDER BY worktree_id"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._WORKTREE_COLS, r)) for r in rows]
+
+    async def list_requests(self, repo_id: str | None = None,
+                            conversation_id: str | None = None,
+                            ) -> list[dict[str, Any]]:
+        """request 台账只读查询（repo / conversation 过滤可选，按 request_id 排序）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if repo_id is not None:
+            clauses.append("repo_id=?")
+            params.append(repo_id)
+        if conversation_id is not None:
+            clauses.append("conversation_id=?")
+            params.append(conversation_id)
+        sql = (
+            f"SELECT {', '.join(self._REQUEST_COLS)} FROM factory_request"
+            + ((" WHERE " + " AND ".join(clauses)) if clauses else "")
+            + " ORDER BY request_id"
+        )
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._REQUEST_COLS, r)) for r in rows]
+
     # ---------- 租约（lease） ----------
     async def acquire_lease(self, resource: str, holder: str,
                             ttl_seconds: float) -> bool:
