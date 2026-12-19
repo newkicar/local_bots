@@ -37,11 +37,15 @@ class SubmissionService:
         settings: Settings,
         *,
         default_engine: str = "jarvis",
+        cli_metadata: dict[str, str] | None = None,
     ) -> None:
         self._tm = tm
         self._router = router
         self._settings = settings
         self._default_engine = default_engine
+        # #22: CLI 钉选元数据持有者（lifespan 校验通过后由 main 填充; None = 不记录）。
+        # 保留调用方传入 dict 的身份，使 lifespan 的填充对后续 submit 可见
+        self._cli_metadata = cli_metadata if cli_metadata is not None else {}
 
     async def submit(
         self,
@@ -90,6 +94,8 @@ class SubmissionService:
                 engine_profile_version=agent_row.get("profile_version") if agent_row else None,
                 engine_profile_hash=agent_row.get("profile_hash") if agent_row else None,
                 agent_snapshot=freeze_snapshot(agent_row) if agent_row else None,
+                cli_path=self._cli_metadata.get("cli_path"),
+                cli_version=self._cli_metadata.get("cli_version"),
             )
         except Exception as exc:
             raise TaskSubmissionError(f"任务创建失败: {exc}") from exc
@@ -121,6 +127,8 @@ class SubmissionService:
                 workspace=workspace,
                 parent_task_id=parent_task_id,
                 writes_authorized=writes_authorized,
+                cli_path=self._cli_metadata.get("cli_path"),
+                cli_version=self._cli_metadata.get("cli_version"),
             )
         except Exception as exc:
             raise TaskSubmissionError(f"任务创建失败: {exc}") from exc

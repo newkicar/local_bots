@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Any
 
 from app.adapters.base import EngineAdapter, EngineError, RunSuspended
@@ -68,3 +69,28 @@ class FakeEngine(EngineAdapter):
             return {"safe": self._reconcile_safe, "result": self._reconcile_result,
                     "detail": "fake-reconcile-known"}
         return {"safe": self._reconcile_safe, "result": None, "detail": "fake-reconcile"}
+
+def make_fake_cli(base_dir: str, version: str = "0.178.0") -> str:
+    """创建 fake codex CLI 可执行文件（#22 钉选校验测试支持），返回其路径。
+
+    跨平台：Windows → .cmd shim（python "<py>" %*）；Unix → .sh（python3 shebang + chmod 755）。
+    输出仿 codex-cli（含 stderr WARNING 噪声行），供 app.cli_validator 版本正则解析。
+    """
+    os.makedirs(base_dir, exist_ok=True)
+    py = os.path.join(base_dir, "fake_cli.py")
+    with open(py, "w", encoding="utf-8") as f:
+        f.write("import sys\n")
+        f.write("print('WARNING: some noise line', file=sys.stderr)\n")
+        f.write(f"print('codex-cli {version}')\n")
+        f.write("sys.exit(0)\n")
+    if os.name == "nt":
+        shim = os.path.join(base_dir, "fake_cli.cmd")
+        with open(shim, "w", encoding="utf-8") as f:
+            f.write(f'python "{py}" %*\n')
+        return shim
+    shim = os.path.join(base_dir, "fake_cli.sh")
+    with open(shim, "w", encoding="utf-8") as f:
+        f.write("#!/usr/bin/env python3\n")
+        f.write(f"print('codex-cli {version}')\n")
+    os.chmod(shim, 0o755)
+    return shim
