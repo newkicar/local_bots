@@ -77,7 +77,9 @@ CREATE TABLE IF NOT EXISTS tasks(
     engine_profile_hash TEXT,
     agent_snapshot_json TEXT,
     project_id TEXT,
-    routing_decision_json TEXT
+    routing_decision_json TEXT,
+    cli_path TEXT,
+    cli_version TEXT
 );
 CREATE TABLE IF NOT EXISTS runs(
     run_id TEXT PRIMARY KEY,
@@ -147,6 +149,13 @@ class TaskManager:
         if "sandbox_root" not in cols:
             await self.db.execute("ALTER TABLE tasks ADD COLUMN sandbox_root TEXT")
             await self.db.commit()
+        # #22: 旧库补齐 cli_path/cli_version 列（add-only 幂等迁移; 新库建表已含）
+        if "cli_path" not in cols:
+            await self.db.execute("ALTER TABLE tasks ADD COLUMN cli_path TEXT")
+            await self.db.commit()
+        if "cli_version" not in cols:
+            await self.db.execute("ALTER TABLE tasks ADD COLUMN cli_version TEXT")
+            await self.db.commit()
 
     async def _migrate_agent_columns(self, cols: set[str]) -> None:
         """幂等补齐 6 个 agent 列（旧库升级安全；新库建表已含）。"""
@@ -186,6 +195,8 @@ class TaskManager:
         engine_profile_version: str | None = None,
         engine_profile_hash: str | None = None,
         agent_snapshot: dict[str, Any] | None = None,
+        cli_path: str | None = None,
+        cli_version: str | None = None,
     ) -> dict[str, Any]:
         task_id = "T" + uuid.uuid4().hex[:12]
         ts = _now()
@@ -196,12 +207,13 @@ class TaskManager:
         async with self.db.execute(
             "INSERT INTO tasks(task_id, seq, engine, workspace, sandbox_root, writes_authorized, status, "
             "parent_task_id, instruction, created_at, updated_at, agent_id, project_id, "
-            "engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json) "
-            "VALUES(?, (SELECT COALESCE(MAX(seq),0)+1 FROM tasks), ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, "
+            "cli_path, cli_version) "
+            "VALUES(?, (SELECT COALESCE(MAX(seq),0)+1 FROM tasks), ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (task_id, engine, workspace, sandbox_root, 1 if writes_authorized else 0,
              parent_task_id, instruction, ts, ts,
              agent_id, project_id, engine_profile_id, engine_profile_version,
-             engine_profile_hash, snapshot_json),
+             engine_profile_hash, snapshot_json, cli_path, cli_version),
         ):
             pass
         await self._insert_run(run_id, task_id, 1, "queued", origin="submitted")
@@ -214,7 +226,8 @@ class TaskManager:
     async def get_task(self, task_id: str) -> dict[str, Any] | None:
         async with self.db.execute(
             "SELECT task_id, seq, engine, engine_thread_id, workspace, sandbox_root, writes_authorized, status, "
-            "parent_task_id, instruction, result, error, reject_reason, created_at, updated_at, agent_id, engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, project_id, routing_decision_json "
+            "parent_task_id, instruction, result, error, reject_reason, created_at, updated_at, agent_id, engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, project_id, routing_decision_json, "
+            "cli_path, cli_version "
             "FROM tasks WHERE task_id=?",
             (task_id,),
         ) as cur:
@@ -229,7 +242,8 @@ class TaskManager:
     async def list_tasks(self) -> list[dict[str, Any]]:
         async with self.db.execute(
             "SELECT task_id, seq, engine, engine_thread_id, workspace, sandbox_root, writes_authorized, status, "
-            "parent_task_id, instruction, result, error, reject_reason, created_at, updated_at, agent_id, engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, project_id, routing_decision_json "
+            "parent_task_id, instruction, result, error, reject_reason, created_at, updated_at, agent_id, engine_profile_id, engine_profile_version, engine_profile_hash, agent_snapshot_json, project_id, routing_decision_json, "
+            "cli_path, cli_version "
             "FROM tasks ORDER BY seq DESC"
         ) as cur:
             rows = await cur.fetchall()
@@ -244,7 +258,7 @@ class TaskManager:
                 "status", "parent_task_id", "instruction", "result", "error", "reject_reason",
                 "created_at", "updated_at", "agent_id", "engine_profile_id",
                 "engine_profile_version", "engine_profile_hash", "agent_snapshot_json", "project_id",
-                "routing_decision_json")
+                "routing_decision_json", "cli_path", "cli_version")
         d = dict(zip(cols, row))
         d["writes_authorized"] = bool(d["writes_authorized"])
         raw_snapshot = d.pop("agent_snapshot_json")

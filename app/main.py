@@ -31,6 +31,7 @@ from app.agents.router import AgentRouter, RoutingError
 from app.agents.sync import VALID_SYNC_SCOPES, AgentSyncOrchestrator
 from app.approval import ApprovalGate
 from app.auto_approve import MODES, AutoApprover
+from app.cli_validator import validate_cli
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
 from app.factory.dependency import DependencyGate
@@ -233,7 +234,18 @@ def create_app(
     router = AgentRouter(catalog, trust, available_engines=set(resolved_engines),
                          routing_mode=settings.ld_agent_routing_mode,
                          catalog_enabled=settings.ld_agent_catalog_enabled)
-    submission = SubmissionService(tm, router, settings)
+    # #22: 启动 fail-fast 校验 CLI 钉选路径（缺失/不可执行 → 拒绝启动）；
+    # 仅生产路径（engines=None 走真实 CodexAdapter）执行——测试注入 engines 时
+    # 跳过，避免测试依赖本机真实 CLI
+    cli_metadata: dict[str, str] = {}
+    if engines is None and "codex" in resolved_engines:
+        cli_path, cli_version = validate_cli(settings.ld_codex_cli)
+        cli_metadata["cli_path"] = cli_path
+        cli_metadata["cli_version"] = cli_version
+    submission = SubmissionService(
+        tm, router, settings,
+        cli_metadata=cli_metadata,
+    )
     dispatcher = Dispatcher(
         tm,
         resolved_engines,
