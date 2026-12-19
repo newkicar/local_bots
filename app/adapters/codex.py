@@ -11,11 +11,15 @@ prompt 经 stdin 注入（exec/resume 均不带位置参数）；--json 逐行�
 thread.started → hooks.thread_bound；item.completed 的 agent_message 为最终回复
 （最后一条胜出），其他 item 类型入 Side-Effect Ledger；turn.failed/error → EngineError。
 
-新任务带 --ephemeral（票 11 E2E）：一次性后台任务不持久化写入用户全局
-线程存储（~/.codex thread_history / thread-writer-locks），避免与用户自己的交互
-会话 / app-server 持有的 active writer 在会话初始化时碰撞（“thread-store conflict
-... already has an active writer，”退出码 1）；resume 不带 --ephemeral（需读已持久线程；
-ephemeral 产生的 thread_id 仅供审计/写库，不可 resume）。
+线程存储按任务隔离（#17 STAGE-1）：新任务不再带 --ephemeral；每任务独立
+CODEX_HOME（codex_home_root/<task_id>，task_id 非法字符替换为 _，绝对路径）。
+execute 在 spawn 前把用户 CODEX_HOME 的配置面
+（config.toml / auth.json / hooks.json 与 skills/agents/rules 目录）best-effort
+物化到任务 home（同步，零 await，无取消竞态）；同任务 resume 已有绑定，
+重跑时重新物化配置面。sessions / thread_history / thread-writer-locks 等状态
+文件永不复制，任务间线程存储互不可见，resume 由此读回已持久化线程；线程存储
+位置在子进程真正启动后记入 run 元数据（Side-Effect Ledger，
+kind=codex_thread_storage）供审计。
 
 T18：Windows 非提权沙箱下，-C 路径的盘上大小写必须与真实一致：工厂台账
 （worktrees.canonicalize_windows_path 的 casefold key）会把全小写 workspace
@@ -32,10 +36,12 @@ import ctypes
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from app.adapters.base import EngineAdapter, EngineError, RunHooks
@@ -43,10 +49,10 @@ from app.adapters.codex_mcp import McpTiering, filter_mcp_startup_lines
 
 logger = logging.getLogger(__name__)
 
-# 鸭子类型 spawn：spawn(cmd: list[str], cwd: str) -> async proc
+# 鸭子类型 spawn：spawn(cmd: list[str], cwd: str, env: dict[str, str] | None) -> async proc
 # （proc：stdout.read(n) 分块读（自组行缓冲，行长限制免疫） / stderr.read() /
 #  stdin.write()+drain()+close() / wait() / kill() / pid）
-SpawnFn = Callable[[list[str], str], Awaitable[Any]]
+SpawnFn = Callable[[list[str], str, dict[str, str] | None], Awaitable[Any]]
 
 
 # T18：Windows 非提权沙箱 split-writable-roots 判定对 -C 路径的盘上大小写敏感：
@@ -205,10 +211,13 @@ class CodexAdapter(EngineAdapter):
     name = "codex"
 
     def __init__(self, cli: str = "codex", *, spawn: SpawnFn | None = None,
-                 mcp_tiering: McpTiering | None = None) -> None:
+                 mcp_tiering: McpTiering | None = None,
+                 codex_home_root: str | Path | None = None) -> None:
         self._cli = cli
         self._spawn = spawn  # 注入后跳过 shutil.which 检查（可测试）
         self._mcp_tiering = mcp_tiering  # #20：MCP 依赖分级（None = 不观测，原路径）
+        # #17 STAGE-1：任务级 CODEX_HOME 根（缺省 data/codex-home；工厂经 main.py 注入）
+        self._codex_home_root = codex_home_root
 
     def capabilities(self) -> dict[str, Any]:
         """能力面如实上报（票 10）：codex exec CLI 只能以默认 profile 顶层启动。
@@ -250,7 +259,10 @@ class CodexAdapter(EngineAdapter):
     async def ensure_thread(self, task: dict[str, Any], run: dict[str, Any],
                             hooks: RunHooks) -> str | None:
         """Codex 的 session id 由 CLI 在执行中产生（thread.started 事件）；
-        已有绑定则沿用；新任务返回 None，执行中经 hooks.thread_bound 上报。"""
+        已有绑定则沿用；新任务返回 None，执行中经 hooks.thread_bound 上报。
+
+        #17 STAGE-1：本方法零 await 点（配置面物化移到 execute spawn 前同步段，
+        见 _prepare_thread_home）：dispatcher drain 队列不拉长，不触发取消竞态。"""
         return task.get("engine_thread_id")
 
     async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,
@@ -270,6 +282,12 @@ class CodexAdapter(EngineAdapter):
         if sb_root:
             sb_root = canonical_case_path(os.path.abspath(sb_root))
         cmd = self._build_cmd(thread, ws, task, run, sandbox_root=sb_root)
+        # #17 STAGE-1：线程存储按任务隔离——新任务与同任务 resume 落在同一 CODEX_HOME，
+        # resume 由此读回已持久化线程；配置面物化在本方法 spawn 前同步段
+        #（零 await，无取消竞态；与 _write_stdin_sync 同步先例一致）
+        home = self._thread_home(task)
+        self._prepare_thread_home(home)
+        env = {**os.environ, "CODEX_HOME": str(home)}
         prompt = task.get("instruction") or ""
         if resume_note:
             prompt = f"{prompt}\n[恢复备注] {resume_note}" if prompt else f"[恢复备注] {resume_note}"
@@ -277,7 +295,11 @@ class CodexAdapter(EngineAdapter):
         observer = None
         stderr_task: asyncio.Task | None = None
         try:
-            proc = await self._start(cmd, ws)
+            proc = await self._start(cmd, ws, env)
+            await hooks.side_effect(
+                "codex_thread_storage",
+                "按任务 CODEX_HOME 线程存储位置（新任务与 resume 同址；resume 从此读持久线程）",
+                str(home))
             self._write_stdin_sync(proc, prompt)
             await self._drain_stdin(proc)
             if self._mcp_tiering is not None:
@@ -372,6 +394,45 @@ class CodexAdapter(EngineAdapter):
         }
 
     # ---------- 内部 ----------
+    def _thread_home(self, task: dict[str, Any]) -> Path:
+        """#17 STAGE-1：任务级 CODEX_HOME（task_id 非法字符替换为 _），绝对路径。
+
+        相对 CODEX_HOME 会被 CLI 按子进程 CWD（任务 workspace）解析，
+        故 resolve() 锚到调用进程 CWD，避免误解析。"""
+        tid = re.sub(r"[^A-Za-z0-9._-]", "_", str(task.get("task_id") or "anon"))
+        if self._codex_home_root:
+            return Path(self._codex_home_root).resolve() / tid
+        return (Path("data") / "codex-home").resolve() / tid
+
+    def _prepare_thread_home(self, home: Path) -> None:
+        """同步（由 execute spawn 前段调用，无 await 点）：把用户 CODEX_HOME 的配置面物化到任务 home。
+
+        复制 config.toml / auth.json / hooks.json 与 skills / agents / rules 目录
+        （best-effort：缺源或缺权限只告警不中止）；sessions / thread_history /
+        thread-writer-locks 等状态文件永不复制（任务隔离，#17）。
+        """
+        home.mkdir(parents=True, exist_ok=True)
+        user_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        if not user_home.is_dir() or user_home.resolve() == home.resolve():
+            return
+        for name in ("config.toml", "auth.json", "hooks.json"):
+            src = user_home / name
+            if src.is_file():
+                try:
+                    shutil.copy2(src, home / name)
+                except OSError:
+                    logger.warning("任务 CODEX_HOME 物化 %s 失败：%s", name, src)
+        for name in ("skills", "agents", "rules"):
+            src = user_home / name
+            if src.is_dir():
+                dst = home / name
+                try:
+                    if dst.exists():
+                        shutil.rmtree(dst)
+                    shutil.copytree(src, dst)
+                except OSError:
+                    logger.warning("任务 CODEX_HOME 物化 %s/ 目录失败：%s", name, src)
+
     def _build_cmd(
         self,
         thread: str | None,
@@ -381,14 +442,13 @@ class CodexAdapter(EngineAdapter):
         sandbox_root: str | None = None,
     ) -> list[str]:
         if thread:
-            # resume 继承会话沙箱（不带 -C/-s）；resume 必须读持久化线程，不带 --ephemeral
+            # resume 继承会话沙箱（不带 -C/-s）；resume 必须读持久化线程
             return [self._cli, "exec", "resume", thread, "--json", "--skip-git-repo-check"]
-        # --ephemeral（票 11 E2E）：不写入用户全局线程存储，避免与用户自己
-        # 的 codex 交互会话 / app-server 共抢 active writer 导致会话初始化失败
+        # #17 STAGE-1：不再带 --ephemeral；线程存储按任务 CODEX_HOME 隔离（见 _thread_home）
         # T18：任务级单一可写根给定则 -C 指向它（覆盖共享 .git + worktree），否则退回 workspace
         root = sandbox_root or ws
         return [self._cli, "exec", "-C", root, "-s", self._sandbox(task, run),
-                "--json", "--skip-git-repo-check", "--ephemeral"]
+                "--json", "--skip-git-repo-check"]
 
     @staticmethod
     def _sandbox(task: dict[str, Any], run: dict[str, Any]) -> str:
@@ -398,9 +458,10 @@ class CodexAdapter(EngineAdapter):
             return "workspace-write"
         return "read-only"
 
-    async def _start(self, cmd: list[str], ws: str) -> Any:
+    async def _start(self, cmd: list[str], ws: str,
+                     env: dict[str, str] | None = None) -> Any:
         if self._spawn is not None:
-            return await self._spawn(cmd, ws)
+            return await self._spawn(cmd, ws, env)
         resolved = shutil.which(self._cli)
         if resolved is None:
             raise EngineError(f"codex CLI 缺席：{self._cli!r}（shutil.which 未命中）")
@@ -417,6 +478,9 @@ class CodexAdapter(EngineAdapter):
         cfn = getattr(subprocess, "CREATE_NO_WINDOW", None)
         if cfn:
             kwargs["creationflags"] = cfn
+        # #17 STAGE-1：任务级 CODEX_HOME 经全量环境 + 覆盖项传入子进程
+        if env:
+            kwargs["env"] = env
         # Python 3.14 Windows proactor：create_subprocess_exec 报 WinError 5（实测），
         # 改线程池 + 同步 Popen，经 _PopenBridge 提供 execute() 使用的异步进程面
         #（语义不变：不拼 shell、参数数组、CREATE_NO_WINDOW、.cmd shim 经 cmd /c）

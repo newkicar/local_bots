@@ -182,7 +182,9 @@ def _default_engines(settings: Settings,
                     mcp_tiering: McpTiering | None = None) -> dict[str, EngineAdapter]:
     """票 02 挂 codex（外部 CLI，经 mimo2codex 网关）；票 05 在此加 jarvis。测试注入假引擎。"""
     return {
-        "codex": CodexAdapter(cli=settings.ld_codex_cli, mcp_tiering=mcp_tiering),
+        "codex": CodexAdapter(cli=settings.ld_codex_cli,
+                              mcp_tiering=mcp_tiering,
+                              codex_home_root=settings.ld_data_dir / "codex-home"),
         "jarvis": JarvisAdapter(settings.checkpoints_db_path),
     }
 

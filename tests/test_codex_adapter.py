@@ -8,6 +8,7 @@ import shutil
 import socket
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -102,8 +103,9 @@ class FakeSpawn:
         self.calls: list[dict] = []
         self.last_proc: FakeProc | None = None
 
-    async def __call__(self, cmd: list[str], cwd: str) -> FakeProc:
-        self.calls.append({"cmd": list(cmd), "cwd": cwd})
+    async def __call__(self, cmd: list[str], cwd: str,
+                       env: dict[str, str] | None = None) -> FakeProc:
+        self.calls.append({"cmd": list(cmd), "cwd": cwd, "env": env})
         self.last_proc = FakeProc(self.events, rc=self.rc, stderr=self.stderr,
                                   block_stdout=self.block_stdout)
         return self.last_proc
@@ -149,7 +151,13 @@ def test_codex_submit_lifecycle_flags_stdin_ledger():
         assert cmd[cmd.index("-C") + 1] == t["workspace"]
         assert cmd[cmd.index("-s") + 1] == "read-only"
         assert "--json" in cmd and "--skip-git-repo-check" in cmd
-        assert "--ephemeral" in cmd  # 票 11 E2E：一次性任务不写全局线程存储
+        assert "--ephemeral" not in cmd  # #17 STAGE-1：任务级 --ephemeral 已去掉
+        env = spawn.calls[0]["env"]
+        assert env and Path(env["CODEX_HOME"]).name == t["task_id"]
+        assert os.path.isdir(env["CODEX_HOME"])
+        assert any(e["kind"] == "codex_thread_storage"
+                   and e["path"] == env["CODEX_HOME"]
+                   for e in t["runs"][0]["side_effects"])
         assert spawn.last_proc.stdin.data.decode("utf-8") == "只回复一个词：OK"
         assert any(e["kind"] == "shell" for e in t["runs"][0]["side_effects"])
 
@@ -172,6 +180,9 @@ def test_codex_followup_resumes_thread_without_c_s():
         assert cmd2[1] == "exec" and cmd2[2] == "resume" and cmd2[3] == "01TESTTHREAD"
         assert "-C" not in cmd2 and "-s" not in cmd2
         assert "--ephemeral" not in cmd2  # resume 需读持久化线程，不带 ephemeral
+        assert "--ephemeral" not in spawn.calls[0]["cmd"]
+        c0, c1 = spawn.calls[0], spawn.calls[1]
+        assert c0["env"]["CODEX_HOME"] == c1["env"]["CODEX_HOME"]
         assert spawn.last_proc.stdin.data.decode("utf-8") == "第二步"
 
 
@@ -334,11 +345,12 @@ async def test_codex_long_json_event_line_real_pipe():
     )
 
     class _RealPipeSpawn:
-        async def __call__(self, cmd, cwd):
+        async def __call__(self, cmd, cwd, env=None):
             return await asyncio.create_subprocess_exec(
                 sys.executable, "-c", program,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE)
+                stderr=asyncio.subprocess.PIPE,
+                env=env)
 
     adapter = CodexAdapter(cli="python", spawn=_RealPipeSpawn())
     ws = os.path.join("tests", "tmp_workspace", "ws_long_line_codex")
@@ -377,8 +389,8 @@ async def test_codex_crash_path_kills_process_tree():
         def __init__(self):
             self.calls = []
 
-        async def __call__(self, cmd, cwd):
-            self.calls.append((cmd, cwd))
+        async def __call__(self, cmd, cwd, env=None):
+            self.calls.append((cmd, cwd, env))
             proc.stdout = _CrashRead(proc.stdout)
             return proc
 
@@ -406,39 +418,102 @@ async def test_codex_crash_path_kills_process_tree():
 
 # ---------------------------------------------------------------------------
 # TICKET_11B: 新任务 --ephemeral 避全局 thread-store writer 冲突（resume 不带）
-# ---------------------------------------------------------------------------
+# #17 STAGE-1：按任务 CODEX_HOME 隔离线程存储（新任务与 resume 同址、可 resume）
 
-async def test_codex_new_task_ephemeral_resume_persisted():
-    """一次性后台任务（无 thread）带 --ephemeral：不写 ~/.codex 全局线程存储，不再与
-    用户自己的 codex 会话/惑这冲突（thread-store conflict: active writer）；
-    resume 路径必须读已持久化线程，不带 --ephemeral。"""
+def _ctx17(task_id: str, ws: str, run_id: str):
     from app.adapters.base import RunHooks
 
-    spawn = FakeSpawn(events=_codex_events())
-    adapter = CodexAdapter(cli="codex", spawn=spawn)
-    ws = os.path.join("tests", "tmp_workspace", "ws_eph_codex")
-    os.makedirs(ws, exist_ok=True)
+    task = {"task_id": task_id, "workspace": ws, "instruction": "x",
+            "engine_thread_id": None, "writes_authorized": False}
+    run = {"run_id": run_id}
+    effects: list[dict] = []
 
     class _Dispatcher:
-        async def thread_bound(self, task_id, thread_id):
-            pass
+        async def thread_bound(self, tid, thread_id):
+            task["engine_thread_id"] = thread_id
 
-        async def record_side_effect(self, run_id, kind, detail, path=None):
-            pass
+        async def record_side_effect(self, rid, kind, detail, path=None):
+            effects.append({"kind": kind, "detail": detail, "path": path})
 
-    hooks = RunHooks({"task_id": "Teph", "workspace": ws},
-                     {"run_id": "Reph"}, _Dispatcher())
-    task = {"task_id": "Teph", "workspace": ws, "instruction": "x",
-            "engine_thread_id": None, "writes_authorized": False}
-    run = {"run_id": "Reph"}
-    await adapter.execute(task, run, None, hooks)
-    task2 = dict(task)
-    task2["engine_thread_id"] = "01TESTTHREAD"
-    await adapter.execute(task2, run, "01TESTTHREAD", hooks)
-    new_cmd = spawn.calls[0]["cmd"]
-    resume_cmd = spawn.calls[1]["cmd"]
-    assert "--ephemeral" in new_cmd
-    assert "--ephemeral" not in resume_cmd
+    return task, run, RunHooks(task, run, _Dispatcher()), effects
+
+
+async def test_codex_thread_storage_isolated_per_task():
+    """两个任务的线程存储互不可见、互不覆盖；同任务 resume 落回原 CODEX_HOME。"""
+    base = os.path.abspath(os.path.join("tests", "tmp_workspace", "i17_iso"))
+    root = os.path.join(base, "codex-home")
+    ws_a, ws_b = os.path.join(base, "ws_a"), os.path.join(base, "ws_b")
+    os.makedirs(ws_a, exist_ok=True)
+    os.makedirs(ws_b, exist_ok=True)
+    try:
+        spawn_a = FakeSpawn(events=_codex_events())
+        adapter_a = CodexAdapter(cli="codex", spawn=spawn_a, codex_home_root=root)
+        task_a, run_a, hooks_a, fx_a = _ctx17("TA17", ws_a, "RA17")
+        await adapter_a.execute(task_a, run_a, None, hooks_a)
+        home_a = Path(spawn_a.calls[0]["env"]["CODEX_HOME"])
+        assert home_a.name == "TA17" and home_a.parent == Path(root)
+        assert os.path.isdir(home_a)
+
+        spawn_b = FakeSpawn(events=_codex_events())
+        adapter_b = CodexAdapter(cli="codex", spawn=spawn_b, codex_home_root=root)
+        task_b, run_b, hooks_b, fx_b = _ctx17("TB17", ws_b, "RB17")
+        await adapter_b.execute(task_b, run_b, None, hooks_b)
+        home_b = Path(spawn_b.calls[0]["env"]["CODEX_HOME"])
+        assert home_b.name == "TB17" and home_b.parent == Path(root)
+        assert home_a != home_b
+
+        marker = home_a / "sessions" / "rollout-01A.jsonl"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("A", encoding="utf-8")
+        assert not (home_b / "sessions").exists()  # 任务 B 看不到任务 A 的线程存储
+
+        task_a["engine_thread_id"] = "01TESTTHREAD"
+        await adapter_a.execute(task_a, run_a, "01TESTTHREAD", hooks_a)
+        resume_cmd = spawn_a.calls[1]["cmd"]
+        assert resume_cmd[resume_cmd.index("resume") + 1] == "01TESTTHREAD"
+        assert spawn_a.calls[1]["env"]["CODEX_HOME"] == str(home_a)
+
+        for calls in (spawn_a.calls, spawn_b.calls):
+            for call in calls:
+                assert "--ephemeral" not in call["cmd"]
+        assert any(e["kind"] == "codex_thread_storage" and e["path"] == str(home_a)
+                   for e in fx_a)
+        assert any(e["kind"] == "codex_thread_storage" and e["path"] == str(home_b)
+                   for e in fx_b)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+async def test_codex_thread_home_materializes_user_config_surface(monkeypatch):
+    """任务 CODEX_HOME 物化用户配置面（config/auth/hooks 与 skills/agents/rules）；
+    sessions 等状态目录永不复制（任务隔离，#17）。"""
+    base = os.path.abspath(os.path.join("tests", "tmp_workspace", "i17home"))
+    user_home, ws = os.path.join(base, "user-home"), os.path.join(base, "ws")
+    root = os.path.join(base, "codex-home")
+    os.makedirs(os.path.join(user_home, "sessions"))
+    os.makedirs(os.path.join(user_home, "skills"))
+    os.makedirs(ws, exist_ok=True)
+    for name in ("config.toml", "auth.json", "hooks.json"):
+        body = "{}\n" if name.endswith(".json") else "[m]\n"
+        Path(user_home, name).write_text(body, encoding="utf-8")
+    Path(user_home, "sessions", "rollout.jsonl").write_text("x\n", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", user_home)
+    try:
+        spawn = FakeSpawn(events=_codex_events())
+        adapter = CodexAdapter(cli="codex", spawn=spawn, codex_home_root=root)
+        task, run, hooks, fx = _ctx17("TM17", ws, "RM17")
+        await adapter.ensure_thread(task, run, hooks)
+        await adapter.execute(task, run, None, hooks)
+        home = Path(spawn.calls[0]["env"]["CODEX_HOME"])
+        assert home.name == "TM17"
+        for name in ("config.toml", "auth.json", "hooks.json"):
+            assert (home / name).is_file()
+        assert (home / "skills").is_dir()
+        assert not (home / "sessions").exists()
+        assert any(e["kind"] == "codex_thread_storage" and e["path"] == str(home)
+                   for e in fx)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 # T18: Windows drive-letter casing — ledger lowercase path broke codex sandbox exec;
 # canonical_case_path restores the on-disk real case at the adapter entry (idempotent,
