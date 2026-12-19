@@ -123,7 +123,7 @@ def test_codex_capabilities_honest():
 def test_codex_delegated_only_top_level_explicit_failure():
     spawned: list = []
 
-    async def spawn(cmd: list, cwd: str):
+    async def spawn(cmd: list, cwd: str, env: dict | None = None):
         spawned.append(cmd)
         raise AssertionError("delegated_only profile 绝不得启动 CLI")
 
