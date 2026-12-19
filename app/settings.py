@@ -63,6 +63,14 @@ class Settings(BaseSettings):
     ld_factory_rolling_limit: int = 2
     # #20：codex 远端 MCP server required 声明（分号分隔；默认空 = 全 optional ≈ 现状降级）
     ld_mcp_required_servers: str = ""
+    # 票 15：mimo2codex 网关（8788）健康探测与派发前置校验
+    ld_factory_gateway_probe_enabled: bool = True
+    ld_factory_gateway_probe_url: str = ""
+    ld_factory_gateway_probe_interval_s: int = 30
+    ld_factory_gateway_probe_timeout_s: float = 3.0
+    # 宕机自启钩子（空=禁用；shell 执行）
+    ld_factory_gateway_startup_command: str = ""
+    ld_factory_gateway_hook_wait_s: float = 15.0
 
     @property
     def tasks_db_path(self) -> Path:
@@ -92,6 +100,13 @@ class Settings(BaseSettings):
     @property
     def factory_db_path(self) -> Path:
         return self.ld_data_dir / "factory.db"
+
+    @property
+    def factory_gateway_probe_url(self) -> str:
+        """票 15 探测 URL：未配置时从 LD_SECRETARY_BASE_URL 推导 + /models。
+        单一事实源（秘书与工厂共用同一 mimo2codex 网关，防配置漂移）。"""
+        url = self.ld_factory_gateway_probe_url.strip()
+        return url if url else self.ld_secretary_base_url.rstrip("/") + "/models"
 
 
 
