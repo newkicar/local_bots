@@ -27,6 +27,11 @@ from pathlib import Path
 from typing import Any
 
 from app.factory.dependency import DependencyError
+from app.factory.failure_classify import (
+    DEFAULT_RETRY_BACKOFF_S,
+    classify_failure,
+    reconcile_action,
+)
 from app.factory.github import GhError, GitHubGateway, redact_secrets
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.pr_verify import verify_pr_identity
@@ -298,7 +303,9 @@ class FactoryScheduler:
                  dependency_check: DependencyCheck | None = None,
                  rolling_limit: int = 2,
                  merge_controller: Any = None,
-                 reporter: Any = None) -> None:
+                 reporter: Any = None,
+                 retry_cap: int | None = None,
+                 retry_backoff_s: tuple[int, ...] | None = None) -> None:
         self._store = store
         self._gateway = gateway
         self._worktrees = worktrees
@@ -317,6 +324,17 @@ class FactoryScheduler:
         # 票 22：终态报告 reporter（透传给冷断器）
         self._reporter = reporter
         self._poll_lock = asyncio.Lock()
+
+        # #19 失败三分类：run 级有界重试（瞬时）上限与 backoff 秒序列（可配置，
+        # 默认 3 次 / 30s,2m,10m）；_pending_retries 存未触发的瞬时重试计时器
+        self._retry_cap = int(retry_cap) if retry_cap is not None \
+            else _MAX_DEV_RETRIES
+        self._backoff_s = tuple(
+            int(v) for v in (
+                retry_backoff_s
+                if retry_backoff_s is not None
+                else DEFAULT_RETRY_BACKOFF_S))
+        self._pending_retries: dict[str, dict[str, Any]] = {}
 
     @property
     def rolling_limit(self) -> int:
@@ -1079,9 +1097,14 @@ class FactoryScheduler:
     # ---------- 失败与通知 ----------
 
     async def on_task_failed(self, issue_id: str, task_id: str, error: str) -> None:
-        """开发任务失败：DEVELOPING → BLOCKED + 审计事件（幂等键去重）。"""
+        """开发任务失败：#19 三分类路由——瞬时 → run 级有界重试（不消耗
+        issue 级 BLOCKED）；致命/未知 → BLOCKED + 审计事件（幂等键去重）。"""
         issue = await self._store.get_issue(issue_id)
         if issue is None or issue["state"] != "DEVELOPING":
+            return
+        cls = classify_failure(error)
+        if cls == "transient":
+            await self._transient_failed(issue, task_id, error)
             return
         try:
             await self._store.transition_issue(
@@ -1092,7 +1115,119 @@ class FactoryScheduler:
         await self._store.append_event(
             "task_failed", issue_id, "DEVELOPING", "BLOCKED",
             idem_key=f"task-failed:{issue_id}:{task_id}",
-            result=redact_secrets(error)[-120:])
+            result=(f"class={cls};{redact_secrets(error)[-120:]}"))
+
+    # ---------- #19 瞬时失败：run 级有界重试（backoff 后自动 resume） ----------
+
+    async def _transient_failed(self, issue: dict[str, Any], task_id: str,
+                                error: str) -> None:
+        """#19 瞬时失败（断流/网关抖动/可选 MCP）：run 级有界重试。
+
+        重试次数 = task_retry 流水计数；未达 cap 记 task_failed +
+        task_retry_scheduled 事件并排程 backoff 自动重试；达到 cap 降级
+        BLOCKED（原因 retry-exhausted，监控可见）。
+        """
+        issue_id = issue["issue_id"]
+        retries = len(await self._store.events("task_retry", issue_id))
+        if retries >= self._retry_cap:
+            await self._block_retry_exhausted(issue, task_id, retries)
+            return
+        retry_no = retries + 1
+        backoff = self._backoff_seconds(retry_no)
+        await self._store.append_event(
+            "task_failed", issue_id, "DEVELOPING", "DEVELOPING",
+            idem_key=f"task-failed:{issue_id}:{task_id}",
+            result=(f"class=transient;retry={retry_no};backoff={backoff}s;"
+                    f"error={redact_secrets(error)[-120:]}"))
+        await self._schedule_transient_retry(issue, task_id, retry_no, backoff)
+
+    async def _block_retry_exhausted(self, issue: dict[str, Any],
+                                     task_id: str, retries: int) -> None:
+        """#19 瞬时重试耗尽：BLOCKED + task_retry_exhausted 事件（retry-exhausted）。"""
+        await self._block_issue(
+            issue, "task-retry-exhausted", "task_retry_exhausted",
+            (f"retry-exhausted: 瞬时自动重试 {retries} 次耗尽"
+             f"（上限 {self._retry_cap}），BLOCKED"))
+
+    async def _schedule_transient_retry(self, issue: dict[str, Any],
+                                        task_id: str, retry_no: int,
+                                        backoff: int) -> None:
+        """#19 排程瞬时重试：task_retry_scheduled 事件 + backoff 后自动走
+        run 级 resume/快照链（#18 兼容：同线程 resume 优先、快照兜底）。"""
+        issue_id = issue["issue_id"]
+        await self._store.append_event(
+            "task_retry_scheduled", issue_id, "DEVELOPING", "DEVELOPING",
+            idem_key=f"task-retry-scheduled:{issue_id}:{retry_no}",
+            result=(f"class=transient;retry={retry_no};backoff={backoff}s;"
+                    f"task_id={task_id}"))
+        rec: dict[str, Any] = {
+            "task_id": task_id, "retry_no": retry_no,
+            "backoff_s": backoff, "timer": None,
+        }
+        self._pending_retries[issue_id] = rec
+        rec["timer"] = asyncio.create_task(self._fire_scheduled_retry(issue_id))
+
+    async def _fire_scheduled_retry(self, issue_id: str) -> None:
+        """#19 backoff 到期触发瞬时重试：重读 issue/任务状态防重复触发。
+
+        记录被更新的排程取代（is 检查）则不触发；异常只记日志（孤儿通道
+        兜底），不阻断进程。
+        """
+        rec = self._pending_retries.get(issue_id)
+        if rec is None:
+            return
+        try:
+            await asyncio.sleep(rec["backoff_s"])
+            if self._pending_retries.get(issue_id) is not rec:
+                return  # 休眠期间被更新的排程取代，不重复触发
+            row = await self._store.get_issue(issue_id)
+            if row is None or row["state"] not in ("DEVELOPING", "CLAIMED"):
+                return
+            task = await self._last_dev_task(issue_id)
+            if (task is None or task.get("task_id") != rec["task_id"]
+                    or task.get("status") != "failed"):
+                return  # 任务已被更新任务取代或状态已消费
+            retries = len(await self._store.events("task_retry", issue_id))
+            if retries >= self._retry_cap:
+                await self._block_retry_exhausted(row, rec["task_id"], retries)
+                return
+            await self._retry_dev_task(
+                row, task, class_tag="transient", backoff_s=rec["backoff_s"])
+        except Exception:
+            logger.exception(
+                "瞬时重试触发异常（有界重试中断，孤儿通道兜底）: %s", issue_id)
+        finally:
+            if self._pending_retries.get(issue_id) is rec:
+                self._pending_retries.pop(issue_id, None)
+
+    async def cancel_pending_retries(self) -> int:
+        """#19 收尾取消全部未触发的瞬时重试计时器（返回数量；孤儿通道接管）。
+
+        计数在取消前完成：被取消的计时器 finally 会自弹记录，await 之后
+        再计数恒为 0。
+        """
+        count = len(self._pending_retries)
+        for issue_id, rec in list(self._pending_retries.items()):
+            timer = rec.get("timer")
+            if isinstance(timer, asyncio.Task) and not timer.done():
+                timer.cancel()
+        for issue_id, rec in list(self._pending_retries.items()):
+            timer = rec.get("timer")
+            if isinstance(timer, asyncio.Task):
+                try:
+                    await timer
+                except asyncio.CancelledError:
+                    # 计时器由本方法取消：其 finally 已自弹记录，
+                    # 吞掉外抛的取消信号并留 debug 日志（S110/BLE001）
+                    logger.debug("瞬时重试计时器取消未触发: issue=%s", issue_id)
+        self._pending_retries.clear()
+        return count
+
+    def _backoff_seconds(self, retry_no: int) -> int:
+        """#19 第 n 次重试 backoff 秒：索引越界截到末项（序列可配置）。"""
+        if not self._backoff_s:
+            return 0
+        return int(self._backoff_s[min(retry_no, len(self._backoff_s)) - 1])
 
     async def on_task_state(self, event: dict[str, Any]) -> None:
         """TaskManager notify 生产入口；工厂侧异常不阻断任务状态机。"""
@@ -1191,6 +1326,12 @@ class FactoryScheduler:
             await self.finish_dev_task(issue_id, task["task_id"])
             return "completed-finished"
         if status == "failed":
+            prev_cls = classify_failure(str(task.get("error") or ""))
+            if reconcile_action(prev_cls) == "block":
+                return await self._block_issue(
+                    row, "task-reconcile-fatal", "task_reconcile_fatal",
+                    ("前置失败为致命类（class=fatal），核对时直接 BLOCKED："
+                     + redact_secrets(str(task.get("error") or ""))[:120]))
             retries = len(await self._store.events("task_retry", issue_id))
             if retries < _MAX_DEV_RETRIES:
                 return await self._retry_dev_task(row, task)
@@ -1201,7 +1342,6 @@ class FactoryScheduler:
             # T24：重启孤儿——任务与其活动 run 落 failed，走既有自动重试链
             # （复用 task_retry 流水；重试耗尽/阻断为安全门，不绕过）。
             return await self._reconcile_orphan_dev_task(row, task)
-        return "inflight-no-action"
         return "inflight-no-action"
 
     async def _reconcile_orphan_dev_task(self, row: dict[str, Any],
@@ -1290,7 +1430,9 @@ class FactoryScheduler:
         return "merged" if pr.get("merged") else str(pr.get("state") or "unknown")
 
     async def _retry_dev_task(self, row: dict[str, Any],
-                              task: dict[str, Any]) -> str:
+                              task: dict[str, Any],
+                              class_tag: str | None = None,
+                              backoff_s: int | None = None) -> str:
         """自动重试：复用既有 worktree，记 task_retry 事件。
 
         #18：重试前生成只读 worktree 进度快照并按「接着做」框架注入指令；
@@ -1355,12 +1497,18 @@ class FactoryScheduler:
             new_task["runs"][-1]["run_id"],
             {"kind": "retry_snapshot", "retry": retries,
              "path": path, "snapshot": snapshot_status(snapshot)})
+        extra = ""
+        if class_tag is not None:
+            extra += f";class={class_tag}"
+        if backoff_s is not None:
+            extra += f";backoff={backoff_s}s"
         await self._store.append_event(
             "task_retry", issue_id, row["state"], row["state"],
             idem_key=f"task-retry:{issue_id}:{retries}",
             result=(f"task_id={new_task['task_id']};retry={retries};"
                     f"prev_error={redact_secrets(str(task.get('error') or 'unknown'))[:80]};"
-                    f"path={path};snapshot={snapshot_status(snapshot)}"))
+                    f"path={path};snapshot={snapshot_status(snapshot)}"
+                    f"{extra}"))
         return f"retry-{retries}"
 
     async def _reconcile_review_side(self, row: dict[str, Any]) -> str:
