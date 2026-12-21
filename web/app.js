@@ -758,6 +758,7 @@ H("btn-refresh-results").addEventListener("click", refreshResults);
 
 /* ---------- 工厂面板 ---------- */
 async function refreshFactory() {
+  refreshFactoryDashboard();
   // 工单 factory-conv-filter：随左侧对话圈定——activeConv 非空时按对话统计 issue
   const conv = state.activeConv;
   const q = conv ? "?conversation_id=" + encodeURIComponent(conv) : "";
@@ -871,4 +872,179 @@ if (state.token) {
   loadConversations();
 } else {
   showLogin("");
+}
+/* ---------- 票 14：端到端执行监控台（只读） ---------- */
+const fdash = { cursor: null, limit: 50 };
+
+function fdashSec(id, title) {
+  const s = document.createElement("section");
+  s.className = "fdash-sec";
+  s.id = id;
+  s.innerHTML = "<h4>" + esc(title) + "</h4>";
+  H("factory-dashboard").appendChild(s);
+  return s;
+}
+
+async function refreshFactoryDashboard() {
+  const conv = state.activeConv;
+  const q = conv ? "?conversation_id=" + encodeURIComponent(conv) : "";
+  let snap;
+  try { snap = await api("/api/factory/dashboard" + q); } catch { return; }
+  const box = H("factory-dashboard");
+  box.innerHTML = "";
+  fdash.cursor = null;
+  renderFdashOverview(snap, fdashSec("fdash-overview", "总览"));
+  renderFdashIssues(snap, fdashSec("fdash-issues", "Issue 列表"));
+  renderFdashApprovals(snap, fdashSec("fdash-approvals", "审批等待"));
+  renderFdashTimelineHead(snap, fdashSec("fdash-timeline", "时间线"));
+  fdashLoadTimeline(true);
+}
+
+function renderFdashOverview(s, sec) {
+  const ts = s.task_status || {};
+  const cov = s.event_coverage === "truncated" ? "截断" : "完整";
+  const grid = document.createElement("div");
+  grid.className = "fdash-grid";
+  [["活跃任务", ts.active], ["排队任务", ts.queued],
+   ["卡滞阈值（分钟）", s.stall_threshold_min],
+   ["事件覆盖", cov], ["生成时间", s.generated_at]]
+  .forEach(([k, v]) => {
+    const c = document.createElement("div");
+    c.className = "card fdash-kpi";
+    c.innerHTML = "<div class=\"kv\"><b>" + esc(String(k)) + "</b></div>"
+      + "<div class=\"kv fdash-state\">" + esc(String(v === null || v === undefined ? "未知" : v)) + "</div>";
+    grid.appendChild(c);
+  });
+  sec.appendChild(grid);
+  const n = (s.issues || []).length + (s.approvals || []).length + (s.prs || []).length;
+  if (n === 0) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "暂无监控数据";
+    sec.appendChild(e);
+  }
+}
+
+async function fdashIssueDetail(iid) {
+  const p = H("fdash-detail-" + iid);
+  if (!p) return;
+  p.textContent = "加载中…";
+  let d;
+  try { d = await api("/api/factory/dashboard/issues/" + encodeURIComponent(iid)); }
+  catch { p.textContent = "详情不可用"; return; }
+  p.innerHTML = "";
+  const b = d.issue;
+  const rows = [["上游依赖", (b.upstreams || []).length ? b.upstreams.map(u => "#" + u.gh_issue_number + " " + u.state_label).join("、") : "无"],
+    ["重试次数", b.retry_count],
+    ["PR", b.pr_number ? "#" + b.pr_number : "无"],
+    ["等待判定", b.waiting_view && b.waiting_view.wait_reason ? b.waiting_view.wait_reason : "无"]];
+  const evs = (d.events || []).slice(-5)
+    .map(e => e.kind + " → " + (e.to_state || "-")).join("；");
+  rows.push(["最近事件", evs || "无"]);
+  rows.forEach(([k, v]) => {
+    const r = document.createElement("div");
+    r.className = "kv";
+    r.innerHTML = "<b>" + esc(String(k)) + "</b> " + esc(String(v));
+    p.appendChild(r);
+  });
+}
+
+function renderFdashIssues(s, sec) {
+  const list = s.issues || [];
+  if (!list.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "暂无 issue";
+    sec.appendChild(e);
+    return;
+  }
+  list.forEach(b => {
+    const c = document.createElement("div");
+    c.className = "card fdash-issue";
+    const dev = b.dev_task || {};
+    const pr = b.pr_number ? " PR#" + b.pr_number : "";
+    c.innerHTML = "<div class=\"kv\"><b>" + esc(b.repo_id)
+      + "</b> #" + esc(String(b.gh_issue_number === null ? "?" : b.gh_issue_number))
+      + " <span class=\"fdash-state\">" + esc(b.state_label || b.state || "未知") + "</span></div>"
+      + "<div class=\"kv fdash-mut\">分支 " + esc(dev.branch || "无")
+      + " · 任务 " + esc(dev.status_label || dev.status || "未知")
+      + (dev.retry_count ? " · 重试×" + dev.retry_count : "") + pr + "</div>";
+    c.style.cursor = "pointer";
+    c.title = "点击查看全貌";
+    const iid = b.issue_id;
+    c.addEventListener("click", () => {
+      let p = H("fdash-detail-" + iid);
+      if (!p) {
+        p = document.createElement("div");
+        p.className = "fdash-detail";
+        p.id = "fdash-detail-" + iid;
+        c.after(p);
+        fdashIssueDetail(iid);
+      } else { p.style.display = p.style.display === "none" ? "" : "none"; }
+    });
+    sec.appendChild(c);
+  });
+}
+
+function renderFdashApprovals(s, sec) {
+  const list = s.approvals || [];
+  if (!list.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "无挂起审批";
+    sec.appendChild(e);
+    return;
+  }
+  list.forEach(a => {
+    const c = document.createElement("div");
+    c.className = "card fdash-approval";
+    const wait = a.waited_minutes === null || a.waited_minutes === undefined
+      ? "等待中" : "已等待 " + a.waited_minutes + " 分钟";
+    const tmo = a.timed_out ? " · 已超时" : "";
+    c.innerHTML = "<div class=\"kv\"><b>" + esc(String(a.kind || "未知"))
+      + "</b> " + esc(String(a.path || ""))
+      + (a.issue_id ? " · " + esc(a.issue_id) : "") + "</div>"
+      + "<div class=\"kv fdash-mut\">" + esc(wait + tmo)
+      + " · 任务 " + esc(a.task_status || "未知")
+      + (a.wait_reason ? " · " + esc(a.wait_reason) : "") + "</div>";
+    sec.appendChild(c);
+  });
+}
+
+function renderFdashTimelineHead(s, sec) {
+  const head = document.createElement("div");
+  head.className = "fdash-tl";
+  sec.appendChild(head);
+  const more = document.createElement("button");
+  more.className = "ghost fdash-more";
+  more.textContent = "加载更多";
+  more.addEventListener("click", () => fdashLoadTimeline(false));
+  sec.appendChild(more);
+  fdash.more = more;
+}
+
+async function fdashLoadTimeline(reset) {
+  if (reset) fdash.cursor = null;
+  const sec = H("fdash-timeline");
+  const head = sec.querySelector(".fdash-tl");
+  if (reset) head.innerHTML = "";
+  const more = fdash.more;
+  const conv = state.activeConv;
+  let q = "?limit=" + fdash.limit;
+  if (fdash.cursor !== null) q += "&before=" + fdash.cursor;
+  if (conv) q += "&conversation_id=" + encodeURIComponent(conv);
+  let t;
+  try { t = await api("/api/factory/dashboard/timeline" + q); } catch { return; }
+  if (reset) more.style.display = "none";
+  (t.events || []).forEach(e => {
+    const d = document.createElement("div");
+    d.className = "kv";
+    const at = e.ts ? String(e.ts).slice(5, 16) : "";
+    d.innerHTML = "<b>" + esc(at) + "</b> " + esc(e.object_id || "")
+      + " [" + esc(e.kind || "") + "] → " + esc(e.to_state || "-");
+    head.appendChild(d);
+  });
+  if (!reset) more.style.display = "none";
+  fdash.cursor = t.next_cursor;
+  if (more) more.style.display = t.next_cursor ? "" : "none";
 }
