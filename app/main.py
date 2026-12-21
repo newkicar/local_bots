@@ -34,6 +34,7 @@ from app.auto_approve import MODES, AutoApprover
 from app.cli_validator import validate_cli
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
+from app.factory.dashboard import FactoryDashboard
 from app.factory.dependency import DependencyGate
 from app.factory.github import GhError, GitHubGateway
 from app.factory.intake import IntakeService
@@ -290,6 +291,7 @@ def create_app(
         rolling_limit=settings.ld_factory_rolling_limit)
     # 票 16：解除 BLOCKED + 重新派发（人工决策通道，human_transition 留审计）
     unblock = UnblockService(factory_store, scheduler)
+    dashboard = FactoryDashboard(factory_store, tm, gate, gateway)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
     intake = IntakeService(
@@ -521,6 +523,7 @@ def create_app(
     app.state.factory_stop = factory_stop
     app.state.factory_intake = intake
     app.state.factory_unblock = unblock  # 票 16
+    app.state.factory_dashboard = dashboard  # 票 14
 
     async def _auth(request: Request) -> None:
         header = request.headers.get("authorization", "")
@@ -832,6 +835,38 @@ def create_app(
                 "breaker_active": any(r["integration_breaker"] for r in rows),
                 "rolling_limit": scheduler.rolling_limit,
                 "projects": rows}
+
+    @app.get("/api/factory/dashboard", dependencies=[auth])
+    async def factory_dashboard(
+            conversation_id: str | None = None) -> dict[str, Any]:
+        """端到端执行监控台（票 14）：只读聚合，
+        不推进状态机；对话视图把台账圈定到该对话。"""
+        return await app.state.factory_dashboard.snapshot(
+            conversation_id=conversation_id)
+
+    @app.get("/api/factory/dashboard/issues/{issue_id}",
+            dependencies=[auth])
+    async def factory_dashboard_issue(
+            issue_id: str) -> dict[str, Any]:
+        """单 issue 全貌：简报 + 项目 + worktree + 最近事件。"""
+        detail = await app.state.factory_dashboard.issue_detail(issue_id)
+        if detail is None:
+            raise HTTPException(status_code=404,
+                                detail=f"issue not found: {issue_id}")
+        return detail
+
+    @app.get("/api/factory/dashboard/timeline", dependencies=[auth])
+    async def factory_dashboard_timeline(
+            issue_id: str | None = None,
+            repo_id: str | None = None,
+            conversation_id: str | None = None,
+            before: int | None = None,
+            limit: int = 50) -> dict[str, Any]:
+        """事件流水游标分页（event_id 降序；过滤为
+        issue / repo / conversation 交集）。"""
+        return await app.state.factory_dashboard.timeline(
+            issue_id=issue_id, repo_id=repo_id,
+            conversation_id=conversation_id, before=before, limit=limit)
 
     @app.post("/api/factory/breaker/clear", dependencies=[auth])
     async def factory_breaker_clear(body: FactoryBreakerClear) -> dict[str, Any]:

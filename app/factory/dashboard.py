@@ -1,0 +1,806 @@
+"""工厂端到端执行监控台（只读聚合层，#14）。
+
+只读 FactoryStore 台账（issue / worktree / merge / request / 事件流水）、
+TaskManager、ApprovalGate 与 GitHubGateway，聚合工厂整体执行态势；
+不写任何库、不推进任何状态机（Scheduler/Dispatcher/ApprovalGate/
+MergeController/Janitor 的执行链路一律不动）。拿不到的部分
+（GitHub 不可达、任务缺失、时间戳不可解析）统一返回 Unknown/Unavailable，
+绝不填虚构状态。
+"""
+
+from datetime import UTC, datetime
+from typing import Any
+
+from app.approval import ApprovalGate
+from app.factory.github import GhError, GitHubGateway
+from app.factory.store import FactoryStore
+from app.task_manager import TaskManager
+
+# ---- issue 状态中文标签（未知态回退原值） ----
+_ISSUE_STATE_LABELS: dict[str, str] = {
+    "PLANNING": "规划中",
+    "WAITING_DEPENDENCY": "等待依赖",
+    "READY": "就绪",
+    "CLAIMED": "已领取",
+    "DEVELOPING": "开发中",
+    "PR_OPEN": "PR已开",
+    "REVIEWING": "评审中",
+    "WAITING_CI": "等待CI",
+    "NEEDS_FIX": "待修复",
+    "MERGE_READY": "可合并",
+    "NEEDS_REBASE": "需变基",
+    "MERGING": "合并中",
+    "VERIFYING_BASE": "校验基线",
+    "DONE": "已完成",
+    "CLEANUP_ELIGIBLE": "待清理",
+    "PAUSED": "已暂停",
+    "BLOCKED": "已阻塞",
+    "CANCELLED": "已取消",
+    "INTEGRATION_FAILED": "集成失败",
+    "CLEANED": "已清理",
+}
+
+_COMPLETED_STATES = {"DONE", "CLEANED"}
+_WAITING_STATES = {"WAITING_DEPENDENCY", "WAITING_CI", "NEEDS_REBASE"}
+
+_TASK_STATE_LABELS: dict[str, str] = {
+    "queued": "排队中",
+    "running": "执行中",
+    "waiting-approval": "等待审批",
+    "interrupted": "已中断",
+    "reported": "已完成",
+    "failed": "失败",
+    "cancelled": "已取消",
+    "rejected": "已拒绝",
+    "unknown": "未知",
+}
+
+# 视为「仍在活动」的 task 状态（卡滞判定的范围）
+_ACTIVE_TASK_STATES = {"queued", "running", "waiting-approval", "interrupted"}
+
+# CI conclusion 分类
+_CI_PASSED = {"success", "neutral", "skipped"}
+_CI_FAILED = {"failure", "cancelled", "timed_out", "action_required"}
+
+# 事件聚合上限：IN 子句按 500 一块，总量封顶 5000（超出标记 truncated）
+_EVENT_CHUNK = 500
+_EVENT_CAP = 5000
+
+# issue 详情页事件条数上限
+_DETAIL_EVENT_CAP = 200
+
+
+def _label_issue(state: str | None) -> str:
+    """issue 状态 → 中文标签；未知态回退原值，缺失回退「未知」。"""
+    if state is None:
+        return "未知"
+    return _ISSUE_STATE_LABELS.get(state, state)
+
+
+def _label_task(status: str | None) -> str:
+    """task 状态 → 中文标签；未知态回退原值，缺失回退「未知」。"""
+    if status is None:
+        return "未知"
+    return _TASK_STATE_LABELS.get(status, status)
+
+
+def _parse_result(result: str | None) -> dict[str, str]:
+    """解析事件 result（分号分隔 k=v；值内可含 =，按首个 = 切分）。"""
+    out: dict[str, str] = {}
+    if not result:
+        return out
+    for part in str(result).split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        key, _, value = part.partition("=")
+        key = key.strip()
+        if key:
+            out[key] = value
+    return out
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    """解析 ISO 时间戳；naive 视为 UTC；解析失败返回 None（不猜）。"""
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _stalled(now: datetime, ts, threshold_min: float) -> bool | None:
+    """是否超过卡滞阈值；时间戳不可解析返回 None（不猜）。"""
+    parsed = ts if isinstance(ts, datetime) else _parse_iso(ts)
+    if parsed is None:
+        return None
+    return (now - parsed).total_seconds() > threshold_min * 60.0
+
+
+def _minutes_since(now: datetime, ts: str | None) -> float | None:
+    parsed = _parse_iso(ts)
+    if parsed is None:
+        return None
+    return round((now - parsed).total_seconds() / 60.0, 1)
+
+
+def _timed_out(timeout_at: str | None, now: datetime) -> bool | None:
+    parsed = _parse_iso(timeout_at)
+    if parsed is None:
+        return None
+    return now > parsed
+
+
+def _to_int(value: Any, default: int | None = None) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _classify_checks(rows: list[dict] | None) -> str:
+    """CI 分类：任一 failed → failed；否则任一 pending → pending；否则 passed。"""
+    conclusions = [r.get("conclusion") for r in (rows or [])]
+    if any(c in _CI_FAILED for c in conclusions):
+        return "failed"
+    if any(c is None for c in conclusions):
+        return "pending"
+    return "passed"
+
+
+def _newer(old: dict, new: dict) -> bool:
+    """updated_at 较新则替换；不可解析视为不新（保守）。"""
+    o = _parse_iso(old.get("updated_at"))
+    n = _parse_iso(new.get("updated_at"))
+    if o is None or n is None:
+        return False
+    return n > o
+
+
+def _issue_events(
+        events_by_object: dict[str, list[dict]], issue_id: str,
+        worktree_ids: list[str]) -> list[dict]:
+    """issue 事件池 = 自身事件 + 名下 worktree 事件（按 event_id 降序）。"""
+    pool = list(events_by_object.get(issue_id, ()))
+    for wt in worktree_ids:
+        pool.extend(events_by_object.get(wt, ()))
+    pool.sort(key=lambda e: e["event_id"], reverse=True)
+    return pool
+
+
+def _blocked_evidence(pool: list[dict]) -> dict[str, Any] | None:
+    """池中最近一条 to_state=BLOCKED 事件（DESC 首条）。"""
+    for ev in pool:
+        if ev.get("to_state") == "BLOCKED":
+            return {"kind": ev["kind"], "from_state": ev.get("from_state"),
+                   "ts": ev["ts"],
+                   "result_parsed": _parse_result(ev["result"])}
+    return None
+
+
+def _waiting_view(pool: list[dict], now: datetime,
+                  threshold_min: float) -> dict[str, Any] | None:
+    """等待视角：池空 → None；否则给最近事件时间与疑似卡滞判定。"""
+    if not pool:
+        return None
+    first = pool[0]
+    return {"last_event_at": first["ts"],
+            "stalled_suspected": _stalled(now, first["ts"], threshold_min)}
+
+
+def _role_entry(role: str, task_id: str, task: dict | None) -> dict:
+    """agent 角色条目；任务缺失 → unknown（不猜）。"""
+    if task is None:
+        status = "unknown"
+        agent = "unknown"
+    else:
+        status = task.get("status") or "unknown"
+        agent = task.get("agent_id") or "unknown"
+    entry: dict[str, Any] = {
+        "role": role, "task_id": task_id, "status": status,
+        "status_label": _label_task(status), "agent_id": agent}
+    if status == "waiting-approval":
+        entry["approval_pending"] = True
+    return entry
+
+class FactoryDashboard:
+    """监控台聚合层：纯只读——不写库、不推进状态机、不 spawn 子进程。"""
+
+    def __init__(self, store: FactoryStore, task_manager: TaskManager,
+                 gate: ApprovalGate, gateway: GitHubGateway | None = None,
+                 *, stall_after_min: float = 30.0) -> None:
+        self._store = store
+        self._tm = task_manager
+        self._gate = gate
+        self._gateway = gateway
+        self._stall_after_min = stall_after_min
+
+    # ---------- 公开入口 ----------
+    async def snapshot(
+            self, *, conversation_id: str | None = None,
+            now: datetime | None = None) -> dict[str, Any]:
+        """全量（或对话圈定）监控快照。"""
+        now = now or datetime.now(UTC)
+        bundle = await self._gather(conversation_id)
+        cache: dict[str, Any] = {}
+        briefs = await self._issues_view(bundle, cache, now)
+        approvals = await self._approvals_view(
+            briefs, cache, now, conversation_id)
+        prs = await self._prs_view(bundle["merges"], briefs)
+        worktrees = await self._worktrees_view(
+            bundle["worktrees"], bundle["issues_by_id"])
+        agents = await self._agents_view(briefs, cache, now)
+        repos = await self._repos_view(bundle, conversation_id)
+        return {
+            "generated_at": now.isoformat(),
+            "conversation": conversation_id,
+            "stall_threshold_min": self._stall_after_min,
+            "event_coverage":
+                "truncated" if bundle["truncated"] else "complete",
+            "repos": repos,
+            "issues": briefs,
+            "agents": agents,
+            "worktrees": worktrees,
+            "approvals": approvals,
+            "prs": prs,
+            "task_status": {
+                "active": len(await self._tm.active_task_ids()),
+                "queued": await self._tm.queued_count(),
+            },
+        }
+
+    async def issue_detail(self, issue_id: str) -> dict[str, Any] | None:
+        """单 issue 全貌：简报 + 所属项目 + worktree + 最近事件；无此 issue 返回 None。"""
+        issue = await self._store.get_issue(issue_id)
+        if issue is None:
+            return None
+        now = datetime.now(UTC)
+        bundle = await self._gather(None)
+        cache: dict[str, Any] = {}
+        brief = await self._issue_brief(issue, bundle, cache, now)
+        wts = [w for w in bundle["worktrees"]
+               if w.get("issue_id") == issue_id]
+        pool = _issue_events(bundle["events_by_object"], issue_id,
+                             bundle["wts_by_issue"].get(issue_id, []))
+        events = [{**ev, "result_parsed": _parse_result(ev["result"])}
+                  for ev in pool[:_DETAIL_EVENT_CAP]]
+        repo = None
+        for p in bundle["projects"]:
+            if p["repo_id"] == issue["repo_id"]:
+                repo = p
+                break
+        return {"issue": brief, "repo": repo,
+                "worktrees": await self._worktrees_view(
+                    wts, bundle["issues_by_id"]),
+                "events": events}
+
+    async def timeline(
+            self, *, issue_id: str | None = None,
+            repo_id: str | None = None,
+            conversation_id: str | None = None,
+            before: int | None = None,
+            limit: int = 50) -> dict[str, Any]:
+        """事件流水游标分页（event_id 降序；next_cursor 为页尾 event_id）。
+
+        issue / repo / conversation 三过滤可叠加（取交集）；不传过滤 =
+        全局流水；过滤交集为空 = 空页。
+        """
+        limit = _to_int(limit, 50) or 50
+        limit = max(1, min(limit, 500))
+        pool = await self._timeline_pool(issue_id, repo_id, conversation_id)
+        rows: list[dict] = []
+        if pool is None:
+            rows = await self._store.list_events(before=before, limit=limit)
+        elif pool:
+            unique = list(dict.fromkeys(pool))
+            for i in range(0, len(unique), _EVENT_CHUNK):
+                chunk = unique[i:i + _EVENT_CHUNK]
+                got = await self._store.list_events(
+                    object_ids=chunk, before=before,
+                    limit=limit - len(rows))
+                rows.extend(got)
+                if len(rows) >= limit:
+                    break
+        rows.sort(key=lambda e: e["event_id"], reverse=True)
+        rows = rows[:limit]
+        for ev in rows:
+            ev["result_parsed"] = _parse_result(ev["result"])
+        next_cursor = rows[-1]["event_id"] if len(rows) == limit else None
+        return {"events": rows, "next_cursor": next_cursor,
+                "count": len(rows), "limit": limit, "before": before}
+
+    # ---------- 事件对象池（timeline 过滤） ----------
+    async def _timeline_pool(
+            self, issue_id: str | None, repo_id: str | None,
+            conversation_id: str | None) -> list[str] | None:
+        parts: list[set] = []
+        if issue_id is not None:
+            parts.append(await self._pool_for_issue(issue_id))
+        if repo_id is not None:
+            parts.append(await self._pool_for_repo(repo_id))
+        if conversation_id is not None:
+            parts.append(
+                await self._pool_for_conversation(conversation_id))
+        if not parts:
+            return None
+        result: set | None = None
+        for part in parts:
+            result = part if result is None else result & part
+        return sorted(result or ())
+
+    async def _pool_for_issue(self, issue_id: str) -> set:
+        pool = {issue_id}
+        for w in await self._store.list_all_worktrees():
+            if w.get("issue_id") == issue_id:
+                pool.add(w["worktree_id"])
+        return pool
+
+    async def _pool_for_repo(self, repo_id: str) -> set:
+        issues = await self._store.list_issues(repo_id)
+        issue_ids = {i["issue_id"] for i in issues}
+        pool = set(issue_ids)
+        for w in await self._store.list_all_worktrees():
+            if w.get("issue_id") in issue_ids:
+                pool.add(w["worktree_id"])
+        for m in await self._store.list_merges(repo_id):
+            pool.add(m["merge_id"])
+        for r in await self._store.list_requests(repo_id=repo_id):
+            pool.add(r["request_id"])
+        return pool
+
+    async def _pool_for_conversation(self,
+                                     conversation_id: str) -> set:
+        issues = await self._store.list_issues_by_conversation(
+            conversation_id)
+        pool = {i["issue_id"] for i in issues}
+        for w in await self._store.list_all_worktrees():
+            if w.get("issue_id") in pool:
+                pool.add(w["worktree_id"])
+        for r in await self._store.list_requests(
+                conversation_id=conversation_id):
+            pool.add(r["request_id"])
+        return pool
+
+    # ---------- 只读源数据聚合 ----------
+    async def _gather(
+            self, conversation_id: str | None) -> dict[str, Any]:
+        """聚合监控所需全部只读源数据；对话视图把台账圈定到该对话。"""
+        if conversation_id is not None:
+            issues = await self._store.list_issues_by_conversation(
+                conversation_id)
+        else:
+            issues = await self._store.list_issues()
+        requests = await self._store.list_requests(
+            conversation_id=conversation_id)
+        projects = await self._store.list_projects()
+        merges = await self._store.list_merges()
+        worktrees = await self._store.list_all_worktrees()
+        issues_by_id = {i["issue_id"]: i for i in issues}
+        if conversation_id is not None:
+            repo_ids = {i["repo_id"] for i in issues}
+            worktrees = [w for w in worktrees
+                         if w.get("issue_id") in issues_by_id]
+            merges = [m for m in merges if m["repo_id"] in repo_ids]
+        events, truncated = await self._fetch_events(
+            self._event_object_ids(issues, worktrees, requests, merges))
+        events_by_object: dict[str, list[dict]] = {}
+        for ev in events:
+            events_by_object.setdefault(ev["object_id"], []).append(ev)
+        for rows in events_by_object.values():
+            rows.sort(key=lambda e: e["event_id"], reverse=True)
+        wts_by_issue: dict[str, list[str]] = {}
+        for w in worktrees:
+            if w.get("issue_id"):
+                wts_by_issue.setdefault(w["issue_id"], []).append(
+                    w["worktree_id"])
+        gh_index = {(i["repo_id"], i["gh_issue_number"]): i
+                    for i in issues}
+        edges: dict[str, list] = {}
+        for repo in sorted({i["repo_id"] for i in issues}):
+            edges[repo] = await self._store.dependency_edges(repo)
+        return {
+            "issues": issues,
+            "requests_by_id": {r["request_id"]: r for r in requests},
+            "projects": projects,
+            "merges": merges,
+            "worktrees": worktrees,
+            "issues_by_id": issues_by_id,
+            "events": events,
+            "events_by_object": events_by_object,
+            "wts_by_issue": wts_by_issue,
+            "gh_index": gh_index,
+            "edges": edges,
+            "truncated": truncated,
+        }
+
+    # ---------- 事件对象池与事件拉取 ----------
+    @staticmethod
+    def _event_object_ids(
+            issues: list[dict], worktrees: list[dict],
+            requests: list[dict], merges: list[dict]) -> list[str]:
+        """事件对象全集：issue / worktree / request / merge 的 id，去重排序。"""
+        ids: set[str] = set()
+        for i in issues:
+            ids.add(i["issue_id"])
+        for w in worktrees:
+            ids.add(w["worktree_id"])
+        for r in requests:
+            ids.add(r["request_id"])
+        for m in merges:
+            ids.add(m["merge_id"])
+        return sorted(ids)
+
+    async def _fetch_events(
+            self, object_ids: list[str]) -> tuple[list[dict], bool]:
+        """事件聚合：IN 子句按 500 一块；对象总数 > 5000 → truncated=True
+        且只取前 5000 个对象（event_coverage 报 truncated）。"""
+        unique = sorted(set(object_ids))
+        if not unique:
+            return [], False
+        truncated = len(unique) > _EVENT_CAP
+        fetchable = unique[:_EVENT_CAP]
+        rows: list[dict] = []
+        for i in range(0, len(fetchable), _EVENT_CHUNK):
+            chunk = fetchable[i:i + _EVENT_CHUNK]
+            rows.extend(
+                await self._store.list_events(
+                    object_ids=chunk, limit=_EVENT_CAP))
+        rows.sort(key=lambda e: e["event_id"], reverse=True)
+        return rows, truncated
+
+    # ---------- issue 简报 ----------
+    async def _issues_view(self, bundle: dict[str, Any],
+                           cache: dict, now: datetime) -> list[dict]:
+        """全量（或对话圈定的）issue 简报，按 updated_at 降序。"""
+        out = [await self._issue_brief(i, bundle, cache, now)
+               for i in bundle["issues"]]
+        out.sort(key=lambda b: (b["updated_at"] or "", b["issue_id"]),
+                 reverse=True)
+        return out
+
+    async def _issue_brief(self, issue: dict, bundle: dict[str, Any],
+                           cache: dict, now: datetime) -> dict[str, Any]:
+        """单个 issue 简报：固定键集合；缺数据 → None / unknown，不猜。"""
+        request = (bundle["requests_by_id"].get(issue["request_id"])
+                   if issue.get("request_id") else None)
+        pool = _issue_events(bundle["events_by_object"],
+                             issue["issue_id"],
+                             bundle["wts_by_issue"].get(
+                                 issue["issue_id"], []))
+        dev_task = await self._dev_fields(pool, cache)
+        review_task = self._review_fields(pool)
+        return {
+            "issue_id": issue["issue_id"],
+            "repo_id": issue["repo_id"],
+            "gh_issue_number": issue.get("gh_issue_number"),
+            "request_id": issue.get("request_id"),
+            "conversation_id": (
+                request.get("conversation_id") if request else None),
+            "state": issue.get("state"),
+            "state_label": _label_issue(issue.get("state")),
+            "prior_state": issue.get("prior_state"),
+            "completed": issue.get("state") in _COMPLETED_STATES,
+            "waiting": issue.get("state") in _WAITING_STATES,
+            "created_at": issue.get("created_at"),
+            "updated_at": issue.get("updated_at"),
+            "planner_task_id": (
+                request.get("planner_task_id") if request else None),
+            "dev_task": dev_task,
+            "review_task": review_task,
+            "retry_count": dev_task["retry_count"],
+            "pr_number": review_task["pr_number"],
+            "head_sha": review_task["head_sha"],
+            "upstreams": self._upstreams(issue, bundle),
+            "blocked_evidence": _blocked_evidence(pool),
+            "waiting_view": _waiting_view(
+                pool, now, self._stall_after_min),
+        }
+
+    async def _dev_fields(self, pool: list[dict],
+                          cache: dict) -> dict[str, Any]:
+        """开发任务字段：最新 task_retry（带 task_id）优先，
+        task_created 兜底；retry 事件不携带 run / branch / worktree；
+        任务缺失（orphan）→ unknown 字段。"""
+        retry_count = sum(1 for ev in pool if ev["kind"] == "task_retry")
+        picked: dict[str, str] = {}
+        for ev in pool:
+            if ev["kind"] == "task_retry":
+                r = _parse_result(ev["result"])
+                if r.get("task_id"):
+                    picked = r
+                    break
+        if not picked:
+            for ev in pool:
+                if ev["kind"] == "task_created":
+                    picked = _parse_result(ev["result"])
+                    break
+        out = dict(_unknown_task_fields())
+        out["retry_count"] = retry_count
+        if picked.get("task_id"):
+            out["task_id"] = picked["task_id"]
+            out["run_id"] = picked.get("run_id")
+            out["branch"] = picked.get("branch")
+            out["worktree"] = picked.get("worktree")
+            task = await self._load_task(picked["task_id"], cache)
+            if task is not None:
+                status = task.get("status") or "unknown"
+                out["status"] = status
+                out["status_label"] = _label_task(status)
+                out["agent_id"] = task.get("agent_id")
+                out["engine"] = task.get("engine")
+                out["updated_at"] = task.get("updated_at")
+        return out
+
+    def _review_fields(self, pool: list[dict]) -> dict[str, Any]:
+        """评审任务字段：最新 review_task_created（pr_number / head_sha）。"""
+        out = {"task_id": None, "pr_number": None, "head_sha": None}
+        for ev in pool:
+            if ev["kind"] == "review_task_created":
+                r = _parse_result(ev["result"])
+                out = {"task_id": r.get("review_task_id"),
+                       "pr_number": _to_int(r.get("pr_number")),
+                       "head_sha": r.get("head_sha")}
+                break
+        return out
+
+    async def _load_task(self, task_id: str | None,
+                         cache: dict) -> dict[str, Any] | None:
+        """任务只读取（共享 cache）；缺失返回 None（不抛）。"""
+        if task_id is None:
+            return None
+        if task_id not in cache:
+            cache[task_id] = await self._tm.get_task(task_id)
+        return cache[task_id]
+
+    def _upstreams(self, issue: dict, bundle: dict[str, Any]) -> list[dict]:
+        """上游依赖状态：依赖 DAG 边中本 issue gh 为依赖方的边；
+        上游未登记 → unknown。"""
+        repo_id = issue["repo_id"]
+        gh_no = issue.get("gh_issue_number")
+        out: list[dict] = []
+        for dep in bundle["edges"].get(repo_id, ()):
+            if dep[0] != gh_no:
+                continue
+            up = bundle["gh_index"].get((repo_id, dep[1]))
+            if up is not None:
+                out.append({"gh_issue_number": dep[1],
+                            "state": up["state"],
+                            "state_label": _label_issue(up["state"])})
+            else:
+                out.append({"gh_issue_number": dep[1],
+                            "state": "unknown",
+                            "state_label": "未知"})
+        return out
+
+    # ---------- agent 角色视图 ----------
+    async def _agents_view(self, briefs: list[dict], cache: dict,
+                           now: datetime) -> list[dict]:
+        """agent 视图：每行一个至少带一个角色（planner / dev /
+        reviewer）的 issue；无角色的 issue 不出现。"""
+        rows: list[dict] = []
+        for b in briefs:
+            roles: list[dict] = []
+            if b["planner_task_id"]:
+                t = await self._load_task(b["planner_task_id"], cache)
+                roles.append(
+                    self._agent_row("planner", b["planner_task_id"], t, now))
+            if b["dev_task"].get("task_id"):
+                t = await self._load_task(b["dev_task"]["task_id"], cache)
+                roles.append(
+                    self._agent_row("dev", b["dev_task"]["task_id"], t, now))
+            if b["review_task"].get("task_id"):
+                t = await self._load_task(
+                    b["review_task"]["task_id"], cache)
+                roles.append(self._agent_row(
+                    "reviewer", b["review_task"]["task_id"], t, now))
+            if not roles:
+                continue
+            rows.append({
+                "issue_id": b["issue_id"],
+                "state": b["state"],
+                "state_label": b["state_label"],
+                "roles": roles,
+                "active": any(r["status"] in _ACTIVE_TASK_STATES
+                              for r in roles),
+            })
+        return rows
+
+    def _agent_row(self, role: str, task_id: str,
+                   task: dict[str, Any] | None,
+                   now: datetime) -> dict[str, Any]:
+        """单角色行：状态 / agent / 审批挂起 + 卡滞判定
+        （非 active → False；active 但无时间戳 → None；否则比阈值）。"""
+        entry = _role_entry(role, task_id, task)
+        if entry["status"] not in _ACTIVE_TASK_STATES:
+            entry["stalled"] = False
+        elif (task or {}).get("updated_at") is None:
+            entry["stalled"] = None
+        else:
+            entry["stalled"] = _stalled(
+                now, task["updated_at"], self._stall_after_min)
+        return entry
+
+    # ---------- worktree 视图 ----------
+    async def _worktrees_view(self, wts: list[dict],
+                              issues_by_id: dict) -> list[dict]:
+        """worktree 台账行 + 租约占用；git 实况不猜（恒 unknown）。"""
+        rows: list[dict] = []
+        for w in wts:
+            holder = None
+            if w.get("issue_id"):
+                holder = await self._store.lease_holder(
+                    f"wt:{w['issue_id']}")
+            issue = issues_by_id.get(w.get("issue_id") or "")
+            row = {c: w.get(c) for c in
+                   ("worktree_id", "issue_id", "path", "branch", "state",
+                    "created_at", "updated_at")}
+            row["repo_id"] = issue["repo_id"] if issue else None
+            row["lease_holder"] = holder
+            row["occupied"] = holder is not None
+            row["git_state"] = "unknown"
+            rows.append(row)
+        return rows
+
+    # ---------- 审批等待视图 ----------
+    async def _approvals_view(self, briefs: list[dict], cache: dict,
+                              now: datetime,
+                              conversation_id: str | None) -> list[dict]:
+        """审批挂起台账（gate 只读）：任务 → issue 归属
+        （planner / dev / review），等待时长 / 超时判定；
+        对话视图只保留该对话名下的挂起。"""
+        task_to_issue: dict[str, str] = {}
+        for b in briefs:
+            for tid in (b["planner_task_id"],
+                        b["dev_task"].get("task_id"),
+                        b["review_task"].get("task_id")):
+                if tid:
+                    task_to_issue.setdefault(tid, b["issue_id"])
+        conv_issues = ({b["issue_id"] for b in briefs}
+                       if conversation_id is not None else None)
+        rows: list[dict] = []
+        for p in await self._gate.list_pending():
+            issue_id = (task_to_issue.get(p["task_id"])
+                        if p.get("task_id") else None)
+            if conv_issues is not None and issue_id not in conv_issues:
+                continue
+            task = await self._load_task(p.get("task_id"), cache)
+            if task is None:
+                agent_id = None
+                task_status = "unknown"
+            else:
+                agent_id = task.get("agent_id")
+                task_status = task.get("status") or "unknown"
+            row = dict(p)
+            row["issue_id"] = issue_id
+            row["agent_id"] = agent_id
+            row["task_status"] = task_status
+            row["waited_minutes"] = _minutes_since(
+                now, p.get("wait_requested_at"))
+            row["timed_out"] = _timed_out(p.get("timeout_at"), now)
+            rows.append(row)
+        return rows
+
+    # ---------- PR / CI 视图 ----------
+    async def _prs_view(self, merges: list[dict],
+                        briefs: list[dict]) -> list[dict]:
+        """PR 台账：merge 台账（(repo, pr) 去重，保留 updated_at 较新）
+        + 仅存在于评审事件的 PR（state unknown）；
+        head_sha 存在时附 CI checks。"""
+        by_pr: dict[tuple, dict] = {}
+        for m in merges:
+            key = (m["repo_id"], m.get("pr_number"))
+            cur = by_pr.get(key)
+            if cur is None or _newer(cur, m):
+                by_pr[key] = m
+        for b in briefs:
+            pr = b["review_task"].get("pr_number")
+            if pr is None:
+                continue
+            key = (b["repo_id"], pr)
+            if key in by_pr:
+                continue
+            by_pr[key] = {"repo_id": b["repo_id"], "pr_number": pr,
+                          "head_sha": b["review_task"].get("head_sha"),
+                          "state": "unknown", "merge_id": None,
+                          "updated_at": b["updated_at"]}
+        check_cache: dict[tuple, dict] = {}
+        rows: list[dict] = []
+        for key in sorted(
+                by_pr,
+                key=lambda k: (k[0], k[1] if k[1] is not None else -1)):
+            rec = by_pr[key]
+            head_sha = rec.get("head_sha")
+            checks = (None if head_sha is None
+                      else await self._checks_for(
+                          rec["repo_id"], head_sha, check_cache))
+            rows.append({
+                "repo_id": rec["repo_id"],
+                "pr_number": rec.get("pr_number"),
+                "head_sha": head_sha,
+                "state": rec.get("state"),
+                "state_label": _label_issue(rec.get("state")),
+                "merge_id": rec.get("merge_id"),
+                "checks": checks,
+            })
+        return rows
+
+    async def _checks_for(self, repo: str, head_sha: str,
+                          cache: dict) -> dict[str, Any]:
+        """commit 的 check runs：gateway 未配置 / gh 不可达 →
+        unavailable + reason，不抛异常、不虚构状态。"""
+        key = (repo, head_sha)
+        if key in cache:
+            return cache[key]
+        if self._gateway is None:
+            result: dict[str, Any] = {
+                "status": "unavailable",
+                "reason": "github gateway not configured",
+                "checks": None, "fetched_at": None}
+        else:
+            try:
+                checks = await self._gateway.read_checks(repo, head_sha)
+            except GhError as exc:
+                result = {"status": "unavailable", "reason": str(exc),
+                          "checks": None, "fetched_at": None}
+            else:
+                result = {"status": _classify_checks(checks),
+                          "reason": None, "checks": checks,
+                          "fetched_at":
+                              datetime.now(UTC).isoformat()}
+        cache[key] = result
+        return result
+
+    # ---------- 项目行 ----------
+    async def _repos_view(self, bundle: dict[str, Any],
+                          conversation_id: str | None) -> list[dict]:
+        """项目行：形状逐字对齐 /api/factory/status；
+        对话视图跳过该对话 0 issue 的项目。"""
+        issues = bundle["issues"]
+        rows: list[dict] = []
+        for p in bundle["projects"]:
+            repo = p["repo_id"]
+            pool = [i for i in issues if i["repo_id"] == repo]
+            if conversation_id is not None and not pool:
+                continue
+            flags = p["feature_flags"]
+            counts: dict[str, int] = {}
+            for iss in pool:
+                counts[iss["state"]] = counts.get(iss["state"], 0) + 1
+            rows.append({
+                "repo_id": repo,
+                "base_ref": p["base_ref"],
+                "enabled": bool(flags.get("enabled")),
+                "auto_merge": bool(flags.get("auto_merge")),
+                "auto_clean": bool(flags.get("auto_clean")),
+                "integration_breaker":
+                    bool(flags.get("integration_breaker")),
+                "required_checks": p["required_checks"],
+                "issue_counts": counts,
+                "blocked_issues": [
+                    {"issue_id": i["issue_id"],
+                     "gh_issue_number": i["gh_issue_number"]}
+                    for i in pool if i["state"] == "BLOCKED"],
+            })
+        return rows
+
+
+def _unknown_task_fields() -> dict[str, Any]:
+    """开发任务缺失（orphan）→ 全字段 unknown / None，不猜。"""
+    return {
+        "task_id": None,
+        "status": "unknown",
+        "status_label": _label_task(None),
+        "agent_id": None,
+        "engine": None,
+        "run_id": None,
+        "branch": None,
+        "worktree": None,
+        "updated_at": None,
+    }
