@@ -148,6 +148,40 @@ ISSUE_TERMINAL_STATES: frozenset[str] = frozenset(
 )
 
 
+# ---------- 机器恢复子状态（#35，BLOCKED 场内分区，ADR-0008） ----------
+# 子状态只在主态 BLOCKED 场内流转；机器不开 BLOCKED → 主态迁出。
+RECOVERY_STATES: frozenset[str] = frozenset(
+    {"RECOVERING", "RECOVERY_VERIFYING", "WAITING_HUMAN"})
+
+# 子态迁移图（§5 三分支；None = 未进入恢复流程）。
+# 设计扩展（须 PR 体注明）：NULL → WAITING_HUMAN 直接升级——根因 fatal
+# （fatal-security / unknown）fail-closed，永不做机器恢复（ADR-0007）。
+_RECOVERY_TRANSITIONS: dict[str | None, frozenset[str]] = {
+    None: frozenset({"RECOVERING", "WAITING_HUMAN"}),
+    "RECOVERING": frozenset({"RECOVERY_VERIFYING", "WAITING_HUMAN"}),
+    "RECOVERY_VERIFYING": frozenset({"RECOVERING", "WAITING_HUMAN"}),
+    "WAITING_HUMAN": frozenset(),
+}
+
+# 机器规则表：rule → 唯一允许的迁移目标；理由由规则表生成（不靠 prompt）。
+MACHINE_RULES: dict[str, frozenset[str]] = {
+    "enter-recovering": frozenset({"RECOVERING"}),
+    "recover-verify": frozenset({"RECOVERY_VERIFYING"}),
+    "verify-rerun": frozenset({"RECOVERING"}),
+    "budget-exhausted": frozenset({"WAITING_HUMAN"}),
+    "root-cause-fatal": frozenset({"WAITING_HUMAN"}),
+    "verify-failed": frozenset({"WAITING_HUMAN"}),
+    "restart-orphan-exhausted": frozenset({"WAITING_HUMAN"}),
+}
+
+# 根因 fail-closed 集合：命中即升级 WAITING_HUMAN，永不机器恢复（ADR-0007）。
+RECOVERY_FATAL_CAUSES: frozenset[str] = frozenset({"fatal-security", "unknown"})
+
+# machine_transition 台账字段白名单（工厂库 recovery 列）
+_RECOVERY_BUDGET_KEYS: tuple[str, ...] = (
+    "attempts_used", "attempts_total", "last_attempt_ts", "last_root_cause")
+
+
 class IllegalTransition(Exception):
     """非法 issue 状态迁移（from → to 不在 §6.3 合法集合内）。"""
 
@@ -190,6 +224,11 @@ CREATE TABLE IF NOT EXISTS factory_issue(
     gh_issue_number INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'PLANNING',
     prior_state TEXT,
+    recovery_state TEXT,
+    attempts_used INTEGER,
+    attempts_total INTEGER,
+    last_attempt_ts TEXT,
+    last_root_cause TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(repo_id, gh_issue_number)
@@ -285,6 +324,18 @@ class FactoryStore:
             await self._db.execute(
                 "ALTER TABLE factory_project ADD COLUMN required_checks TEXT")
             await self._db.commit()
+        # #35：旧库补齐 factory_issue 机器恢复子状态列（幂等）
+        async with self._db.execute("PRAGMA table_info(factory_issue)") as cur:
+            issue_cols = {r[1] for r in await cur.fetchall()}
+        for col, col_type in (("recovery_state", "TEXT"),
+                               ("attempts_used", "INTEGER"),
+                               ("attempts_total", "INTEGER"),
+                               ("last_attempt_ts", "TEXT"),
+                               ("last_root_cause", "TEXT")):
+            if col not in issue_cols:
+                await self._db.execute(
+                    f"ALTER TABLE factory_issue ADD COLUMN {col} {col_type}")
+                await self._db.commit()
 
     async def close(self) -> None:
         if self._db is not None:
@@ -619,7 +670,10 @@ class FactoryStore:
     # ---------- issue 状态机 ----------
     _ISSUE_COLS = (
         "issue_id", "repo_id", "request_id", "gh_issue_number",
-        "state", "prior_state", "created_at", "updated_at",
+        "state", "prior_state",
+        "recovery_state", "attempts_used", "attempts_total",
+        "last_attempt_ts", "last_root_cause",
+        "created_at", "updated_at",
     )
 
     async def register_issue(self, repo_id: str, request_id: str | None,
@@ -985,11 +1039,8 @@ class FactoryStore:
         if to_state not in known:
             raise ValueError(f"unknown issue state: {to_state}")
         from_state = got["state"]
-        cur = await self.db.execute(
-            "UPDATE factory_issue SET state=?, updated_at=? "
-            "WHERE issue_id=? AND state=?",
-            (to_state, _now(), issue_id, from_state),
-        )
+        sql, params = self._issue_update_sql(issue_id, to_state, from_state)
+        cur = await self.db.execute(sql, tuple(params))
         if (cur.rowcount or 0) != 1:
             raise IllegalTransition(
                 f"concurrent human transition on issue {issue_id} "
@@ -997,6 +1048,125 @@ class FactoryStore:
         await self._insert_event(
             "human_transition", issue_id, from_state, to_state, idem_key,
             result=f"actor={actor};reason={reason}")
+        await self.db.commit()
+        got2 = await self.get_issue(issue_id)
+        assert got2 is not None
+        return got2
+
+    @staticmethod
+    def _issue_update_sql(issue_id: str, to_state: str,
+                          from_state: str) -> tuple[str, list[Any]]:
+        """主态 UPDATE SQL（human/machine 通道共用）。
+
+        人工决策从 BLOCKED 迁出时同步清空机器恢复台账 5 列
+（#35：新事故开新账，旧恢复现场不再被机器核对读取）。
+        """
+        fields = ["state"]
+        values: list[Any] = [to_state]
+        if from_state == "BLOCKED" and to_state != "BLOCKED":
+            fields += ["recovery_state", "attempts_used", "attempts_total",
+                       "last_attempt_ts", "last_root_cause"]
+            values += [None, None, None, None, None]
+        fields.append("updated_at")
+        values += [_now(), issue_id, from_state]
+        return ("UPDATE factory_issue SET "
+                + ", ".join(f"{f}=?" for f in fields)
+                + " WHERE issue_id=? AND state=?", values)
+
+    @staticmethod
+    def _check_machine_rule(recovery_state: str, reason_rule: str,
+                           recovery_fields: dict[str, Any] | None) -> None:
+        """机器规则表校验（C901 拆分；§2 受控通道语义）。
+
+        未知 rule / 未知子态目标 / 台账字段白名单外键 → ValueError；
+        rule 与目标不匹配 → IllegalTransition。
+        """
+        targets = MACHINE_RULES.get(reason_rule)
+        if targets is None:
+            raise ValueError(f"unknown machine rule: {reason_rule}")
+        if recovery_state not in RECOVERY_STATES:
+            raise ValueError(f"unknown recovery state: {recovery_state}")
+        bad = sorted(set(recovery_fields or ())
+                     - set(_RECOVERY_BUDGET_KEYS))
+        if bad:
+            raise ValueError(f"unknown recovery fields: {bad}")
+        if recovery_state not in targets:
+            raise IllegalTransition(
+                f"machine rule '{reason_rule}' cannot target "
+                f"{recovery_state} (allowed: {sorted(targets)})")
+
+    @staticmethod
+    def _recovery_update_sql(issue_id: str, from_sub: str | None,
+                            to_sub: str,
+                            recovery_fields: dict[str, Any] | None,
+                            ) -> tuple[str, list[Any]]:
+        """机器子态 CAS UPDATE SQL（C901 拆分；NULL 安全双变体）。
+
+        主态必须仍为 BLOCKED（ADR-0008 场内分区）；子态 WHERE 按
+        from_sub 是否 NULL 选变体。params 顺序：
+        [to_sub, now, *字段值, issue_id, from_sub?]。
+        """
+        sets: list[str] = ["recovery_state=?", "updated_at=?"]
+        fields = sorted(recovery_fields or {})
+        for key in fields:
+            sets.append(f"{key}=?")
+        cond = "WHERE issue_id=? AND state='BLOCKED'"
+        if from_sub is None:
+            cond += " AND recovery_state IS NULL"
+        else:
+            cond += " AND recovery_state=?"
+        params = [to_sub, _now()] + [
+            (recovery_fields or {})[k] for k in fields]
+        params.append(issue_id)
+        if from_sub is not None:
+            params.append(from_sub)
+        return ("UPDATE factory_issue SET "
+                + ", ".join(sets) + " " + cond, params)
+
+    async def machine_transition(self, issue_id: str, *, recovery_state: str,
+                                recovery_fields: dict[str, Any] | None = None,
+                                reason_rule: str,
+                                idem_key: str | None = None) -> dict[str, Any]:
+        """机器受控通道（#35 §2）：BLOCKED 场内恢复子态 CAS 迁移。
+
+        与 human_transition 同构：CAS + rowcount + 幂等键；
+        actor=machine、理由由 MACHINE_RULES 规则表生成（不靠 prompt）、
+        独立审计台账 kind=machine_transition。仅主态 BLOCKED 可调用；
+        子态迁移须同时命中 MACHINE_RULES 与 _RECOVERY_TRANSITIONS，
+        并发 rowcount 失败抛 IllegalTransition（事件不双写）。
+        设计扩展：NULL → WAITING_HUMAN 直接升级（根因 fatal，ADR-0007）。
+        """
+        got = await self.get_issue(issue_id)
+        if got is None:
+            raise KeyError(f"issue not found: {issue_id}")
+        if idem_key is not None and await self._event_exists(
+                "machine_transition", issue_id, idem_key):
+            return got
+        if got["state"] != "BLOCKED":
+            raise ValueError(
+                f"machine_transition requires state=BLOCKED, "
+                f"got {got['state']} (issue {issue_id})")
+        self._check_machine_rule(recovery_state, reason_rule,
+                                 recovery_fields)
+        from_sub: str | None = got["recovery_state"]
+        if recovery_state not in _RECOVERY_TRANSITIONS.get(
+                from_sub, frozenset()):
+            raise IllegalTransition(
+                f"illegal recovery transition {from_sub} -> "
+                f"{recovery_state} (issue {issue_id})")
+        sql, params = self._recovery_update_sql(
+            issue_id, from_sub, recovery_state, recovery_fields)
+        cur = await self.db.execute(sql, tuple(params))
+        if (cur.rowcount or 0) != 1:
+            # CAS 守本：并发写已改变子态，拒绝写入，事件不双写
+            raise IllegalTransition(
+                f"concurrent machine transition on issue {issue_id} "
+                f"(recovery_state changed from {from_sub})")
+        await self._insert_event(
+            "machine_transition", issue_id, from_sub or "BLOCKED",
+            recovery_state, idem_key,
+            result=(f"actor=machine;rule={reason_rule};"
+                    f"target={recovery_state}"))
         await self.db.commit()
         got2 = await self.get_issue(issue_id)
         assert got2 is not None
