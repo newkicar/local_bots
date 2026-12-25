@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from app.factory.github import GitHubGateway
-from app.factory.scheduler import FactoryScheduler
+from app.factory.scheduler import FactoryScheduler, blocked_recovery_action
 from app.factory.store import FactoryStore
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
@@ -266,3 +266,207 @@ class TestPauseResume:
         pairs = {(e["from_state"], e["to_state"]) for e in await store.events("issue", a_id)}
         assert ("DEVELOPING", "PAUSED") in pairs
         assert ("PAUSED", "DEVELOPING") in pairs
+
+
+class TestBlockedRecoveryReconcile:
+    """#35 重启核对恢复侧骨架：BLOCKED + 恢复子态三分处置（重派归 #36、验证 e2e 归 #37）。"""
+
+    async def test_verify_advance_then_wait(self, store, tm):
+        """gh 90：任务 completed + RECOVERING → 推进 RECOVERY_VERIFYING；再核对只 waiting。"""
+        _, issue_id, dev_task = await _dispatch_to_developing(store, tm, 90)
+        assert await tm.transition_task(dev_task, "running")
+        assert await tm.transition_task(dev_task, "completed")
+        assert await store.transition_issue(
+            issue_id, "BLOCKED", idem_key=f"manual-block:{issue_id}")
+        assert await store.machine_transition(
+            issue_id, recovery_state="RECOVERING",
+            recovery_fields={"attempts_used": 1, "attempts_total": 3,
+                            "last_root_cause": "code"},
+            reason_rule="enter-recovering", idem_key=f"enter-recovering:{issue_id}")
+        rep = await _sched(store, tm).reconcile_on_restart()
+        assert rep["actions"].get("recovery-verify-advanced") == 1, rep
+        assert (await store.get_issue(issue_id))["recovery_state"] == "RECOVERY_VERIFYING"
+        rep2 = await _sched(store, tm).reconcile_on_restart()
+        assert rep2["actions"].get("recovery-verifying-wait") == 1, rep2
+        evs = await store.events("machine_transition", issue_id)
+        assert len(evs) == 2 and "rule=recover-verify" in evs[-1]["result"], evs
+        assert len(await store.events("restart_reconciled", issue_id)) == 1
+        got = await store.get_issue(issue_id)
+        assert (got["attempts_used"], got["attempts_total"]) == (1, 3)
+
+    async def test_orphan_recorded_ledger_only(self, store, tm):
+        """gh 91：重试耗尽 BLOCKED + RECOVERING（任务 failed）→ 只记台账，不重派、幂等。"""
+        _, issue_id, dev_task = await _dispatch_to_developing(store, tm, 91)
+        assert await tm.transition_task(dev_task, "running")
+        runs = await tm.get_runs(dev_task)
+        assert await tm.transition_run(runs[-1]["run_id"], "running")
+        for n in (1, 2, 3):
+            assert await store.append_event(
+                "task_retry", issue_id, "DEVELOPING", "DEVELOPING",
+                idem_key=f"task-retry:{issue_id}:{n}")
+        rep0 = await _sched(store, tm).reconcile_on_restart()
+        assert rep0["actions"].get("blocked") == 1, rep0
+        assert await store.machine_transition(
+            issue_id, recovery_state="RECOVERING",
+            recovery_fields={"attempts_used": 1, "attempts_total": 3,
+                            "last_root_cause": "code"},
+            reason_rule="enter-recovering", idem_key=f"enter-recovering:{issue_id}")
+        before = len(await tm.list_tasks())
+        rep1 = await _sched(store, tm).reconcile_on_restart()
+        assert rep1["actions"].get("recovery-orphan-recorded") == 1, rep1
+        assert (await store.get_issue(issue_id))["recovery_state"] == "RECOVERING"
+        evs = await store.events("restart_recovery_orphan", issue_id)
+        assert len(evs) == 1 and evs[0]["result"].startswith("attempts_used=1;"), evs
+        assert len(await tm.list_tasks()) == before
+        rep2 = await _sched(store, tm).reconcile_on_restart()
+        assert rep2["actions"].get("recovery-orphan-recorded") == 1, rep2
+        assert len(await store.events("restart_recovery_orphan", issue_id)) == 1
+        assert len(await store.events("machine_transition", issue_id)) == 1
+        assert len(await store.events("restart_reconciled", issue_id)) == 1
+
+    async def test_orphan_exhausted_upgrades_waiting_human(self, store, tm):
+        """gh 92：task-missing BLOCKED + RECOVERING 预算耗尽 → 机器升级 WAITING_HUMAN。"""
+        issue_id = await _make_ready_issue(store, gh_no=92)
+        assert await store.transition_issue(issue_id, "CLAIMED")
+        await store.append_event(
+            "task_created", issue_id, "CLAIMED", "DEVELOPING",
+            idem_key=f"task-created:{issue_id}",
+            result=f"task_id=T{'e' * 12};run_id=R{'e' * 12};branch=factory/issue-92")
+        assert await store.transition_issue(issue_id, "DEVELOPING")
+        rep0 = await _sched(store, tm).reconcile_on_restart()
+        assert rep0["actions"].get("blocked") == 1, rep0
+        assert await store.machine_transition(
+            issue_id, recovery_state="RECOVERING",
+            recovery_fields={"attempts_used": 3, "attempts_total": 3,
+                            "last_root_cause": "code"},
+            reason_rule="enter-recovering", idem_key=f"enter-recovering:{issue_id}")
+        rep1 = await _sched(store, tm).reconcile_on_restart()
+        assert rep1["actions"].get("recovery-orphan-exhausted") == 1, rep1
+        assert (await store.get_issue(issue_id))["recovery_state"] == "WAITING_HUMAN"
+        evs = await store.events("machine_transition", issue_id)
+        assert len(evs) == 2 and "rule=restart-orphan-exhausted" in evs[-1]["result"], evs
+        rep2 = await _sched(store, tm).reconcile_on_restart()
+        assert rep2["actions"].get("recovery-waiting-human") == 1, rep2
+
+    async def test_fatal_root_causes_freeze(self, store, tm):
+        """gh 93/94：fatal-security（RECOVERING）与 unknown（RECOVERY_VERIFYING）双冻结。"""
+        _, i93, t93 = await _dispatch_to_developing(store, tm, 93)
+        assert await tm.transition_task(t93, "running")
+        assert await tm.transition_task(t93, "completed")
+        assert await store.transition_issue(
+            i93, "BLOCKED", idem_key=f"manual-block:{i93}")
+        assert await store.machine_transition(
+            i93, recovery_state="RECOVERING",
+            recovery_fields={"attempts_used": 1, "attempts_total": 3,
+                            "last_root_cause": "fatal-security"},
+            reason_rule="enter-recovering", idem_key=f"enter-recovering:{i93}")
+        _, i94, t94 = await _dispatch_to_developing(store, tm, 94)
+        assert await tm.transition_task(t94, "running")
+        assert await tm.transition_task(t94, "completed")
+        assert await store.transition_issue(
+            i94, "BLOCKED", idem_key=f"manual-block:{i94}")
+        assert await store.machine_transition(
+            i94, recovery_state="RECOVERING",
+            recovery_fields={"attempts_used": 1, "attempts_total": 3,
+                            "last_root_cause": "unknown"},
+            reason_rule="enter-recovering", idem_key=f"enter-recovering:{i94}")
+        assert await store.machine_transition(
+            i94, recovery_state="RECOVERY_VERIFYING", reason_rule="recover-verify",
+            idem_key=f"recover-verify:{i94}")
+        rep = await _sched(store, tm).reconcile_on_restart()
+        assert rep["actions"].get("recovery-fatal-frozen") == 2, rep
+        assert (await store.get_issue(i93))["recovery_state"] == "WAITING_HUMAN"
+        assert (await store.get_issue(i94))["recovery_state"] == "WAITING_HUMAN"
+        assert len(await store.events("machine_transition", i93)) == 2
+        assert len(await store.events("machine_transition", i94)) == 3
+        rep2 = await _sched(store, tm).reconcile_on_restart()
+        assert rep2["actions"].get("recovery-waiting-human") == 2, rep2
+
+    async def test_inflight_dev_task_waits(self, store, tm):
+        """gh 95：手动 BLOCK 后任务仍在途 → RECOVERING 只记 inflight-wait，不动任务。"""
+        _, issue_id, dev_task = await _dispatch_to_developing(store, tm, 95)
+        assert await tm.transition_task(dev_task, "running")
+        runs = await tm.get_runs(dev_task)
+        assert await tm.transition_run(runs[-1]["run_id"], "running")
+        assert await store.transition_issue(
+            issue_id, "BLOCKED", idem_key=f"manual-block:{issue_id}")
+        assert await store.machine_transition(
+            issue_id, recovery_state="RECOVERING",
+            recovery_fields={"attempts_used": 1, "attempts_total": 3,
+                            "last_root_cause": "code"},
+            reason_rule="enter-recovering", idem_key=f"enter-recovering:{issue_id}")
+        rep = await _sched(store, tm).reconcile_on_restart()
+        assert rep["actions"].get("recovery-inflight-wait") == 1, rep
+        assert (await store.get_issue(issue_id))["recovery_state"] == "RECOVERING"
+        assert not await store.events("restart_recovery_orphan", issue_id)
+        assert (await tm.get_task(dev_task))["status"] == "running"
+
+    async def test_waiting_human_and_verifying_noop(self, store, tm):
+        """gh 96/97：终态 WAITING_HUMAN 与在途 RECOVERY_VERIFYING 核对零动作零事件。"""
+        _, i96, t96 = await _dispatch_to_developing(store, tm, 96)
+        assert await tm.transition_task(t96, "running")
+        assert await tm.transition_task(t96, "failed", error="fatal-security incident")
+        assert await store.transition_issue(
+            i96, "BLOCKED", idem_key=f"manual-block:{i96}")
+        assert await store.machine_transition(
+            i96, recovery_state="WAITING_HUMAN",
+            recovery_fields={"last_root_cause": "fatal-security"},
+            reason_rule="root-cause-fatal", idem_key=f"freeze:{i96}")
+        _, i97, t97 = await _dispatch_to_developing(store, tm, 97)
+        assert await tm.transition_task(t97, "running")
+        assert await tm.transition_task(t97, "completed")
+        assert await store.transition_issue(
+            i97, "BLOCKED", idem_key=f"manual-block:{i97}")
+        assert await store.machine_transition(
+            i97, recovery_state="RECOVERING",
+            recovery_fields={"attempts_used": 1, "attempts_total": 3,
+                            "last_root_cause": "code"},
+            reason_rule="enter-recovering", idem_key=f"enter-recovering:{i97}")
+        assert await store.machine_transition(
+            i97, recovery_state="RECOVERY_VERIFYING", reason_rule="recover-verify",
+            idem_key=f"recover-verify:{i97}")
+        assert len(await store.events("machine_transition", i96)) == 1
+        assert len(await store.events("machine_transition", i97)) == 2
+        for rep in (await _sched(store, tm).reconcile_on_restart(),
+                    await _sched(store, tm).reconcile_on_restart()):
+            assert rep["actions"].get("recovery-waiting-human") == 1, rep
+            assert rep["actions"].get("recovery-verifying-wait") == 1, rep
+        assert len(await store.events("machine_transition", i96)) == 1
+        assert len(await store.events("machine_transition", i97)) == 2
+        assert len(await store.events("restart_reconciled", i96)) == 1
+
+    async def test_blocked_without_recovery_substate(self, store, tm):
+        """gh 98：重试耗尽 BLOCKED 未进恢复流程 → 后续核对无恢复动作、无台账。"""
+        _, issue_id, dev_task = await _dispatch_to_developing(store, tm, 98)
+        assert await tm.transition_task(dev_task, "failed", error="boom-0")
+        for n, expected in enumerate(("retry-1", "retry-2", "retry-3", "blocked"), start=1):
+            rep = await _sched(store, tm).reconcile_on_restart()
+            assert rep["actions"].get(expected) == 1, rep
+            if expected.startswith("retry-"):
+                evs = await store.events("task_retry", issue_id)
+                new_task = evs[-1]["result"].split(";")[0].removeprefix("task_id=")
+                assert await tm.transition_task(new_task, "failed", error=f"boom-{n}")
+        rep5 = await _sched(store, tm).reconcile_on_restart()
+        assert rep5["actions"] == {} and rep5["issues"] == 0, rep5
+        assert len(await store.events("restart_reconciled", issue_id)) == 1
+        assert not await store.events("restart_recovery_orphan", issue_id)
+
+    def test_blocked_recovery_action_decision_table(self):
+        """纯函数判定表：fail-closed 优先级与预算边界（sync，无 fixture）。"""
+        assert blocked_recovery_action(None, "completed") == "recovery-none"
+        assert blocked_recovery_action("WAITING_HUMAN", "failed",
+                                   last_root_cause="fatal-security") == "recovery-waiting-human"
+        assert blocked_recovery_action("RECOVERING", "completed",
+                                   last_root_cause="fatal-security") == "recovery-fatal-frozen"
+        assert blocked_recovery_action("RECOVERY_VERIFYING", "failed",
+                                   last_root_cause="unknown") == "recovery-fatal-frozen"
+        assert blocked_recovery_action("RECOVERY_VERIFYING", "completed") == "recovery-verifying-wait"
+        assert blocked_recovery_action("RECOVERING", "completed",
+                                   attempts_used=9, attempts_total=3) == "recovery-verify-advanced"
+        assert blocked_recovery_action("RECOVERING", "failed",
+                                   attempts_used=1, attempts_total=3) == "recovery-orphan-recorded"
+        assert blocked_recovery_action("RECOVERING", None,
+                                   attempts_used=3, attempts_total=3) == "recovery-orphan-exhausted"
+        assert blocked_recovery_action("RECOVERING", "failed") == "recovery-orphan-recorded"
+        for status in ("running", "queued", "waiting-approval", "interrupted"):
+            assert blocked_recovery_action("RECOVERING", status) == "recovery-inflight-wait"

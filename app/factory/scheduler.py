@@ -41,6 +41,7 @@ from app.factory.retry_snapshot import (
     snapshot_status,
 )
 from app.factory.store import (
+    RECOVERY_FATAL_CAUSES,
     ConcurrentModificationError,
     FactoryStore,
     IllegalTransition,
@@ -143,6 +144,50 @@ _REVIEW_HEAD_SHA_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
 
 #: 依赖解析回调（DependencyGate.unresolved；None = 未接，deps 检查直接放行）
 DependencyCheck = Callable[[str, int], Awaitable[list[int]]]
+
+
+#: #35 重启核对：恢复预算判定（total None = 无限预算，未耗尽）
+def _recovery_budget_exhausted(attempts_used: int | None,
+                              attempts_total: int | None) -> bool:
+    return (attempts_total is not None
+            and (attempts_used or 0) >= attempts_total)
+
+
+def blocked_recovery_action(
+        recovery_state: str | None, task_status: str | None,
+        *, attempts_used: int | None = None, attempts_total: int | None = None,
+        last_root_cause: str | None = None) -> str:
+    """#35 纯判定：BLOCKED issue 恢复子态核对动作（fail-closed 优先级）。
+
+    1. 无子态 → recovery-none（非恢复现场，核对不动作）
+    2. WAITING_HUMAN → recovery-waiting-human（终态子态，先于 fatal 检查）
+    3. last_root_cause ∈ RECOVERY_FATAL_CAUSES → recovery-fatal-frozen
+       （先于 verifying，ADR-0007 fail-closed）
+    4. RECOVERY_VERIFYING → recovery-verifying-wait（验证在途）
+    5. 其余非 RECOVERING → recovery-none（防御，理论不可达）
+    6. RECOVERING + 开发任务 completed → recovery-verify-advanced
+       （推进验证，预算不阻验证）
+    7. RECOVERING + 任务 failed/缺失：预算耗尽 → recovery-orphan-exhausted，
+       否则 → recovery-orphan-recorded（只记台账，重派归工单 #36）
+    8. 其余在途任务 → recovery-inflight-wait
+    """
+    if recovery_state is None:
+        return "recovery-none"
+    if recovery_state == "WAITING_HUMAN":
+        return "recovery-waiting-human"
+    if last_root_cause in RECOVERY_FATAL_CAUSES:
+        return "recovery-fatal-frozen"
+    if recovery_state == "RECOVERY_VERIFYING":
+        return "recovery-verifying-wait"
+    if recovery_state != "RECOVERING":
+        return "recovery-none"
+    if task_status == "completed":
+        return "recovery-verify-advanced"
+    if task_status in ("failed", None):
+        if _recovery_budget_exhausted(attempts_used, attempts_total):
+            return "recovery-orphan-exhausted"
+        return "recovery-orphan-recorded"
+    return "recovery-inflight-wait"
 
 
 async def ensure_captain_identity(catalog: Any) -> dict[str, Any]:
@@ -1284,6 +1329,7 @@ class FactoryScheduler:
         耗尽 BLOCKED + 事件；仍在跑 → 不动（无幽灵运行）。
         评审侧：PR_OPEN → 重新派发评审；REVIEWING → 按评审任务状态推进。
         每 issue 记 restart_reconciled 事件（幂等键去重，重复调用仅留 1 行）。
+        恢复侧（#35）：BLOCKED 且带恢复子态的 issue 按 blocked_recovery_action 三分处置（推进/冻结/记台账/在途不动）。
         """
         await self._rebuild_task_maps()
         actions: dict[str, int] = {}
@@ -1299,6 +1345,18 @@ class FactoryScheduler:
                     cur["state"] if cur else "missing",
                     idem_key=f"restart-reconciled:{row['issue_id']}",
                     result=f"action={action}")
+        for row in await self._store.list_issues(state="BLOCKED"):
+            if row["recovery_state"] is None:
+                continue
+            action = await self._reconcile_blocked_recovery(row)
+            actions[action] = actions.get(action, 0) + 1
+            total += 1
+            cur = await self._store.get_issue(row["issue_id"])
+            await self._store.append_event(
+                "restart_reconciled", row["issue_id"], row["state"],
+                cur["state"] if cur else "missing",
+                idem_key=f"restart-reconciled:{row['issue_id']}",
+                result=f"action={action}")
         return {"issues": total, "actions": actions}
 
     async def _reconcile_issue(self, row: dict[str, Any]) -> str:
@@ -1401,6 +1459,48 @@ class FactoryScheduler:
                 result=(f"restart-orphaned: 孤儿任务 {task_id} 落 failed，"
                         "走自动重试链"))
         return changed
+
+    async def _reconcile_blocked_recovery(self, row: dict[str, Any]) -> str:
+        """#35 恢复侧核对：恢复子态 + 开发任务状态三分处置，不超预算。
+
+        verify-advanced → 机器推进 RECOVERY_VERIFYING（recover-verify）；
+        fatal-frozen / orphan-exhausted → 机器升级 WAITING_HUMAN；
+        orphan-recorded → 只记 restart_recovery_orphan 台账（重派归工单 #36）；
+        其余标签（waiting-human / verifying-wait / inflight-wait）零动作。
+        并发守卫：CAS 失败 / 子态已被推进 → recovery-concurrent-skip。
+        """
+        task = await self._last_dev_task(row["issue_id"])
+        action = blocked_recovery_action(
+            row.get("recovery_state"), (task or {}).get("status"),
+            attempts_used=row.get("attempts_used"),
+            attempts_total=row.get("attempts_total"),
+            last_root_cause=row.get("last_root_cause"))
+        issue_id = row["issue_id"]
+        try:
+            if action == "recovery-verify-advanced":
+                await self._store.machine_transition(
+                    issue_id, recovery_state="RECOVERY_VERIFYING",
+                    reason_rule="recover-verify",
+                    idem_key=f"restart-recover-verify:{issue_id}")
+            elif action == "recovery-fatal-frozen":
+                await self._store.machine_transition(
+                    issue_id, recovery_state="WAITING_HUMAN",
+                    reason_rule="root-cause-fatal",
+                    idem_key=f"restart-root-cause-fatal:{issue_id}")
+            elif action == "recovery-orphan-exhausted":
+                await self._store.machine_transition(
+                    issue_id, recovery_state="WAITING_HUMAN",
+                    reason_rule="restart-orphan-exhausted",
+                    idem_key=f"restart-orphan-exhausted:{issue_id}")
+            elif action == "recovery-orphan-recorded":
+                used = row.get("attempts_used") or 0
+                await self._store.append_event(
+                    "restart_recovery_orphan", issue_id, "BLOCKED", "BLOCKED",
+                    idem_key=f"restart-recovery-orphan:{issue_id}:{used}",
+                    result=f"attempts_used={used};reschedule=#36")
+        except (ValueError, IllegalTransition):
+            return "recovery-concurrent-skip"
+        return action
 
     async def _last_dev_task(self, issue_id: str) -> dict[str, Any] | None:
         """issue 最新开发任务：task_retry 流水优先，task_created 流水兜底。"""
