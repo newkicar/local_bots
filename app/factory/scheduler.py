@@ -350,7 +350,8 @@ class FactoryScheduler:
                  merge_controller: Any = None,
                  reporter: Any = None,
                  retry_cap: int | None = None,
-                 retry_backoff_s: tuple[int, ...] | None = None) -> None:
+                 retry_backoff_s: tuple[int, ...] | None = None,
+                 recovery: Any = None) -> None:
         self._store = store
         self._gateway = gateway
         self._worktrees = worktrees
@@ -380,6 +381,8 @@ class FactoryScheduler:
                 if retry_backoff_s is not None
                 else DEFAULT_RETRY_BACKOFF_S))
         self._pending_retries: dict[str, dict[str, Any]] = {}
+        # #36：恢复编排器（构造参数注入；main.py 走 attach_recovery 后构造注入）
+        self._recovery = recovery
 
     @property
     def rolling_limit(self) -> int:
@@ -599,6 +602,16 @@ class FactoryScheduler:
                     if not r["dispatched"] and "rolling limit" in r.get("reason", ""):
                         break
             return results
+
+    def attach_recovery(self, recovery: Any) -> None:
+        """#36 恢复编排器注入（duck typing；后构造注入避免 scheduler↔recovery 环）。"""
+        self._recovery = recovery
+
+    async def recovery_tick(self) -> list[dict[str, Any]]:
+        """#36 恢复编排入口（poll 锁外调用；持锁调用会自死锁）。"""
+        if self._recovery is None:
+            return []
+        return await self._recovery.run_cycle()
 
     # ---------- remote issue discovery (PLANNING) ----------
 

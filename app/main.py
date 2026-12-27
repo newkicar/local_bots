@@ -36,12 +36,14 @@ from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
 from app.factory.dashboard import FactoryDashboard
 from app.factory.dependency import DependencyGate
+from app.factory.gateway_probe import GatewayProbe
 from app.factory.github import GhError, GitHubGateway
 from app.factory.intake import IntakeService
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.janitor import Janitor
 from app.factory.merge_controller import MergeController
 from app.factory.rebase import RebaseController
+from app.factory.recovery import RecoveryOrchestrator
 from app.factory.reporting import FactoryReporter
 from app.factory.scheduler import (
     FactoryScheduler,
@@ -291,6 +293,17 @@ def create_app(
         rolling_limit=settings.ld_factory_rolling_limit)
     # 票 16：解除 BLOCKED + 重新派发（人工决策通道，human_transition 留审计）
     unblock = UnblockService(factory_store, scheduler)
+    # #36：恢复编排器（子单 B）：gateway 探测前置门 + 有界恢复循环
+    gateway_probe = None
+    if settings.ld_factory_gateway_probe_enabled:
+        gateway_probe = GatewayProbe(
+            probe_url=settings.factory_gateway_probe_url,
+            timeout_s=settings.ld_factory_gateway_probe_timeout_s,
+            interval_s=settings.ld_factory_gateway_probe_interval_s)
+    recovery = RecoveryOrchestrator(
+        factory_store, scheduler, unblock=unblock,
+        gateway_probe=gateway_probe, reporter=reporter)
+    scheduler.attach_recovery(recovery)
     dashboard = FactoryDashboard(factory_store, tm, gate, gateway)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
@@ -447,6 +460,7 @@ def create_app(
                 while True:
                     try:
                         await scheduler.poll()
+                        await scheduler.recovery_tick()
                         await intake.retry_pending()
                         for project in await factory_store.list_projects():
                             repo_id = project["repo_id"]
@@ -523,6 +537,7 @@ def create_app(
     app.state.factory_stop = factory_stop
     app.state.factory_intake = intake
     app.state.factory_unblock = unblock  # 票 16
+    app.state.factory_recovery = recovery  # #36
     app.state.factory_dashboard = dashboard  # 票 14
 
     async def _auth(request: Request) -> None:
