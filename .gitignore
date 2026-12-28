@@ -19,9 +19,11 @@ cf_quick.log
 cf_quick_url.txt
 cf_autostart.log
 
-# 代理一次性工作文件与运行日志（scratch 里正式 issues/spec md 仍入库）
-.scratch/_*
-.scratch/cert_retry.bin
+# 代理一次性工作文件与运行日志（.scratch 本地工单约定已退役，冻结为只读参考；
+# 已跟踪的 .scratch/agent-organization/**/*.md 不受影响）
+/.scratch/
+# 本机 ruff 欠债基线快照（临时产物，含仓库副本，勿入库）
+/.tmp-ruff-baseline/
 scripts/_*
 uvicorn.log
 uvicorn.err.log
