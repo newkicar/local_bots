@@ -318,6 +318,10 @@ def create_app(
         task_manager=tm, dispatcher=dispatcher)
     if hasattr(sec, "set_factory_intake"):
         sec.set_factory_intake(intake)
+    # #46 子单 E：秘书工厂阻塞/恢复状态视图接线（复用 dashboard 只读聚合
+    # 与 recovery_view 脱敏纪律；未注入状态的自定义 Secretary 自动跳过）
+    if hasattr(sec, "set_factory_status"):
+        sec.set_factory_status(dashboard)
     factory_stop = asyncio.Event()
     # 注意：FastAPI 实例 app 在下方 lifespan 定义后才创建，app.state.factory_*
     # 注入统一放在 create_app 尾部（见 app.state.factory_scheduler 段）
