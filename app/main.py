@@ -300,9 +300,11 @@ def create_app(
             probe_url=settings.factory_gateway_probe_url,
             timeout_s=settings.ld_factory_gateway_probe_timeout_s,
             interval_s=settings.ld_factory_gateway_probe_interval_s)
+    # #37：验证链接入网关（PR 身份/CI 复读）与合并控制器（归还合并锁）
     recovery = RecoveryOrchestrator(
         factory_store, scheduler, unblock=unblock,
-        gateway_probe=gateway_probe, reporter=reporter)
+        gateway_probe=gateway_probe, reporter=reporter,
+        gateway=gateway, merges=mc)
     scheduler.attach_recovery(recovery)
     dashboard = FactoryDashboard(factory_store, tm, gate, gateway)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
