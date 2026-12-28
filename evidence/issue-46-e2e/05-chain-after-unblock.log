@@ -1,0 +1,38 @@
+# 解除后续链时间线（主链 ISS-75158be0b8e3 = factory-test#46，事件台账派生）
+# 采集: 2026-12-28T16:12:57Z
+# 图例：[阻塞] 真实阻塞/恢复  [修复] 缺陷修复上线节点  [终态] DONE
+ 560 2026-12-28T13:53:46.178172+00:00 issue                    None           -> PLANNING         
+ 565 2026-12-28T13:54:52.119661+00:00 issue                    PLANNING       -> READY            
+ 566 2026-12-28T13:54:52.131052+00:00 planning_promoted        PLANNING       -> READY            no unresolved dependencies
+ 567 2026-12-28T13:54:58.591941+00:00 issue                    READY          -> CLAIMED          
+ 570 2026-12-28T13:54:59.649090+00:00 task_created             CLAIMED        -> DEVELOPING       task_id=Tb72586abf55b;run_id=Rdd67de631161;branch=factory/issue-46;worktree=d:\python project\local_dots\.scratch\factory-test\t23-worktrees\issue-46
+ 571 2026-12-28T13:54:59.690288+00:00 issue                    CLAIMED        -> DEVELOPING       
+ 572 2026-12-28T13:57:08.291284+00:00 issue                    DEVELOPING     -> PR_OPEN          
+ 573 2026-12-28T13:57:12.150133+00:00 issue                    PR_OPEN        -> BLOCKED          
+ 574 2026-12-28T13:57:12.161471+00:00 pr_identity_rejected     PR_OPEN        -> BLOCKED          head.ref=factory/issue-13≠factory/issue-46
+ 575 2026-12-28T13:58:23.195791+00:00 machine_transition       BLOCKED        -> WAITING_HUMAN    actor=machine;rule=root-cause-fatal;target=WAITING_HUMAN
+ 596 2026-12-28T14:42:14.383131+00:00 restart_reconciled       BLOCKED        -> BLOCKED          action=recovery-waiting-human
+ 608 2026-12-28T14:44:39.448291+00:00 human_transition         BLOCKED        -> PR_OPEN          actor=web-ui;reason=#46 真机验收解除：根因 #54（find_open_pr head 过滤格式错误误配陈旧 PR#14，PR #56 修复）+ #55（PR_OPEN 无 pr_open 事件解除死路，PR #57 修复）已合并；身份门禁当时 fail-closed 正确拦
+ 609 2026-12-28T14:44:51.254481+00:00 pr_open                  PR_OPEN        -> PR_OPEN          pr=https://github.com/newkicar/local-dots-factory-test/pull/47;number=47
+ 610 2026-12-28T14:44:54.193694+00:00 issue                    PR_OPEN        -> REVIEWING        
+ 611 2026-12-28T14:44:54.227946+00:00 review_task_created      PR_OPEN        -> REVIEWING        review_task_id=T4282d8abfa35;pr_number=47;head_sha=cc3439d183b3800883f3b2e112fa20d58e7dec3b
+ 612 2026-12-28T14:46:22.076081+00:00 issue                    REVIEWING      -> NEEDS_FIX        
+ 613 2026-12-28T14:46:22.084025+00:00 review_failed            REVIEWING      -> NEEDS_FIX        head_sha=cc3439d183b3800883f3b2e112fa20d58e7dec3b;代码实现与 issue #46 要求逐字一致且本地 python smoke.py 与 ruff check 均通过，但 PR 与 mast
+ 614 2026-12-28T15:21:49.908825+00:00 issue                    NEEDS_FIX      -> DEVELOPING       
+ 615 2026-12-28T15:21:51.304215+00:00 task_retry               NEEDS_FIX      -> NEEDS_FIX        task_id=Tb72586abf55b;retry=1;prev_error=unknown;path=resume;snapshot=ok;class=review-fix
+ 619 2026-12-28T15:25:30.985789+00:00 review_task_created      DEVELOPING     -> REVIEWING        review_task_id=T867b8bde8c11;pr_number=47;head_sha=aa121b8616b4cef906f142943e444c7b62657239
+ 620 2026-12-28T15:52:18.614436+00:00 issue                    DEVELOPING     -> PR_OPEN          
+ 621 2026-12-28T15:52:21.201566+00:00 pr_open                  PR_OPEN        -> PR_OPEN          pr=https://github.com/newkicar/local-dots-factory-test/pull/47;number=47
+ 622 2026-12-28T15:52:22.589771+00:00 issue                    PR_OPEN        -> REVIEWING        
+ 623 2026-12-28T15:52:22.637887+00:00 review_task_created      PR_OPEN        -> REVIEWING        review_task_id=Tbb89dddf7551;pr_number=47;head_sha=aa121b8616b4cef906f142943e444c7b62657239
+ 629 2026-12-28T15:53:50.613771+00:00 issue                    REVIEWING      -> WAITING_CI       
+ 630 2026-12-28T15:53:50.620705+00:00 review_passed            REVIEWING      -> WAITING_CI       head_sha=aa121b8616b4cef906f142943e444c7b62657239;cube(n) 纯函数与三条自检断言逐字实现 issue #46 全部要求，ruff check 与 python smoke.py 本地及
+ 633 2026-12-28T15:57:57.408632+00:00 merge_refused            WAITING_CI     -> WAITING_CI       checks-pending;app-unconfigured=ruff/smoke
+ 637 2026-12-28T16:03:27.602160+00:00 issue                    WAITING_CI     -> MERGE_READY      
+ 638 2026-12-28T16:03:27.609670+00:00 issue                    MERGE_READY    -> MERGING          
+ 639 2026-12-28T16:03:27.615958+00:00 merge_started            MERGE_READY    -> MERGING          pr=47;head=aa121b8616b4cef906f142943e444c7b62657239
+ 641 2026-12-28T16:03:34.583497+00:00 issue                    MERGING        -> VERIFYING_BASE   
+ 642 2026-12-28T16:03:34.594742+00:00 merged                   MERGING        -> VERIFYING_BASE   sha=e3d17583756e662d8afb6ea7eeb2de22af5368ba;pr=47
+ 643 2026-12-28T16:08:42.087689+00:00 issue                    VERIFYING_BASE -> DONE             
+ 644 2026-12-28T16:08:42.096371+00:00 base_verified            VERIFYING_BASE -> DONE             pr=47;sha=e3d17583756e662d8afb6ea7eeb2de22af5368ba;checks=3;ok;required=3
+ 645 2026-12-28T16:08:42.129356+00:00 factory_report           None           -> DONE             cid=Cfd8ac9c91d91

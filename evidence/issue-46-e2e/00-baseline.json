@@ -1,0 +1,446 @@
+{
+ "captured_at": "2026-12-28T13:51:39.814180+00:00",
+ "purpose": "issue #46 块C 真机全链验收 基线快照（注入前）",
+ "factory_status": {
+  "conversation": null,
+  "breaker_active": false,
+  "rolling_limit": 2,
+  "projects": [
+   {
+    "repo_id": "newkicar/local-dots-factory-test",
+    "base_ref": "master",
+    "enabled": true,
+    "auto_merge": true,
+    "auto_clean": true,
+    "integration_breaker": false,
+    "required_checks": {
+     "pre_merge": [
+      "ruff",
+      "smoke"
+     ],
+     "post_merge": [
+      "ruff",
+      "smoke",
+      "gate"
+     ]
+    },
+    "issue_counts": {
+     "CLEANED": 1,
+     "BLOCKED": 18,
+     "WAITING_DEPENDENCY": 8,
+     "WAITING_CI": 1
+    },
+    "blocked_issues": [
+     {
+      "issue_id": "ISS-17437f953ec1",
+      "gh_issue_number": 13
+     },
+     {
+      "issue_id": "ISS-b95e15a862c0",
+      "gh_issue_number": 17
+     },
+     {
+      "issue_id": "ISS-68b173686f2e",
+      "gh_issue_number": 18
+     },
+     {
+      "issue_id": "ISS-a6dbd67d48f1",
+      "gh_issue_number": 19
+     },
+     {
+      "issue_id": "ISS-1c74cffea5be",
+      "gh_issue_number": 22
+     },
+     {
+      "issue_id": "ISS-31eb16e8b2de",
+      "gh_issue_number": 23
+     },
+     {
+      "issue_id": "ISS-e9a049254e73",
+      "gh_issue_number": 24
+     },
+     {
+      "issue_id": "ISS-227662c64f90",
+      "gh_issue_number": 25
+     },
+     {
+      "issue_id": "ISS-f7873bfcf0e4",
+      "gh_issue_number": 26
+     },
+     {
+      "issue_id": "ISS-0c736f41dee3",
+      "gh_issue_number": 27
+     },
+     {
+      "issue_id": "ISS-b80cd2c8ab1b",
+      "gh_issue_number": 28
+     },
+     {
+      "issue_id": "ISS-a8c897840f83",
+      "gh_issue_number": 29
+     },
+     {
+      "issue_id": "ISS-fca6d3948632",
+      "gh_issue_number": 30
+     },
+     {
+      "issue_id": "ISS-1f4640a6506a",
+      "gh_issue_number": 31
+     },
+     {
+      "issue_id": "ISS-367f95207008",
+      "gh_issue_number": 32
+     },
+     {
+      "issue_id": "ISS-b45cec16c3dd",
+      "gh_issue_number": 34
+     },
+     {
+      "issue_id": "ISS-0f3cd3a4bb69",
+      "gh_issue_number": 42
+     },
+     {
+      "issue_id": "ISS-581d4e9b5ae9",
+      "gh_issue_number": 43
+     }
+    ]
+   },
+   {
+    "repo_id": "newkicar/truly-jarvis",
+    "base_ref": "main",
+    "enabled": true,
+    "auto_merge": true,
+    "auto_clean": true,
+    "integration_breaker": false,
+    "required_checks": {
+     "pre_merge": [],
+     "post_merge": []
+    },
+    "issue_counts": {
+     "BLOCKED": 14,
+     "CLEANED": 1,
+     "DEVELOPING": 1
+    },
+    "blocked_issues": [
+     {
+      "issue_id": "ISS-8dac1b6029d3",
+      "gh_issue_number": 217
+     },
+     {
+      "issue_id": "ISS-a1c9bce5650e",
+      "gh_issue_number": 242
+     },
+     {
+      "issue_id": "ISS-cafa7043921c",
+      "gh_issue_number": 243
+     },
+     {
+      "issue_id": "ISS-697e43fbca14",
+      "gh_issue_number": 250
+     },
+     {
+      "issue_id": "ISS-1d6cb5f74870",
+      "gh_issue_number": 251
+     },
+     {
+      "issue_id": "ISS-b0f4b5ff5fb2",
+      "gh_issue_number": 252
+     },
+     {
+      "issue_id": "ISS-427ce7b949f5",
+      "gh_issue_number": 253
+     },
+     {
+      "issue_id": "ISS-cc08314ce3f9",
+      "gh_issue_number": 254
+     },
+     {
+      "issue_id": "ISS-005d0cf55264",
+      "gh_issue_number": 255
+     },
+     {
+      "issue_id": "ISS-6c7e1e08dfa5",
+      "gh_issue_number": 256
+     },
+     {
+      "issue_id": "ISS-0e0d2396398e",
+      "gh_issue_number": 264
+     },
+     {
+      "issue_id": "ISS-d83a64bc0b06",
+      "gh_issue_number": 265
+     },
+     {
+      "issue_id": "ISS-f1fedf1e3aff",
+      "gh_issue_number": 266
+     },
+     {
+      "issue_id": "ISS-f60aa24f27e1",
+      "gh_issue_number": 268
+     }
+    ]
+   }
+  ]
+ },
+ "ledger_tail": [
+  {
+   "event_id": 557,
+   "kind": "task_retry",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "DEVELOPING",
+   "to_state": "DEVELOPING",
+   "ts": "2026-12-28T13:46:33.080984+00:00"
+  },
+  {
+   "event_id": 556,
+   "kind": "task_retry_scheduled",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "DEVELOPING",
+   "to_state": "DEVELOPING",
+   "ts": "2026-12-28T13:46:02.461616+00:00"
+  },
+  {
+   "event_id": 555,
+   "kind": "task_failed",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "DEVELOPING",
+   "to_state": "DEVELOPING",
+   "ts": "2026-12-28T13:46:02.452181+00:00"
+  },
+  {
+   "event_id": 554,
+   "kind": "issue",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "CLAIMED",
+   "to_state": "DEVELOPING",
+   "ts": "2026-12-28T11:43:07.089322+00:00"
+  },
+  {
+   "event_id": 553,
+   "kind": "task_created",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "CLAIMED",
+   "to_state": "DEVELOPING",
+   "ts": "2026-12-28T11:43:07.066270+00:00"
+  },
+  {
+   "event_id": 552,
+   "kind": "worktree",
+   "object_id": "WT-dc9d60930425",
+   "from_state": "created",
+   "to_state": "ready",
+   "ts": "2026-12-28T11:43:07.034582+00:00"
+  },
+  {
+   "event_id": 551,
+   "kind": "worktree",
+   "object_id": "WT-dc9d60930425",
+   "from_state": null,
+   "to_state": "created",
+   "ts": "2026-12-28T11:43:07.027315+00:00"
+  },
+  {
+   "event_id": 550,
+   "kind": "issue",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "READY",
+   "to_state": "CLAIMED",
+   "ts": "2026-12-28T11:43:01.378399+00:00"
+  },
+  {
+   "event_id": 549,
+   "kind": "planning_promoted",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "PLANNING",
+   "to_state": "READY",
+   "ts": "2026-12-28T11:42:59.075803+00:00"
+  },
+  {
+   "event_id": 548,
+   "kind": "issue",
+   "object_id": "ISS-605c8e7417cf",
+   "from_state": "PLANNING",
+   "to_state": "READY",
+   "ts": "2026-12-28T11:42:59.055572+00:00"
+  }
+ ],
+ "active_tasks": [
+  {
+   "task_id": "Tfafd07f14750",
+   "engine": "codex",
+   "status": "running",
+   "created_at": "2026-12-28T11:43:07.054812+00:00",
+   "updated_at": "2026-12-28T13:46:33.126490+00:00"
+  }
+ ],
+ "test_repo_issues": [
+  {
+   "issue_id": "ISS-8fe1f12f1330",
+   "gh_issue_number": 11,
+   "state": "CLEANED",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-17437f953ec1",
+   "gh_issue_number": 13,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-b95e15a862c0",
+   "gh_issue_number": 17,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-68b173686f2e",
+   "gh_issue_number": 18,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-a6dbd67d48f1",
+   "gh_issue_number": 19,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-1c74cffea5be",
+   "gh_issue_number": 22,
+   "state": "BLOCKED",
+   "recovery_state": "RECOVERY_VERIFYING"
+  },
+  {
+   "issue_id": "ISS-31eb16e8b2de",
+   "gh_issue_number": 23,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-e9a049254e73",
+   "gh_issue_number": 24,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-227662c64f90",
+   "gh_issue_number": 25,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-f7873bfcf0e4",
+   "gh_issue_number": 26,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-0c736f41dee3",
+   "gh_issue_number": 27,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-b80cd2c8ab1b",
+   "gh_issue_number": 28,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-a8c897840f83",
+   "gh_issue_number": 29,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-fca6d3948632",
+   "gh_issue_number": 30,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-1f4640a6506a",
+   "gh_issue_number": 31,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-367f95207008",
+   "gh_issue_number": 32,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-b45cec16c3dd",
+   "gh_issue_number": 34,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-452115e928e3",
+   "gh_issue_number": 35,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-842012724728",
+   "gh_issue_number": 36,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-4e61e0df0b48",
+   "gh_issue_number": 37,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-3018355ac7f9",
+   "gh_issue_number": 38,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-917b0f7c985f",
+   "gh_issue_number": 39,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-960318c61cb3",
+   "gh_issue_number": 40,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-51dfb139cbcd",
+   "gh_issue_number": 41,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-0f3cd3a4bb69",
+   "gh_issue_number": 42,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-581d4e9b5ae9",
+   "gh_issue_number": 43,
+   "state": "BLOCKED",
+   "recovery_state": "WAITING_HUMAN"
+  },
+  {
+   "issue_id": "ISS-03941453ca92",
+   "gh_issue_number": 44,
+   "state": "WAITING_CI",
+   "recovery_state": null
+  },
+  {
+   "issue_id": "ISS-856cb038eee7",
+   "gh_issue_number": 45,
+   "state": "WAITING_DEPENDENCY",
+   "recovery_state": null
+  }
+ ]
+}
