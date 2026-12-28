@@ -800,7 +800,7 @@ class FactoryScheduler:
     # ---------- 收尾（一 issue 一 PR） ----------
 
     async def _verify_pr_identity(
-        self, issue_id: str, task_id: str, repo: str, branch: str,
+        self, issue_id: str, cycle_token: str, repo: str, branch: str,
         base_ref: str, pr: dict[str, Any],
     ) -> dict[str, Any] | None:
         """#7 Part 1：find/create_pr 后复读 6 项身份；全过返回 None。
@@ -808,6 +808,7 @@ class FactoryScheduler:
         任一失败（含复读 GhError/404）fail-closed：issue 转 BLOCKED、记
         pr_identity_rejected 阻塞事件（写明原因）并返回失败结果；不写
         pr_open、不派发 reviewer、不进 CI/合并。
+        cycle_token：#60 周期令牌（最新 run_id），幂等键按周期作用域。
         """
         try:
             reread = await self._gateway.read_pr(repo, pr["number"])
@@ -820,14 +821,34 @@ class FactoryScheduler:
             identity_tail = redact_secrets(";".join(identity_reasons))[-120:]
             await self._store.transition_issue(
                 issue_id, "BLOCKED",
-                idem_key=f"pr-identity:{issue_id}:{task_id}")
+                idem_key=f"pr-identity:{issue_id}:{cycle_token}")
             await self._store.append_event(
                 "pr_identity_rejected", issue_id, "PR_OPEN", "BLOCKED",
-                idem_key=f"pr-identity:{issue_id}:{task_id}",
+                idem_key=f"pr-identity:{issue_id}:{cycle_token}",
                 result=identity_tail)
-            return {"finished": False, "issue_id": issue_id, "task_id": task_id,
+            return {"finished": False, "issue_id": issue_id,
+                    "task_id": cycle_token,
                     "reason": f"PR 身份复读失败: {identity_tail}"}
         return None
+
+    async def _cycle_token(self, task_id: str) -> str:
+        """#60：周期令牌 = 任务最新 run_id（每次 followup/重试新增 Run，
+        即一个新开发周期）。
+
+        T24 周期级幂等键原按 task_id 作用域，前提是「新周期 = 新 task」；
+        #58 修复环的 resume 路径复用同一 task_id（新增 Run），任务作用域
+        键跨周期碰撞：第二周期的 pr-open / reviewing 迁移被幂等重放跳过，
+        issue 卡 DEVELOPING、评审 verdict 被 finish_review_task 状态门丢弃。
+        改按 Run 作用域后：同周期重复调用仍去重（同 Run 同键），新周期
+        放行（新 Run 新键）。任务无 run 史（异常）回退 task_id（旧行为）。
+        """
+        try:
+            runs = await self._task_manager.get_runs(task_id)
+        except Exception as exc:  # noqa: BLE001  fail-soft：run 史不可读回退旧键形
+            logger.warning("周期令牌读取失败（回退 task_id）: %s %s",
+                           task_id, exc)
+            return task_id
+        return runs[-1]["run_id"] if runs else task_id
 
     async def _finish_reentry_guard(self, issue_id: str, task_id: str
                                     ) -> tuple[dict[str, Any] | None,
@@ -858,7 +879,8 @@ class FactoryScheduler:
     async def finish_dev_task(self, issue_id: str, task_id: str) -> dict[str, Any]:
         """DEVELOPING 的 issue：push 分支 + 开 PR；非 DEVELOPING 零副作用 no-op。
 
-        T24：周期级幂等键按 dev task_id 作用域——重试/修复/重启后的
+        T24：周期级幂等键按开发周期作用域（#60：周期令牌=最新 run_id，
+        resume 路径复用 task_id 时键仍按周期翻新）——重试/修复/重启后的
         新开发周期可再次走完整条收尾链；同 head 分支已有 PR 时复用
         （find_open_pr），不重复创建。
 
@@ -874,6 +896,9 @@ class FactoryScheduler:
         if proj is None:
             raise SchedulerError(f"project {repo} 未登记")
         branch = f"factory/issue-{gh_no}"
+        # #60：周期令牌 = 最新 run_id——resume 路径复用 task_id，
+        # 任务作用域幂等键会跨周期碰撞（第二周期迁移被跳过）
+        token = await self._cycle_token(task_id)
 
         push = await self._git.run(
             ["-C", proj["local_clone_path"], "push", "-u", "origin", branch])
@@ -881,10 +906,10 @@ class FactoryScheduler:
             tail = redact_secrets(((push.stderr or push.stdout) or "").strip())[-120:]
             await self._store.transition_issue(
                 issue_id, "BLOCKED",
-                idem_key=f"push-failed:{issue_id}:{task_id}")
+                idem_key=f"push-failed:{issue_id}:{token}")
             await self._store.append_event(
                 "push_failed", issue_id, "DEVELOPING", "BLOCKED",
-                idem_key=f"push-failed:{issue_id}:{task_id}", result=tail)
+                idem_key=f"push-failed:{issue_id}:{token}", result=tail)
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                     "reason": f"push 失败: {tail}"}
 
@@ -892,7 +917,7 @@ class FactoryScheduler:
             try:
                 await self._store.transition_issue(
                     issue_id, "PR_OPEN",
-                    idem_key=f"pr-open:{issue_id}:{task_id}")
+                    idem_key=f"pr-open:{issue_id}:{token}")
             except IllegalTransition:
                 return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                         "reason": "issue 非 DEVELOPING，跳过"}
@@ -909,10 +934,10 @@ class FactoryScheduler:
         except GhError as exc:
             await self._store.transition_issue(
                 issue_id, "BLOCKED",
-                idem_key=f"pr-failed:{issue_id}:{task_id}")
+                idem_key=f"pr-failed:{issue_id}:{token}")
             await self._store.append_event(
                 "pr_failed", issue_id, "PR_OPEN", "BLOCKED",
-                idem_key=f"pr-failed:{issue_id}:{task_id}",
+                idem_key=f"pr-failed:{issue_id}:{token}",
                 result=redact_secrets(str(exc))[-120:])
             pr_tail = redact_secrets(str(exc))[-120:]
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
@@ -922,12 +947,12 @@ class FactoryScheduler:
         # head.sha 非空），全过才写 pr_open 事件并派发 reviewer；任一失败
         # fail-closed：记 pr_identity_rejected 阻塞事件，不派发、不进 CI/合并
         rejected = await self._verify_pr_identity(
-            issue_id, task_id, repo, branch, proj["base_ref"], pr)
+            issue_id, token, repo, branch, proj["base_ref"], pr)
         if rejected is not None:
             return rejected
         await self._store.append_event(
             "pr_open", issue_id, "PR_OPEN", "PR_OPEN",
-            idem_key=f"pr-opened:{issue_id}:{task_id}",
+            idem_key=f"pr-opened:{issue_id}:{token}",
             result=f"pr={pr['url']};number={pr['number']}")
         # T11：PR head 稳定后自动派发独立评审任务
         try:
@@ -978,9 +1003,14 @@ class FactoryScheduler:
         from_state = issue["state"]
         # T23b：stale 重评按 head 幂等键（同 head 去重；新 head 放行）；
         # T24：首评键按 dev task 作用域（重试/新开发周期可再派发评审，
-        # 同周期重复调用仍去重）
-        idem = (f"reviewing:{issue_id}:{stale_head}" if stale_head
-                else f"reviewing:{issue_id}:{dev_task_id}")
+        # 同周期重复调用仍去重）；#60：dev-task 分支改周期令牌（最新
+        # run_id）——resume 路径复用 task_id，任务作用域键跨周期碰撞会
+        # 跳过 REVIEWING 迁移（issue 卡 DEVELOPING）
+        if stale_head:
+            idem = f"reviewing:{issue_id}:{stale_head}"
+        else:
+            idem = (f"reviewing:{issue_id}:"
+                    f"{await self._cycle_token(dev_task_id)}")
         try:
             await self._store.transition_issue(
                 issue_id, "REVIEWING", idem_key=idem)
