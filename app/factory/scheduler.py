@@ -601,7 +601,53 @@ class FactoryScheduler:
                     results.append(r)
                     if not r["dispatched"] and "rolling limit" in r.get("reason", ""):
                         break
+                # #58：NEEDS_FIX 修复环（设计 §6.3 NEEDS_FIX → DEVELOPING）——
+                # 评审失败后回修复链，READY 派发后的剩余容量内消费
+                for issue in await self._store.list_issues(
+                        repo_id, state="NEEDS_FIX"):
+                    r = await self._fix_cycle_locked(issue["issue_id"])
+                    results.append(r)
+                    if not r["dispatched"] and "rolling limit" in r.get("reason", ""):
+                        break
             return results
+
+    async def _fix_cycle_locked(self, issue_id: str) -> dict[str, Any]:
+        """#58：单 issue NEEDS_FIX 修复环（poll 锁内调用）。
+
+        设计 §6.3：REVIEWING/WAITING_CI → NEEDS_FIX → DEVELOPING。闸门语义：
+        重试耗尽 → BLOCKED + task_retry_exhausted（有界，监控可见）；仓库
+        熔断激活 → 跳过（同 paused，不记事件）；容量门满 → rolling-limit
+        拒绝（记账事件）；无任务史 → BLOCKED（NEEDS_FIX 必follow dev，缺失
+        异常，fail-closed）；最新 dev 任务在途 → 跳过（防重复做功）。
+        """
+        row = await self._store.get_issue(issue_id)
+        if row is None or row["state"] != "NEEDS_FIX":
+            return {"dispatched": False, "issue_id": issue_id,
+                    "reason": "not-needs-fix"}
+        retries = len(await self._store.events("task_retry", issue_id))
+        if retries >= self._retry_cap:
+            await self._block_issue(
+                row, "fix-retry-exhausted", "task_retry_exhausted",
+                f"retry-exhausted: 修复环自动重试 {retries} 次耗尽"
+                f"（上限 {self._retry_cap}），BLOCKED")
+            return {"dispatched": False, "issue_id": issue_id,
+                    "reason": "retry-exhausted"}
+        if await self._store.is_integration_breaker_active(row["repo_id"]):
+            return {"dispatched": False, "issue_id": issue_id,
+                    "reason": "breaker-active"}
+        gated = await self._rolling_gate(issue_id)
+        if gated is not None:
+            return gated
+        task = await self._last_dev_task(issue_id)
+        if task is None:
+            return await self._block_issue(
+                row, "fix-no-task-history", "task_missing",
+                "NEEDS_FIX 无开发任务史（评审必follow开发，缺失异常），BLOCKED")
+        if task.get("status") in ("queued", "running"):
+            return {"dispatched": False, "issue_id": issue_id,
+                    "reason": "dev-inflight"}
+        out = await self._retry_dev_task(row, task, class_tag="review-fix")
+        return {"dispatched": True, "issue_id": issue_id, "result": out}
 
     def attach_recovery(self, recovery: Any) -> None:
         """#36 恢复编排器注入（duck typing；后构造注入避免 scheduler↔recovery 环）。"""
@@ -1570,6 +1616,20 @@ class FactoryScheduler:
             return "unknown"
         return "merged" if pr.get("merged") else str(pr.get("state") or "unknown")
 
+    async def _retry_prev_error(self, issue_id: str,
+                                task: dict[str, Any]) -> str:
+        """#18/#58：重试上下文错误尾部——dev 任务 error 优先；无 error
+        （评审失败修复环）回退最新 review_failed 事件尾部（脱敏）。"""
+        prev_error = _prev_error_tail(task)
+        if prev_error:
+            return prev_error
+        for ev in reversed(await self._store.events(
+                "review_failed", issue_id)):
+            text = redact_secrets(str(ev.get("result") or "")).strip()
+            if text:
+                return text[-200:]
+        return ""
+
     async def _retry_dev_task(self, row: dict[str, Any],
                               task: dict[str, Any],
                               class_tag: str | None = None,
@@ -1584,11 +1644,17 @@ class FactoryScheduler:
         gh_no = row["gh_issue_number"]
         repo = row["repo_id"]
         retries = len(await self._store.events("task_retry", issue_id)) + 1
-        if row["state"] == "CLAIMED":
+        if row["state"] in ("CLAIMED", "NEEDS_FIX"):
+            # #58：NEEDS_FIX 修复环同样须迁 DEVELOPING——否则任务 completed
+            # 后 finish_dev_task 零副作用 no-op，修复工作被静默丢弃（也修复
+            # unblock 路由 pre=NEEDS_FIX 的同源缺陷）。幂等键分开：
+            # dispatch-developing 已被首次派发消费，重放会跳过迁移。
+            idem = (f"dispatch-developing:{issue_id}"
+                    if row["state"] == "CLAIMED"
+                    else f"fix-cycle:{issue_id}:{retries}")
             try:
                 await self._store.transition_issue(
-                    issue_id, "DEVELOPING",
-                    idem_key=f"dispatch-developing:{issue_id}")
+                    issue_id, "DEVELOPING", idem_key=idem)
             except IllegalTransition:
                 pass
         proj = await self._store.get_project(repo)
@@ -1605,9 +1671,10 @@ class FactoryScheduler:
             branch=f"factory/issue-{gh_no}", worktree_path=worktree)
         # #18：只读进度快照（fail-soft：三节 git 全失败 -> None -> 降级普通重试）
         pr_state = await self._retry_pr_state(issue_id, repo)
+        prev_error = await self._retry_prev_error(issue_id, task)
         snapshot = await build_worktree_snapshot(
             git=self._git, worktree_path=worktree, base_ref=base_ref,
-            pr_state=pr_state, prev_error=_prev_error_tail(task))
+            pr_state=pr_state, prev_error=prev_error or None)
         instruction = render_retry_instruction(
             snapshot, base_instruction=base_instruction)
         # #17/#18：engine_thread_id 创建即写库——线程可 resume 优先

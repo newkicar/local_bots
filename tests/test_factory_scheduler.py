@@ -2586,3 +2586,180 @@ class TestPrOpenReentry:
             assert len(await store.events("pr_open", i)) == 1
         finally:
             await tm2.close()
+
+
+class TestNeedsFixCycle:
+    """#58：NEEDS_FIX 修复环——设计 §6.3 REVIEWING/WAITING_CI → NEEDS_FIX
+    → DEVELOPING 由周期协调器消费。覆盖：poll 消费 + 评审反馈注入指令、
+    重试耗尽 BLOCKED、容量门、unblock 路由 NEEDS_FIX 不再丢弃修复工作。
+    """
+
+    REVIEW_FEEDBACK = ("head_sha=cc3439d;代码实现与 issue 要求一致，"
+                       "但 PR 与 master 冲突（分叉夹具），需 rebase 返工")
+
+    async def _seed_needs_fix(self, store, tm, catalog, tmp_dir, *, gh_no,
+                              db_suffix):
+        """播种 NEEDS_FIX 现场：dev completed → PR → REVIEWING → 评审失败。
+
+        与 #46 验收链实据同构（ISS-75158be0b8e3 事件 612-613）。
+        """
+        i = await _make_ready_issue(store, gh_no=gh_no)
+        gh = FakeGh()
+        gh.pr_results = [{"url": f"https://github.com/{REPO}/pull/{800 + gh_no}",
+                          "number": 800 + gh_no}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / f"{db_suffix}.db", notify=_notify)
+        await tm2.open()
+        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+        holder["sched"] = sched
+        await ensure_captain_identity(catalog)
+        await ensure_reviewer_identity(catalog)
+        r = await sched.dispatch(i)
+        dev = r["task_id"]
+        assert await tm2.transition_task(dev, "running")
+        assert await tm2.transition_task(dev, "completed")
+        assert (await store.get_issue(i))["state"] == "REVIEWING"
+        # 评审失败 → NEEDS_FIX（模拟 finish_review_task 的评审失败侧）
+        await store.append_event(
+            "review_failed", i, "REVIEWING", "NEEDS_FIX",
+            idem_key=f"review-failed:{i}:{dev}",
+            result=self.REVIEW_FEEDBACK)
+        await store.transition_issue(i, "NEEDS_FIX")
+        return i, gh, sched, dev, tm2
+
+    async def test_poll_consumes_needs_fix_with_review_feedback(
+            self, store, tm, catalog, tmp_dir):
+        """#58 主验收：poll 消费 NEEDS_FIX → DEVELOPING + 修复任务，
+        评审反馈（review_failed 尾部）注入重试指令。"""
+        i, _gh, sched, _dev, tm2 = await self._seed_needs_fix(
+            store, tm, catalog, tmp_dir, gh_no=101, db_suffix="i58a")
+        try:
+            results = await sched.poll()
+            entry = next(r for r in results if r.get("issue_id") == i)
+            assert entry["dispatched"] is True, entry
+            assert entry["result"] == "retry-1", entry
+            got = await store.get_issue(i)
+            assert got["state"] == "DEVELOPING", f"实际 {got['state']}"
+            retries = await store.events("task_retry", i)
+            assert len(retries) == 1
+            assert "class=review-fix" in retries[0]["result"]
+            # 新任务（或 resume 同任务）指令含评审反馈与「接着做」框架
+            m = re.search(r"task_id=(T[0-9a-f]+)", retries[0]["result"])
+            assert m, retries[0]["result"]
+            task = await tm2.get_task(m.group(1))
+            assert task is not None
+            assert "PR 与 master 冲突" in task["instruction"], task["instruction"]
+            assert "接着做" in task["instruction"]
+        finally:
+            await tm2.close()
+
+    async def test_fix_cycle_retry_exhausted_blocks(
+            self, store, tm, catalog, tmp_dir):
+        """#58 有界：task_retry 计数达 cap → BLOCKED + task_retry_exhausted。"""
+        i = await _make_ready_issue(store, gh_no=102)
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        tm2 = TaskManager(tmp_dir / "i58b.db")
+        await tm2.open()
+        try:
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git,
+                                     retry_cap=3)
+            await store.human_transition(
+                i, "NEEDS_FIX", actor="test", reason="#58 耗尽播种")
+            for n in (1, 2, 3):
+                await store.append_event(
+                    "task_retry", i, "NEEDS_FIX", "NEEDS_FIX",
+                    idem_key=f"task-retry:{i}:{n}", result="seed")
+            out = await sched._fix_cycle_locked(i)
+            assert out["dispatched"] is False, out
+            assert out["reason"] == "retry-exhausted", out
+            got = await store.get_issue(i)
+            assert got["state"] == "BLOCKED", f"实际 {got['state']}"
+            exhausted = await store.events("task_retry_exhausted", i)
+            assert len(exhausted) == 1
+            assert "3" in exhausted[0]["result"]
+        finally:
+            await tm2.close()
+
+    async def test_fix_cycle_respects_rolling_limit(
+            self, store, tm, catalog, tmp_dir):
+        """#58 容量门：在飞满额时 NEEDS_FIX 修复被拒（记账事件，不迁移）。"""
+        a = await _make_ready_issue(store, gh_no=103)
+        b = await _make_ready_issue(store, gh_no=104)
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        tm2 = TaskManager(tmp_dir / "i58c.db")
+        await tm2.open()
+        try:
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git,
+                                     rolling_limit=1)
+            ra = await sched.dispatch(a)
+            assert ra["dispatched"] is True
+            assert (await store.get_issue(a))["state"] == "DEVELOPING"
+            await store.human_transition(
+                b, "NEEDS_FIX", actor="test", reason="#58 容量门播种")
+            results = await sched.poll()
+            entry = next(r for r in results if r.get("issue_id") == b)
+            assert entry["dispatched"] is False, entry
+            assert "rolling limit" in entry["reason"], entry
+            refused = [e for e in await store.events("dispatch_refused", b)
+                       if "rolling-limit" in (e.get("idem_key") or "")]
+            assert len(refused) == 1
+            assert (await store.get_issue(b))["state"] == "NEEDS_FIX"
+        finally:
+            await tm2.close()
+
+    async def test_fix_cycle_skips_when_dev_inflight(
+            self, store, tm, catalog, tmp_dir):
+        """#58 防重复做功：最新 dev 任务在途（queued/running）→ 跳过。"""
+        i, _gh, sched, dev, tm2 = await self._seed_needs_fix(
+            store, tm, catalog, tmp_dir, gh_no=105, db_suffix="i58d")
+        try:
+            # 修复任务已在途：把上一 dev 任务改回 queued 模拟在途
+            # （_last_dev_task 走 task_retry 流水优先，此处无流水 →
+            # task_created 命中 dev，状态非终态即跳过）
+            await tm2.transition_task(dev, "queued")
+            out = await sched._fix_cycle_locked(i)
+            assert out["dispatched"] is False, out
+            assert out["reason"] == "dev-inflight", out
+            assert (await store.get_issue(i))["state"] == "NEEDS_FIX"
+        finally:
+            await tm2.close()
+
+    async def test_unblock_route_needs_fix_not_dropped(
+            self, store, tm, catalog, tmp_dir):
+        """#58 通道级：解除 pre=NEEDS_FIX → dev-retry 链必须迁 DEVELOPING，
+        修复工作不得被 finish_dev_task 静默丢弃（#58 前态停 NEEDS_FIX）。"""
+        i, _gh, sched, _dev, tm2 = await self._seed_needs_fix(
+            store, tm, catalog, tmp_dir, gh_no=106, db_suffix="i58e")
+        try:
+            # NEEDS_FIX → BLOCKED（合法迁移；pre 态记录为 NEEDS_FIX）
+            await store.transition_issue(i, "BLOCKED")
+            unblock = UnblockService(store, sched)
+            out = await unblock.unblock(
+                i, reason="#58 路由解除", redispatch=True)
+            assert out["to_state"] == "NEEDS_FIX", out
+            assert out["redispatch"]["chain"] == "dev-retry", out
+            assert out["redispatch"]["dispatched"] is True, out
+            got = await store.get_issue(i)
+            assert got["state"] == "DEVELOPING", f"实际 {got['state']}"
+            assert len(await store.events("task_retry", i)) == 1
+        finally:
+            await tm2.close()
