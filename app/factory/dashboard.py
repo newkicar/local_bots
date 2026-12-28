@@ -70,6 +70,11 @@ _EVENT_CAP = 5000
 # issue 详情页事件条数上限
 _DETAIL_EVENT_CAP = 200
 
+# ---- 秘书对话状态视图（#46 子单 E，设计契约 §7 呈现延伸）----
+_STATUS_ISSUE_CAP = 20       # 单次查询 issue 数硬上限
+_STATUS_EVENT_CAP = 500      # 单 issue 事件拉取上限（episode 台账重建需足量事件）
+_STATUS_COMPACT_EVENTS = 8   # 紧凑事件条数上限（最新在前）
+
 # ---- 恢复呈现（#38 子单 D，设计契约 §6/§7）----
 # 恢复泳道事件 kind（timeline 泳道标记 + attempt 历史重建来源）
 RECOVERY_EVENT_KINDS = frozenset({
@@ -227,6 +232,26 @@ def _waiting_view(pool: list[dict], now: datetime,
     first = pool[0]
     return {"last_event_at": first["ts"],
             "stalled_suspected": _stalled(now, first["ts"], threshold_min)}
+
+
+def _linked_ids(pool: list[dict]) -> dict[str, list[Any]]:
+    """关联台账 ID（task / run / PR）：事件 result 仅取白名单键，
+    去重保序（最新在前），每类上限 10 条。
+
+    脱敏纪律 §6：result 原文永不进视图——只输出 ID，不输出错误文本。
+    """
+    seen: dict[str, list[Any]] = {"task_ids": [], "run_ids": [],
+                                  "pr_numbers": []}
+    for ev in pool:
+        parsed = _parse_result(ev.get("result"))
+        for key, bucket in (("task_id", "task_ids"), ("run_id", "run_ids")):
+            value = parsed.get(key)
+            if value and value not in seen[bucket]:
+                seen[bucket].append(value)
+        pr = _to_int(parsed.get("pr_number"))
+        if pr is not None and pr not in seen["pr_numbers"]:
+            seen["pr_numbers"].append(pr)
+    return {k: v[:10] for k, v in seen.items()}
 
 
 def _role_entry(role: str, task_id: str, task: dict | None) -> dict:
@@ -481,6 +506,99 @@ class FactoryDashboard:
         next_cursor = rows[-1]["event_id"] if len(rows) == limit else None
         return {"events": rows, "next_cursor": next_cursor,
                 "count": len(rows), "limit": limit, "before": before}
+
+    # ---------- 秘书对话状态视图（#46 子单 E） ----------
+
+    async def issue_status(
+            self, *, issue_id: str | None = None,
+            repo_id: str | None = None,
+            gh_issue_number: int | None = None,
+            state: str | None = None,
+            limit: int = 10) -> dict[str, Any]:
+        """秘书对话用只读状态视图（#46 子单 E；纯只读，脱敏纪律同 recovery_view）。
+
+        过滤（可叠加；issue_id 精确查询优先，命中后忽略其余过滤）：
+        repo_id / gh_issue_number / state（主态，如 "BLOCKED"）。
+        BLOCKED 在前、其余按 gh 号升序；超出上限 truncated=True。
+        每行 = 主态 + recovery_view 全量视图 + 紧凑事件（白名单字段，
+        result 原文不出库）+ 关联 issue（上游依赖）/run/PR ID。
+        """
+        cap = max(1, min(_to_int(limit, 10) or 10, _STATUS_ISSUE_CAP))
+        note: str | None = None
+        truncated = False
+        if issue_id is not None:
+            issue = await self._store.get_issue(issue_id)
+            issues = [issue] if issue is not None else []
+            if issue is None:
+                note = f"issue 不存在: {issue_id}"
+        else:
+            rows = await self._store.list_issues(repo_id, state=state)
+            if gh_issue_number is not None:
+                rows = [r for r in rows
+                        if r.get("gh_issue_number") == gh_issue_number]
+            issues = sorted(
+                rows,
+                key=lambda r: (r.get("state") != "BLOCKED",
+                               r.get("gh_issue_number") or 0))
+            truncated = len(issues) > cap
+            issues = issues[:cap]
+        return {
+            "issues": [await self._status_row(i) for i in issues],
+            "count": len(issues),
+            "truncated": truncated,
+            "note": note,
+        }
+
+    async def _status_row(self, issue: dict[str, Any]) -> dict[str, Any]:
+        """单 issue 状态行：主态 + 恢复视图 + 紧凑事件 + 关联 ID。"""
+        iid = issue["issue_id"]
+        wts = await self._store.list_worktrees(iid)
+        pool = await self._store.list_events(
+            object_ids=[iid] + [w["worktree_id"] for w in wts],
+            limit=_STATUS_EVENT_CAP)
+        # list_events 已按 event_id 降序（与 _issue_events 池同形）
+        return {
+            "issue_id": iid,
+            "repo_id": issue["repo_id"],
+            "gh_issue_number": issue.get("gh_issue_number"),
+            "request_id": issue.get("request_id"),
+            "state": issue.get("state"),
+            "state_label": _label_issue(issue.get("state")),
+            "upstreams": await self._status_upstreams(issue),
+            "recovery": recovery_view(issue, pool),
+            "events": [
+                {"event_id": ev["event_id"], "kind": ev.get("kind"),
+                 "from_state": ev.get("from_state"),
+                 "to_state": ev.get("to_state"), "ts": ev.get("ts"),
+                 "lane": ("recovery"
+                          if ev.get("kind") in RECOVERY_EVENT_KINDS
+                          else None)}
+                for ev in pool[:_STATUS_COMPACT_EVENTS]
+            ],
+            "linked": _linked_ids(pool),
+            "events_truncated": len(pool) >= _STATUS_EVENT_CAP,
+        }
+
+    async def _status_upstreams(self, issue: dict[str, Any]) -> list[dict]:
+        """关联 issue（上游依赖）：gh 号 + 状态（枚举/标签）；未登记 → unknown。"""
+        gh_no = issue.get("gh_issue_number")
+        if gh_no is None:
+            return []
+        deps = [dep for (src, dep)
+                in await self._store.dependency_edges(issue["repo_id"])
+                if src == gh_no]
+        if not deps:
+            return []
+        index = {i["gh_issue_number"]: i
+                 for i in await self._store.list_issues(issue["repo_id"])}
+        out: list[dict[str, Any]] = []
+        for dep in deps:
+            up = index.get(dep)
+            out.append({"gh_issue_number": dep,
+                        "state": up["state"] if up is not None else "unknown",
+                        "state_label": _label_issue(
+                            up["state"] if up is not None else None)})
+        return out
 
     # ---------- 事件对象池（timeline 过滤） ----------
     async def _timeline_pool(

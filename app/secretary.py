@@ -128,6 +128,7 @@ class Secretary:
         self._model = model
         self._agent = None
         self._factory_intake = None  # 票 20：工厂 intake（set_factory_intake 注入；None=未接线）
+        self._factory_status = None  # #46 子单 E：工厂状态源（set_factory_status 注入；None=未接线）
         self._engine_names: set[str] = set(getattr(dispatcher, "_engines", {}))
         # 授权目录根（normcase + resolve；Windows 大小写不敏感的包含判定）
         self._roots: list[Path] = [
@@ -141,6 +142,12 @@ class Secretary:
         """票 20：接入工厂 intake 入口（Secretary 与 API 共用同一 IntakeService）；
         下次使用时重建 agent。"""
         self._factory_intake = intake
+        self._agent = None
+
+    def set_factory_status(self, source: Any) -> None:
+        """#46 子单 E：接入工厂 issue 阻塞/恢复状态源（FactoryDashboard，
+        只读聚合 + 脱敏视图）；下次使用时重建 agent。"""
+        self._factory_status = source
         self._agent = None
 
     # ---------- 对话入口 ----------
@@ -210,6 +217,20 @@ class Secretary:
                 "\n【开发任务】用户要求对已登记仓库做开发任务（加功能、修 bug）"
                 "时，用 factory_intake 工具异步提交；它返回请求状态 JSON，"
                 "进度/结果在工厂面板查看；勿用 submit_task 直接对仓库开发工作建任务。")
+        if self._factory_status is not None:
+            prompt += (
+                "\n【工厂阻塞/恢复状态】用户询问工厂 issue 的阻塞原因、恢复进展、"
+                "尝试次数、验证结果或下一步时，用 factory_issue_status 工具查询并"
+                "转述脱敏视图，不得编造视图之外的错误原文：\n"
+                "- 呈现：根因枚举词、恢复子态、尝试预算（attempts_used/attempts_total）、"
+                "验证结论、建议动作（suggested_action）、关联 issue/run/事件；\n"
+                "- recovery_state 为 RECOVERING / RECOVERY_VERIFYING 时：机器正在自动恢复，"
+                "只汇报进展与下一步；不得要求用户提供解除理由，不得要求用户自行诊断"
+                "或执行运维操作；\n"
+                "- recovery_state 为 WAITING_HUMAN 时：说明需要人工决策，给出需要的最小"
+                "操作与影响，不要求用户填写技术性解除理由；用户是决策者，不是运维工程师；\n"
+                "- 用户未指明具体 issue 时，先用 state=\"BLOCKED\" 列出被阻塞的 issue，"
+                "再按需细查。")
         return prompt
 
     def _memory_note(self) -> str:
@@ -471,7 +492,9 @@ class Secretary:
     # ---------- 工具工厂（接 DeepAgents 主代理） ----------
 
     def _build_tools(self) -> list:
-        """十件工具：任务六件 + 只读发现四件；全部返回 JSON 字符串，永不向 LLM 抛异常。"""
+        """十件工具：任务六件 + 只读发现四件；按接线可选追加 save_memory /
+        factory_intake / factory_issue_status；全部返回 JSON 字符串，
+        永不向 LLM 抛异常。"""
 
         @tool
         async def submit_task(
@@ -622,4 +645,29 @@ class Secretary:
                     return _jerr(f"工厂任务提交失败: {exc}")
 
             tools.append(factory_intake)
+        if self._factory_status is not None:
+            @tool
+            async def factory_issue_status(
+                    issue_id: str | None = None,
+                    repo_id: str | None = None,
+                    gh_issue_number: int | None = None,
+                    state: str | None = None,
+                    limit: int | None = None) -> str:
+                """查询工厂 issue 的阻塞/恢复状态（只读；脱敏视图，不含错误原文）。
+                issue_id：精确查询单个 issue（优先）；否则用 repo_id /
+                gh_issue_number / state 过滤（state 如 "BLOCKED" 只看被阻塞的）。
+                BLOCKED 排前；limit：最多返回几个 issue（服务端有上限）。
+                每个 issue 返回：主态、恢复子态、尝试预算与尝试历史
+                （根因枚举词/验证结论）、建议动作 suggested_action、
+                关联 issue（上游依赖）/run/事件。"""
+                try:
+                    out = await self._factory_status.issue_status(
+                        issue_id=issue_id, repo_id=repo_id,
+                        gh_issue_number=gh_issue_number, state=state,
+                        limit=limit)
+                    return json.dumps(out, ensure_ascii=False, default=str)
+                except Exception as exc:  # noqa: BLE001  工具永不向 LLM 抛异常
+                    return _jerr(f"工厂 issue 状态查询失败: {exc}")
+
+            tools.append(factory_issue_status)
         return tools
