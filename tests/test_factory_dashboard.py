@@ -629,8 +629,14 @@ def test_snapshot_repos_view_counts_and_flags() -> None:
     assert r["a/r1"]["blocked_issues"] == []
     assert r["a/r2"]["issue_counts"] == {"BLOCKED": 1}
     assert r["a/r2"]["enabled"] is False
-    assert r["a/r2"]["blocked_issues"] == [
-        {"issue_id": "i3", "gh_issue_number": 201}]
+    blocked = r["a/r2"]["blocked_issues"]
+    assert [b["issue_id"] for b in blocked] == ["i3"]
+    assert blocked[0]["gh_issue_number"] == 201
+    # #38 子单 D：BLOCKED 卡片带机器诊断；该 issue 无恢复记录 → 空视图
+    assert blocked[0]["recovery_state"] is None
+    assert blocked[0]["recovery"]["state"] is None
+    assert blocked[0]["recovery"]["attempts"] == []
+    assert blocked[0]["recovery"]["suggested_action"] == "none"
 
 
 def test_snapshot_conversation_view() -> None:

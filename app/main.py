@@ -34,7 +34,11 @@ from app.auto_approve import MODES, AutoApprover
 from app.cli_validator import validate_cli
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
-from app.factory.dashboard import FactoryDashboard
+from app.factory.dashboard import (
+    RECOVERY_EVENT_KINDS,
+    FactoryDashboard,
+    recovery_view,
+)
 from app.factory.dependency import DependencyGate
 from app.factory.gateway_probe import GatewayProbe
 from app.factory.github import GhError, GitHubGateway
@@ -834,6 +838,21 @@ def create_app(
                 pool = await factory_store.list_issues(repo)
             for iss in pool:
                 counts[iss["state"]] = counts.get(iss["state"], 0) + 1
+            # #38 子单 D：BLOCKED 卡片带机器诊断（恢复子态 + 预算 + attempt
+            # 历史 + 建议动作）；recovery_view 纯呈现，脱敏纪律见其 docstring
+            blocked: list[dict[str, Any]] = []
+            for i in pool:
+                if i["state"] != "BLOCKED":
+                    continue
+                evs = await factory_store.list_events(
+                    object_ids=[i["issue_id"]],
+                    kinds=sorted(RECOVERY_EVENT_KINDS), limit=200)
+                blocked.append({
+                    "issue_id": i["issue_id"],
+                    "gh_issue_number": i["gh_issue_number"],
+                    "recovery_state": i.get("recovery_state"),
+                    "recovery": recovery_view(i, evs),
+                })
             rows.append({
                 "repo_id": repo,
                 "base_ref": p["base_ref"],
@@ -843,10 +862,7 @@ def create_app(
                 "integration_breaker": bool(flags.get("integration_breaker")),
                 "required_checks": p["required_checks"],
                 "issue_counts": counts,
-                "blocked_issues": [
-                    {"issue_id": i["issue_id"],
-                     "gh_issue_number": i["gh_issue_number"]}
-                    for i in pool if i["state"] == "BLOCKED"],
+                "blocked_issues": blocked,
             })
         return {"conversation": conversation_id,
                 "breaker_active": any(r["integration_breaker"] for r in rows),

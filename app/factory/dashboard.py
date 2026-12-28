@@ -8,12 +8,13 @@ MergeController/Janitor 的执行链路一律不动）。拿不到的部分
 绝不填虚构状态。
 """
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 from app.approval import ApprovalGate
 from app.factory.github import GhError, GitHubGateway
-from app.factory.store import FactoryStore
+from app.factory.store import MACHINE_RULES, FactoryStore
 from app.task_manager import TaskManager
 
 # ---- issue 状态中文标签（未知态回退原值） ----
@@ -68,6 +69,39 @@ _EVENT_CAP = 5000
 
 # issue 详情页事件条数上限
 _DETAIL_EVENT_CAP = 200
+
+# ---- 恢复呈现（#38 子单 D，设计契约 §6/§7）----
+# 恢复泳道事件 kind（timeline 泳道标记 + attempt 历史重建来源）
+RECOVERY_EVENT_KINDS = frozenset({
+    "machine_transition", "recovery_attempt", "machine_release",
+    "recovery_verify_failed",
+})
+
+# 根因枚举词（与 recovery.classify_root_cause 输出同表；表外一律显示 unknown，
+# 脱敏纪律 §6：呈现层永不输出原始错误文本）
+_ROOT_CAUSES = frozenset({
+    "transient-network", "transient-gateway", "retry-exhausted",
+    "restart-orphan", "fatal-security", "unknown",
+})
+
+# 升级规则 = MACHINE_RULES 中唯一目标为 WAITING_HUMAN 的规则（随规则表自动同步）
+_ESCALATION_RULES = frozenset(
+    rule for rule, targets in MACHINE_RULES.items()
+    if targets == frozenset({"WAITING_HUMAN"})
+)
+
+# 验证失败 token 枚举（recovery._verify_fail 生成的固定前缀；冒号后可能带
+# 脱敏细节，呈现层只取前缀，未识别 token 一律回退通用词 verify-failed）
+_VERIFY_FAIL_TOKENS = frozenset({
+    "verify-prestate-unsupported", "verify-task-missing",
+    "verify-release-rejected", "verify-unavailable", "project-missing",
+    "pr-read-failed", "identity-rejected", "checks-unconfigured",
+    "checks-read-failed", "checks-failed", "release-target-unsupported",
+})
+
+# 幂等键 episode 段（:ev{eid}:）与 attempt 序号段（:n{n}）
+_EPISODE_RE = re.compile(r":ev(\d+):")
+_ATTEMPT_N_RE = re.compile(r":n(\d+)$")
 
 
 def _label_issue(state: str | None) -> str:
@@ -210,6 +244,132 @@ def _role_entry(role: str, task_id: str, task: dict | None) -> dict:
         entry["approval_pending"] = True
     return entry
 
+
+# ---------- 恢复呈现（#38 子单 D；纯函数、只读、脱敏） ----------
+
+def _safe_cause(value: Any) -> str | None:
+    """根因只呈现枚举词；表外值一律显示 unknown（脱敏纪律 §6）。"""
+    if value is None:
+        return None
+    text = str(value)
+    return text if text in _ROOT_CAUSES else "unknown"
+
+
+def _episode_groups(events: list[dict]) -> tuple[int | None, list[dict]]:
+    """按幂等键 :ev{eid}: 段分组，返回（当前 episode, 其事件）。
+
+    当前 episode = 最大 ev（issue 放行后再次阻塞会开新事故，旧台账不再混入）；
+    幂等键缺 ev 段的防御性事件并入当前 episode（编排器生成的恢复事件必带）。
+    """
+    groups: dict[int, list[dict]] = {}
+    orphans: list[dict] = []
+    for ev in events:
+        match = _EPISODE_RE.search(str(ev.get("idem_key") or ""))
+        if match:
+            groups.setdefault(int(match.group(1)), []).append(ev)
+        else:
+            orphans.append(ev)
+    if not groups:
+        return (-1, orphans) if orphans else (None, [])
+    current = max(groups)
+    return current, groups[current] + orphans
+
+
+def _attempt_history(events: list[dict]) -> list[dict[str, Any]]:
+    """当前 episode 的 attempt 列表重建（事件按 event_id 升序）。
+
+    每条 recovery_attempt 开一个新 attempt（n/cause/ts 取自事件）；其后的
+    machine_transition / recovery_verify_failed / machine_release 挂到最近
+    attempt，直到下一条 recovery_attempt。无 attempt 在前的事件（如根因
+    fatal 直接升级）不挂 attempt——机器没有尝试过，如实呈现。
+    输出只含枚举词/状态名/数字/时间戳，result 原文不入库。
+    """
+    attempts: list[dict[str, Any]] = []
+    for ev in events:
+        kind = ev.get("kind")
+        parsed = _parse_result(ev.get("result"))
+        if kind == "recovery_attempt":
+            match = _ATTEMPT_N_RE.search(str(ev.get("idem_key") or ""))
+            attempts.append({
+                "n": (_to_int(parsed.get("n"))
+                      or (_to_int(match.group(1)) if match
+                          else len(attempts) + 1)),
+                "cause": _safe_cause(parsed.get("cause")),
+                "ts": ev.get("ts"),
+                "verify_started": False,
+                "verify": None,
+                "outcome": "in-flight",
+                "escalation_rule": None,
+                "to_state": None,
+            })
+            continue
+        if not attempts:
+            continue
+        last = attempts[-1]
+        if kind == "machine_transition":
+            rule = parsed.get("rule")
+            rule = rule if rule in MACHINE_RULES else None
+            if rule == "recover-verify":
+                last["verify_started"] = True
+            elif rule == "verify-rerun":
+                last["verify_started"] = False
+            elif rule in _ESCALATION_RULES:
+                last["outcome"] = "escalated"
+                last["escalation_rule"] = rule
+        elif kind == "recovery_verify_failed":
+            last["outcome"] = "escalated"
+            token = str(ev.get("result") or "").split(":", 1)[0]
+            last["verify"] = (token if token in _VERIFY_FAIL_TOKENS
+                              else "verify-failed")
+        elif kind == "machine_release":
+            last["outcome"] = "released"
+            last["verify"] = "verify-passed"
+            to = parsed.get("to")
+            last["to_state"] = to if to in _ISSUE_STATE_LABELS else None
+    return attempts
+
+
+def _suggested_action(state: str | None) -> str:
+    """建议动作（枚举词）：仅由恢复子态推导（规则表，不自由发挥）。
+
+    - WAITING_HUMAN → human-intervention（人工处置：解除或修根因）
+    - RECOVERING / RECOVERY_VERIFYING → machine-working（机器在恢复，等待）
+    - 其余（含 NULL）→ none
+    """
+    if state == "WAITING_HUMAN":
+        return "human-intervention"
+    if state in ("RECOVERING", "RECOVERY_VERIFYING"):
+        return "machine-working"
+    return "none"
+
+
+def recovery_view(issue: dict, pool: list[dict]) -> dict[str, Any]:
+    """恢复呈现视图（#38 子单 D，设计契约 §6/§7；纯函数、只读）。
+
+    输入 = factory_issue 行 + 该 issue 事件池（_issue_events 同形，顺序不限）。
+    输出 = 恢复子态 + 预算台账 + 当前 episode attempt 历史（根因/结果/验证
+    结论）+ 建议动作。**脱敏纪律（验收 3）**：只输出规则表枚举词/状态名/
+    数字/时间戳，永不输出原始错误全文与凭据——根因对 _ROOT_CAUSES 白名单、
+    规则对 MACHINE_RULES 白名单、验证失败只取枚举前缀、未识别一律降级通用词。
+    """
+    state = issue.get("recovery_state")
+    events = [ev for ev in pool if ev.get("kind") in RECOVERY_EVENT_KINDS]
+    episode, episode_events = _episode_groups(events)
+    episode_events.sort(key=lambda e: e["event_id"])
+    return {
+        "state": state,
+        "budget": {
+            "attempts_used": issue.get("attempts_used"),
+            "attempts_total": issue.get("attempts_total"),
+            "last_attempt_ts": issue.get("last_attempt_ts"),
+            "last_root_cause": _safe_cause(issue.get("last_root_cause")),
+        },
+        "episode": None if episode is None or episode < 0 else episode,
+        "attempts": _attempt_history(episode_events),
+        "suggested_action": _suggested_action(state),
+    }
+
+
 class FactoryDashboard:
     """监控台聚合层：纯只读——不写库、不推进状态机、不 spawn 子进程。"""
 
@@ -269,7 +429,10 @@ class FactoryDashboard:
                if w.get("issue_id") == issue_id]
         pool = _issue_events(bundle["events_by_object"], issue_id,
                              bundle["wts_by_issue"].get(issue_id, []))
-        events = [{**ev, "result_parsed": _parse_result(ev["result"])}
+        events = [{**ev, "result_parsed": _parse_result(ev["result"]),
+                   "lane": ("recovery"
+                            if ev.get("kind") in RECOVERY_EVENT_KINDS
+                            else None)}
                   for ev in pool[:_DETAIL_EVENT_CAP]]
         repo = None
         for p in bundle["projects"]:
@@ -312,6 +475,9 @@ class FactoryDashboard:
         rows = rows[:limit]
         for ev in rows:
             ev["result_parsed"] = _parse_result(ev["result"])
+            ev["lane"] = ("recovery"
+                          if ev.get("kind") in RECOVERY_EVENT_KINDS
+                          else None)
         next_cursor = rows[-1]["event_id"] if len(rows) == limit else None
         return {"events": rows, "next_cursor": next_cursor,
                 "count": len(rows), "limit": limit, "before": before}
@@ -502,6 +668,7 @@ class FactoryDashboard:
             "blocked_evidence": _blocked_evidence(pool),
             "waiting_view": _waiting_view(
                 pool, now, self._stall_after_min),
+            "recovery": recovery_view(issue, pool),
         }
 
     async def _dev_fields(self, pool: list[dict],
@@ -786,7 +953,13 @@ class FactoryDashboard:
                 "issue_counts": counts,
                 "blocked_issues": [
                     {"issue_id": i["issue_id"],
-                     "gh_issue_number": i["gh_issue_number"]}
+                     "gh_issue_number": i["gh_issue_number"],
+                     "recovery_state": i.get("recovery_state"),
+                     "recovery": recovery_view(
+                         i, _issue_events(
+                             bundle["events_by_object"], i["issue_id"],
+                             bundle["wts_by_issue"].get(
+                                 i["issue_id"], [])))}
                     for i in pool if i["state"] == "BLOCKED"],
             })
         return rows
