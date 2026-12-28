@@ -783,18 +783,45 @@ class FactoryScheduler:
                     "reason": f"PR 身份复读失败: {identity_tail}"}
         return None
 
+    async def _finish_reentry_guard(self, issue_id: str, task_id: str
+                                    ) -> tuple[dict[str, Any] | None,
+                                               dict[str, Any] | None, bool]:
+        """#55：finish_dev_task 入口守卫，返回 (no-op 结果, issue, 重入标记)。
+
+        no-op 结果非 None → 调用方零副作用直接返回；重入标记 True =
+        state==PR_OPEN 且无 pr_open 事件（上次收尾停在 PR 创建之前：
+        pr_failed / pr_identity_rejected），允许重入收尾链——push 幂等、
+        find/create/verify 续走；已有 pr_open 事件则评审侧链自有归属，
+        保持零副作用 no-op。否则此类 issue 一旦解除就被评审重派弹回
+        pr-number-missing，无法经既定通道恢复。
+        """
+        issue = await self._store.get_issue(issue_id)
+        if issue is None:
+            return ({"finished": False, "issue_id": issue_id,
+                     "task_id": task_id,
+                     "reason": "issue state=missing，跳过"}, None, False)
+        reentry = (issue["state"] == "PR_OPEN"
+                   and not await self._store.events("pr_open", issue_id))
+        if not reentry and issue["state"] != "DEVELOPING":
+            return ({"finished": False, "issue_id": issue_id,
+                     "task_id": task_id,
+                     "reason": f"issue state={issue['state']}，跳过"},
+                    issue, False)
+        return (None, issue, reentry)
+
     async def finish_dev_task(self, issue_id: str, task_id: str) -> dict[str, Any]:
         """DEVELOPING 的 issue：push 分支 + 开 PR；非 DEVELOPING 零副作用 no-op。
 
         T24：周期级幂等键按 dev task_id 作用域——重试/修复/重启后的
         新开发周期可再次走完整条收尾链；同 head 分支已有 PR 时复用
         （find_open_pr），不重复创建。
+
+        #55 例外见 _finish_reentry_guard：PR_OPEN 无 pr_open 事件时重入。
         """
-        issue = await self._store.get_issue(issue_id)
-        if issue is None or issue["state"] != "DEVELOPING":
-            state = issue["state"] if issue else "missing"
-            return {"finished": False, "issue_id": issue_id, "task_id": task_id,
-                    "reason": f"issue state={state}，跳过"}
+        noop, issue, reentry = await self._finish_reentry_guard(
+            issue_id, task_id)
+        if noop is not None:
+            return noop
         repo = issue["repo_id"]
         gh_no = issue["gh_issue_number"]
         proj = await self._store.get_project(repo)
@@ -815,13 +842,14 @@ class FactoryScheduler:
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                     "reason": f"push 失败: {tail}"}
 
-        try:
-            await self._store.transition_issue(
-                issue_id, "PR_OPEN",
-                idem_key=f"pr-open:{issue_id}:{task_id}")
-        except IllegalTransition:
-            return {"finished": False, "issue_id": issue_id, "task_id": task_id,
-                    "reason": "issue 非 DEVELOPING，跳过"}
+        if not reentry:
+            try:
+                await self._store.transition_issue(
+                    issue_id, "PR_OPEN",
+                    idem_key=f"pr-open:{issue_id}:{task_id}")
+            except IllegalTransition:
+                return {"finished": False, "issue_id": issue_id, "task_id": task_id,
+                        "reason": "issue 非 DEVELOPING，跳过"}
         try:
             # T24 re-entry：同 head 分支已有 PR（重试/修复/重启后重入）
             # 则复用，避免 gh pr create 重复创建失败（fail-closed 不变）
@@ -1665,6 +1693,16 @@ class FactoryScheduler:
                 pr_number = int(match.group(1))
                 break
         if pr_number is None:
+            # #55：PR_OPEN 且无 pr_open 事件（上次收尾停在 PR 创建之前）
+            # 且最新 dev 任务已完成 → 重入收尾链（push 幂等、find/create/
+            # verify 续走），不进 pr-number-missing 死路；无任务史或任务
+            # 非 completed 仍 fail-closed 阻塞（语义不变）。
+            last = await self._last_dev_task(issue_id)
+            if (row["state"] == "PR_OPEN" and last is not None
+                    and last.get("status") == "completed"):
+                res = await self.finish_dev_task(issue_id, last["task_id"])
+                return ("finish-reentered" if res.get("finished")
+                        else "finish-reentry-skipped")
             return await self._block_issue(
                 row, "pr-number-missing", "task_missing", "无法读取 PR 编号，BLOCKED")
         last = await self._last_dev_task(issue_id)

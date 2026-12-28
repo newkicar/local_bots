@@ -112,8 +112,11 @@ class UnblockService:
                     "chain": "dispatch", "result": out}
         if pre in {"PR_OPEN", "REVIEWING"}:
             out = await sched.redispatch_review(issue_id)
-            return {"dispatched": out.get("result") == "review-redispatched",
-                    "chain": "review-redispatch", "result": out}
+            # #55：PR_OPEN 无 pr_open 事件时重入收尾链，同属已派发
+            dispatched = out.get("result") in ("review-redispatched",
+                                               "finish-reentered")
+            return {"dispatched": dispatched, "chain": "review-redispatch",
+                    "result": out}
         if pre == "WAITING_CI":
             out = await sched.redispatch_stale_reviews()
             entry = next(

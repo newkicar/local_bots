@@ -32,6 +32,7 @@ from app.factory.scheduler import (
     ensure_reviewer_identity,
 )
 from app.factory.store import FactoryStore
+from app.factory.unblock import UnblockService
 from app.factory.worktrees import GitResult, WorktreeManager
 from app.task_manager import TaskManager
 from tests.fakes import FakeEngine
@@ -2428,5 +2429,160 @@ class TestPrIdentityGate:
             assert len(await store.events("pr_open", i)) == 1
             assert await store.events("pr_identity_rejected", i) == []
             assert sched._review_tasks.get(dev) is not None
+        finally:
+            await tm2.close()
+
+
+# ============================================================
+# #55: PR_OPEN 无 pr_open 事件的收尾重入（解除/重派死路修复）
+# ============================================================
+
+
+class TestPrOpenReentry:
+    """#55：finish_dev_task 停在 PR 创建之前（pr_failed/pr_identity_rejected）
+    → 前态 PR_OPEN 且无 pr_open 事件 → 解除/重派不得弹回 pr-number-missing，
+    必须重入收尾链；已有 pr_open 事件或无任务史时语义不变（no-op/fail-closed）。
+    """
+
+    async def _drive_stalled(self, store, tm, catalog, tmp_dir, *, gh_no,
+                             db_suffix):
+        """播种停放现场：dev completed → finish 因 pr_fail 阻塞。
+
+        返回时 issue=BLOCKED（前态 PR_OPEN、无 pr_open 事件）、dev 任务
+        completed——与 #46 验收链实据（ISS-75158be0b8e3 事件 572-574）同构。
+        """
+        i = await _make_ready_issue(store, gh_no=gh_no)
+        gh = FakeGh()
+        gh.pr_results = [{"url": f"https://github.com/{REPO}/pull/{900 + gh_no}",
+                          "number": 900 + gh_no}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gh.pr_fail = True
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / f"{db_suffix}.db", notify=_notify)
+        await tm2.open()
+        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+        holder["sched"] = sched
+        await ensure_reviewer_identity(catalog)
+        r = await sched.dispatch(i)
+        dev = r["task_id"]
+        assert await tm2.transition_task(dev, "running")
+        assert await tm2.transition_task(dev, "completed")
+        got = await store.get_issue(i)
+        assert got["state"] == "BLOCKED", f"播种失败：{got['state']}"
+        assert await store.events("pr_open", i) == []
+        assert len(await store.events("pr_failed", i)) == 1
+        return i, gh, sched, dev, tm2
+
+    async def test_finish_reenters_pr_open_without_pr_open_event(
+            self, store, tm, catalog, tmp_dir):
+        """#55 Part 1：PR_OPEN 无 pr_open → finish_dev_task 重入收尾成功。"""
+        i, gh, sched, dev, tm2 = await self._drive_stalled(
+            store, tm, catalog, tmp_dir, gh_no=95, db_suffix="i55a")
+        try:
+            # 人工解除回前态 PR_OPEN（审计通道，清恢复台账）
+            await store.human_transition(
+                i, "PR_OPEN", actor="test", reason="#55 重入测试解除")
+            gh.pr_fail = False
+            fin = await sched.finish_dev_task(i, dev)
+            assert fin["finished"] is True, fin
+            assert fin["pr_number"] == 995
+            got = await store.get_issue(i)
+            assert got["state"] == "REVIEWING", f"实际 {got['state']}"
+            assert len(await store.events("pr_open", i)) == 1
+            assert sched._review_tasks.get(dev) is not None
+        finally:
+            await tm2.close()
+
+    async def test_redispatch_review_reenters_finish_when_no_pr_open(
+            self, store, tm, catalog, tmp_dir):
+        """#55 Part 2：评审重派遇 PR_OPEN 无 pr_open + dev completed → 重入收尾。"""
+        i, gh, sched, _dev, tm2 = await self._drive_stalled(
+            store, tm, catalog, tmp_dir, gh_no=96, db_suffix="i55b")
+        try:
+            await store.human_transition(
+                i, "PR_OPEN", actor="test", reason="#55 重派重入测试解除")
+            gh.pr_fail = False
+            out = await sched.redispatch_review(i)
+            assert out["result"] == "finish-reentered", out
+            got = await store.get_issue(i)
+            assert got["state"] == "REVIEWING", f"实际 {got['state']}"
+            assert len(await store.events("pr_open", i)) == 1
+        finally:
+            await tm2.close()
+
+    async def test_redispatch_review_blocks_without_dev_history(
+            self, store, tm, catalog, tmp_dir):
+        """#55 语义不变：PR_OPEN 无 pr_open 且无任务史 → 仍 fail-closed 阻塞。"""
+        i = await _make_ready_issue(store, gh_no=97)
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        tm2 = TaskManager(tmp_dir / "i55c.db")
+        await tm2.open()
+        try:
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            await store.human_transition(
+                i, "PR_OPEN", actor="test", reason="#55 无任务史播种")
+            out = await sched.redispatch_review(i)
+            assert out["result"] == "blocked", out
+            got = await store.get_issue(i)
+            assert got["state"] == "BLOCKED", f"实际 {got['state']}"
+            assert len(await store.events("task_missing", i)) == 1
+        finally:
+            await tm2.close()
+
+    async def test_finish_noop_when_pr_open_event_exists(
+            self, store, tm, catalog, tmp_dir):
+        """#55 语义不变：已有 pr_open 事件 → PR_OPEN 下 finish 零副作用 no-op。"""
+        i = await _make_ready_issue(store, gh_no=98)
+        gh = FakeGh()
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        tm2 = TaskManager(tmp_dir / "i55d.db")
+        await tm2.open()
+        try:
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            await store.human_transition(
+                i, "PR_OPEN", actor="test", reason="#55 no-op 播种")
+            await store.append_event(
+                "pr_open", i, "PR_OPEN", "PR_OPEN",
+                idem_key=f"pr-opened:{i}:T-seed",
+                result="pr=https://github.com/x/y/pull/901;number=901")
+            fin = await sched.finish_dev_task(i, "T-seed")
+            assert fin["finished"] is False, fin
+            assert [c for c in git.calls if c[2] == "push"] == []
+            assert [c for c in gh.calls if c[:2] == ("pr", "create")] == []
+        finally:
+            await tm2.close()
+
+    async def test_unblock_redispatch_routes_to_finish_reentry(
+            self, store, tm, catalog, tmp_dir):
+        """#55 通道级：UnblockService 解除 pre=PR_OPEN → 重派走收尾重入。"""
+        i, gh, sched, _dev, tm2 = await self._drive_stalled(
+            store, tm, catalog, tmp_dir, gh_no=99, db_suffix="i55e")
+        try:
+            gh.pr_fail = False
+            unblock = UnblockService(store, sched)
+            out = await unblock.unblock(
+                i, reason="#55 通道级解除", redispatch=True)
+            assert out["to_state"] == "PR_OPEN", out
+            assert out["redispatch"]["chain"] == "review-redispatch", out
+            assert out["redispatch"]["dispatched"] is True, out
+            got = await store.get_issue(i)
+            assert got["state"] == "REVIEWING", f"实际 {got['state']}"
+            assert len(await store.events("pr_open", i)) == 1
         finally:
             await tm2.close()
