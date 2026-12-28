@@ -37,6 +37,15 @@ def redact_secrets(text: str) -> str:
     return _TOKEN_RE.sub("***", text)
 
 
+def _pr_head_matches(pr: dict, repo: str, head: str) -> bool:
+    """PR 列表项 head 身份复核（#54 双保险）：head.ref 精确等于目标分支
+    且 head.repo 同仓（拒 fork）。GitHub pulls?head= 过滤语义漂移时
+    fail-closed：宁可返回 None 走 create_pr，也不误认无关 PR。"""
+    hd = pr.get("head") or {}
+    hd_repo = (hd.get("repo") or {}).get("full_name")
+    return hd.get("ref") == head and hd_repo == repo
+
+
 class GhResult:
     """一次 gh 子过程调用的结果。"""
 
@@ -268,9 +277,16 @@ class GitHubGateway:
         收尾重入）时复用，避免 `gh pr create` 对已有 PR 的分支重复创建
         失败（gh 对重复 head 直接 exit 1）。取 number 最大者为确定性
         结果（一分支一工厂 PR 约定下正常至多一条）。
+
+        #54：GitHub `pulls?head=` 只认 `owner:branch` 格式；裸分支名（即使
+        URL 编码成 %2F）被 GitHub 忽略过滤、返回全部开放 PR（实测
+        head=factory%2Fissue-46 误返回无关 PR#14）。双重保险：① 查询用
+        owner:branch；② 客户端复核 head.ref/head.repo（_pr_head_matches），
+        过滤语义再漂移也 fail-closed 返回 None（走 create_pr），不误认无关 PR。
         """
         await self.ensure_ready()
-        q = quote(head, safe='')
+        owner, _, _repo_name = repo.partition("/")
+        q = quote(f"{owner}:{head}", safe='')
         args = ["api", (f"repos/{repo}/pulls?head={q}"
                  "&state=open&per_page=30")]
         r = await self._runner.run(args)
@@ -287,7 +303,8 @@ class GitHubGateway:
             return None
         best = max(
             (d for d in docs
-             if isinstance(d, dict) and d.get("number")),
+             if isinstance(d, dict) and d.get("number")
+             and _pr_head_matches(d, repo, head)),
             key=lambda d: int(d["number"]), default=None)
         if best is None:
             return None

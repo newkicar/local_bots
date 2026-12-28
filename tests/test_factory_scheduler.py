@@ -102,7 +102,10 @@ class FakeGh:
             m = re.search(
                 r"pulls\?head=([^&]*)", next(x for x in a if "pulls?" in x))
             if m:
-                self.last_head = unquote(m.group(1))
+                # #54：head 参数为 owner:branch 格式；合成 head.ref 取冒号
+                # 后的分支名部分（git 分支名不含冒号，切分安全）
+                val = unquote(m.group(1))
+                self.last_head = val.split(":", 1)[1] if ":" in val else val
             return GhResult(True, 0, json.dumps(self.open_prs), "")
         if any("pulls/" in x for x in a):
             if self.pr_read_fail:
@@ -2155,7 +2158,9 @@ class TestT24ReentryCycle:
             # cycle 2: NEEDS_FIX -> DEVELOPING re-entry finish
             await store.transition_issue(i, "NEEDS_FIX")
             await store.transition_issue(i, "DEVELOPING")
-            gh.open_prs = [{"number": 501, "state": "open"}]
+            gh.open_prs = [{"number": 501, "state": "open",
+                            "head": {"ref": "factory/issue-83",
+                                     "repo": {"full_name": REPO}}}]
             fin = await sched.finish_dev_task(i, "T-cycle2")
             assert fin["finished"] is True
             assert fin["pr_number"] == 501

@@ -295,3 +295,58 @@ async def test_read_pr_malformed_json_raises_redacted():
     with pytest.raises(GhError) as exc:
         await GitHubGateway(fake).read_pr(REPO, 42)
     assert "ghp_ABCDEFGHIJKLMNOPQR" not in str(exc.value)
+
+
+# 9b. find_open_pr（#54：owner:branch 查询格式 + 客户端双重复核）--------------------
+
+
+def _pr_item(number: int, head_ref: str, repo_full: str = REPO) -> dict:
+    """GitHub pulls 列表项的最小形状（find_open_pr 只消费 number/head）。"""
+    return {"number": number,
+            "head": {"ref": head_ref, "repo": {"full_name": repo_full}}}
+
+
+async def test_find_open_pr_queries_owner_branch_format():
+    """#54 根因回归：head 参数必须是 owner:branch（裸分支名被 GitHub 忽略过滤）。"""
+    fake = FakeRunner(_json([_pr_item(21, "factory/issue-46")]))
+    got = await GitHubGateway(fake).find_open_pr(REPO, "factory/issue-46")
+    assert got == {"url": f"https://github.com/{REPO}/pull/21", "number": 21}
+    argv = fake.calls[-1]
+    assert argv == ["api", "repos/{repo}/pulls?head={q}"
+                    "&state=open&per_page=30".format(
+                        repo=REPO, q="newkicar%3Afactory%2Fissue-46")]
+
+
+async def test_find_open_pr_ignores_unrelated_pr_when_filter_drifts():
+    """#54 双保险：GitHub 过滤语义漂移返回无关 PR 时 fail-closed 返回 None。
+
+    复现真实故障：head=factory%2Fissue-46 误返回陈旧 PR#14
+    （head.ref=factory/issue-13）——客户端复核必须拒绝，宁走 create_pr。
+    """
+    fake = FakeRunner(_json([_pr_item(14, "factory/issue-13")]))
+    assert await GitHubGateway(fake).find_open_pr(
+        REPO, "factory/issue-46") is None
+
+
+async def test_find_open_pr_rejects_fork_pr_even_if_ref_matches():
+    """head.ref 相同但 head.repo 异仓（fork）也不算命中，防跨仓误配。"""
+    fake = FakeRunner(_json(
+        [_pr_item(9, "factory/issue-46", repo_full="someoneelse/fork")]))
+    assert await GitHubGateway(fake).find_open_pr(
+        REPO, "factory/issue-46") is None
+
+
+async def test_find_open_pr_picks_max_number_among_matches():
+    """多候选（含无关项混入）时取命中项中 number 最大者，语义同旧实现。"""
+    docs = [_pr_item(7, "factory/issue-46"),
+            _pr_item(14, "factory/issue-13"),
+            _pr_item(21, "factory/issue-46")]
+    fake = FakeRunner(_json(docs))
+    got = await GitHubGateway(fake).find_open_pr(REPO, "factory/issue-46")
+    assert got == {"url": f"https://github.com/{REPO}/pull/21", "number": 21}
+
+
+async def test_find_open_pr_empty_list_returns_none():
+    fake = FakeRunner(_json([]))
+    assert await GitHubGateway(fake).find_open_pr(
+        REPO, "factory/issue-46") is None

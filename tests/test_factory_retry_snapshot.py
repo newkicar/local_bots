@@ -277,7 +277,9 @@ class TestNoDuplicatePr:
             # cycle 2：NEEDS_FIX -> DEVELOPING 再入收尾：复用既有 open PR，不重复建
             await store.transition_issue(i, "NEEDS_FIX")
             await store.transition_issue(i, "DEVELOPING")
-            gh.open_prs = [{"number": 501, "state": "open"}]
+            gh.open_prs = [{"number": 501, "state": "open",
+                            "head": {"ref": "factory/issue-922",
+                                     "repo": {"full_name": REPO}}}]
             fin2 = await sched.finish_dev_task(i, "T-cycle2")
             assert fin2["finished"] is True
             assert fin2["pr_number"] == 501
