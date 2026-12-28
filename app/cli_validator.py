@@ -1,11 +1,15 @@
-"""#22: Codex CLI 路径钉选校验与版本读取（fail-fast）。
+"""#22: Codex CLI 路径钉选校验与版本读取。
 
-启动时校验 LD_CODEX_CLI 配置值:
+#47 修订：校验由启动门槛（fail-fast）降级为信息性元数据——app.main 仅在
+codex 引擎已注册（安装探测命中）时调用本模块；抛 CliValidationError 时
+main 记 warning 降级（cli_path/cli_version 不写入任务元数据），不阻断启动。
+
+校验 LD_CODEX_CLI 配置值:
 1. 解析出可执行文件（全路径直接采用; 裸名经 PATH 解析）
 2. 路径存在、为文件且非空
 3. 运行 cli --version 并解析版本号
 
-校验失败抛 CliValidationError（含具体原因与配置路径），服务不启动。
+校验失败抛 CliValidationError（含具体原因与配置路径）。
 """
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ from pathlib import Path
 
 
 class CliValidationError(Exception):
-    """CLI 路径钉选校验失败（fail-fast: 服务拒绝启动）。"""
+    """CLI 路径钉选校验失败（#47：调用方 main 记 warning 降级，不再阻断启动）。"""
 
 
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+(?:[-+][\w.]+)?)")

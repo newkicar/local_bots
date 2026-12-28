@@ -11,6 +11,7 @@ import time
 import httpx
 from fastapi.testclient import TestClient
 
+from app.adapters.registry import EngineRegistry, EngineSpec
 from app.main import create_app
 from app.settings import Settings
 from tests.fakes import FakeEngine, make_fake_cli
@@ -27,7 +28,8 @@ def _settings(name: str, **kw) -> Settings:
         ld_data_dir=os.path.join(d, "data"),
         ld_workspace_dir=os.path.join(d, "workspace"),
         ld_api_token="test-token",
-        # #22: 生产路径 lifespan fail-fast CLI 钉选校验——fake CLI 保证无 codex 环境（CI）也绿
+        # #22/#47: 生产路径 lifespan CLI 校验（已降级为信息性元数据）——fake CLI
+        # 保证无 codex 环境（CI）也绿
         ld_codex_cli=make_fake_cli(os.path.join(BASE, "fake_codex_cli")),
         _env_file=None,
         **kw,
@@ -59,7 +61,17 @@ def _wait_terminal(c: TestClient, tid: str, want=TERMINAL, timeout: float = 20.0
 
 def test_auth_rejects_and_allows():
     settings = _settings("auth")
-    with TestClient(create_app(settings)) as c:
+    # #47: 引擎装配改为注册表探测驱动——注入"codex+jarvis 均已安装"的规格表
+    # （假引擎构造），缺省引擎断言与宿主机真实安装状态解耦（CI 无 jarvis）
+    reg = EngineRegistry(
+        (
+            EngineSpec("codex", "cli", lambda ctx: ctx.codex_cli, lambda ctx: FakeEngine()),
+            EngineSpec("jarvis", "python", lambda ctx: "jarvis", lambda ctx: FakeEngine()),
+        ),
+        which=lambda cmd: cmd,
+        find_spec=lambda name: object(),
+    )
+    with TestClient(create_app(settings, engine_registry=reg)) as c:
         assert c.get("/api/tasks").status_code == 401
         assert c.get("/api/tasks", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert c.get("/api/tasks", headers=_headers()).status_code == 200
@@ -67,7 +79,8 @@ def test_auth_rejects_and_allows():
         assert c.get("/api/health", headers=_headers()).status_code == 200
         r = c.post("/api/tasks", json={"instruction": "default engine"}, headers=_headers())
         assert r.status_code == 201
-        assert r.json()["engine"] == "jarvis"  # 默认引擎（ADR-0001）
+        # 默认引擎（ADR-0001）；jarvis 未挂载时按优先级回退已安装引擎（#47）
+        assert r.json()["engine"] == "jarvis"
 
 
 def test_submit_and_lifecycle_thread_binding():
