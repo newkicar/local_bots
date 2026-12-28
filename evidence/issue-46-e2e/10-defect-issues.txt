@@ -1,0 +1,31 @@
+# 缺陷工单与修复 PR 关联证据（#46 验收期间真实触发）
+# 采集时间: 2026-12-28T15:54:42Z
+
+issue #54 [OPEN] fix(github): find_open_pr head 过滤格式错误——GitHub 忽略裸分支名致误用无关开放 PR
+  https://github.com/newkicar/local_bots/issues/54 closedAt=open
+
+issue #55 [OPEN] fix(factory): PR_OPEN 无 pr_open 事件的 issue 解除/重派死路——应重入 finish_dev_task 收尾链
+  https://github.com/newkicar/local_bots/issues/55 closedAt=open
+
+issue #58 [OPEN] fix(factory): NEEDS_FIX 无消费方——评审失败修复环不自动续链（设计 §6.3 NEEDS_FIX→DEVELOPING 未实现）
+  https://github.com/newkicar/local_bots/issues/58 closedAt=open
+
+issue #60 [OPEN] fix(factory): resume 路径幂等键碰撞——修复环重入收尾链状态迁移被跳过，issue 卡 DEVELOPING（#58 修复的衍生缺陷）
+  https://github.com/newkicar/local_bots/issues/60 closedAt=open
+
+PR #56 [MERGED] fix(github): find_open_pr 改用 owner:branch 查询格式 + 客户端 head 双重复核
+  branch=feature/issue-54-findpr-filter mergedAt=2026-12-28T14:34:05Z commit=145c164eb00743e45feb7d8c2291dc8c71291c83
+  https://github.com/newkicar/local_bots/pull/56
+
+PR #57 [MERGED] fix(factory): PR_OPEN 无 pr_open 事件的 issue 收尾重入，解除死路修复
+  branch=feature/issue-55-pr-open-reentry mergedAt=2026-12-28T14:40:49Z commit=6aeedec95d6c897e1271b746ad8a6588129473db
+  https://github.com/newkicar/local_bots/pull/57
+
+PR #59 [MERGED] fix(factory): NEEDS_FIX 修复环落地——poll 消费评审失败态续链开发（设计 §6.3）
+  branch=feature/issue-58-needs-fix-cycle mergedAt=2026-12-28T15:20:44Z commit=b1478a09b1ebc535359e1fed5a15ec3fb4752588
+  https://github.com/newkicar/local_bots/pull/59
+
+PR #61 [MERGED] fix(factory): 收尾链幂等键改周期令牌——修复 resume 路径跨周期碰撞（#58 衍生）
+  branch=feature/issue-60-cycle-token mergedAt=2026-12-28T15:50:45Z commit=53d3183913845055aebedfbe2953ace465610328
+  https://github.com/newkicar/local_bots/pull/61
+

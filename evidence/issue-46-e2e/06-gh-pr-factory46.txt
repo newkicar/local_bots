@@ -1,0 +1,17 @@
+# PR #47（newkicar/local-dots-factory-test）全生命周期 gh 证据
+# 采集: 2026-12-28T16:12:37Z
+
+## pr view
+{"baseRefName":"master","closedAt":"2026-12-28T16:03:31Z","headRefName":"factory/issue-46","headRefOid":"aa121b8616b4cef906f142943e444c7b62657239","mergeCommit":{"oid":"e3d17583756e662d8afb6ea7eeb2de22af5368ba"},"mergedAt":"2026-12-28T16:03:31Z","mergedBy":{"id":"MDQ6VXNlcjQ2NDM5NDgx","is_bot":false,"login":"newkicar","name":"Thomas"},"number":47,"state":"MERGED","title":"[factory] #46 (newkicar/local-dots-factory-test)","url":"https://github.com/newkicar/local-dots-factory-test/pull/47"}
+
+## pr checks（合并前 head aa121b8）
+ruff	pass	10s	https://github.com/newkicar/local-dots-factory-test/actions/runs/52325615639/job/161831200476	
+smoke	pass	6s	https://github.com/newkicar/local-dots-factory-test/actions/runs/52325615639/job/161831200931	
+
+## merge commit 上的 post-merge checks（e3d1758，master-gate 工作流）
+{"app_id":15368,"conclusion":"success","name":"smoke"}
+{"app_id":15368,"conclusion":"success","name":"ruff"}
+{"app_id":15368,"conclusion":"success","name":"gate"}
+
+## master tip
+{"msg":"Merge pull request #47 from newkicar/factory/issue-46","sha":"e3d17583756e662d8afb6ea7eeb2de22af5368ba"}

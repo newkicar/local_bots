@@ -1,0 +1,950 @@
+{
+ "meta": {
+  "note": "#46 验收期事件台账全量导出（自然语言注入 560 → janitor 清理终态 651）",
+  "source": "data/factory.db factory_event (sqlite mode=ro)",
+  "collected_at": "2026-12-28T17:02:05.464660+00:00",
+  "event_range": [
+   560,
+   651
+  ],
+  "count": 92,
+  "key_milestones": {
+   "injection": "560 (PLANNING)",
+   "real_block": "573-574 (PR_OPEN->BLOCKED, pr_identity_rejected fatal-security)",
+   "unblock_human_transition": "575-580 区段（设计内解除通道）",
+   "defect_54_fix_live": "584 区段",
+   "defect_55_fix_live": "596 区段",
+   "needsfix_loop_58": "614-617 (NEEDS_FIX 归零)",
+   "defect_60_cycle_token": "618-619 (resume 幂等键碰撞实证)",
+   "restart_reconcile": "620-628 (重启自动续链两仓)",
+   "review_passed": "630/632",
+   "merge_refused_config_gap": "633 (app-unconfigured, API 修复)",
+   "merged": "636-642 (PR #47, e3d1758)",
+   "done": "643-644 (base_verified checks=3/3)",
+   "factory_report": "645 (回推会话 Cfd8ac9c91d91)",
+   "janitor_cleaned": "647-651 (CLEANED 终态)"
+  }
+ },
+ "events": [
+  {
+   "event_id": 560,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": null,
+   "to_state": "PLANNING",
+   "result": null,
+   "idem_key": "intake-issue:FRQ-6dd10a162ee5:46",
+   "ts": "2026-12-28T13:53:46.178172+00:00"
+  },
+  {
+   "event_id": 561,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "issue",
+   "from_state": "DEVELOPING",
+   "to_state": "PR_OPEN",
+   "result": null,
+   "idem_key": "pr-open:ISS-605c8e7417cf:Tfafd07f14750",
+   "ts": "2026-12-28T13:54:37.838773+00:00"
+  },
+  {
+   "event_id": 562,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "pr_open",
+   "from_state": "PR_OPEN",
+   "to_state": "PR_OPEN",
+   "result": "pr=https://github.com/newkicar/truly-jarvis/pull/272;number=272",
+   "idem_key": "pr-opened:ISS-605c8e7417cf:Tfafd07f14750",
+   "ts": "2026-12-28T13:54:47.360588+00:00"
+  },
+  {
+   "event_id": 563,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "issue",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": null,
+   "idem_key": "reviewing:ISS-605c8e7417cf:Tfafd07f14750",
+   "ts": "2026-12-28T13:54:49.402501+00:00"
+  },
+  {
+   "event_id": 564,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "review_task_created",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": "review_task_id=T61a07f77f542;pr_number=272;head_sha=f60134d6ca4ca71fc0a9dc6d230e5113bb984d93",
+   "idem_key": "review-created:ISS-605c8e7417cf:T61a07f77f542",
+   "ts": "2026-12-28T13:54:49.423432+00:00"
+  },
+  {
+   "event_id": 565,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "PLANNING",
+   "to_state": "READY",
+   "result": null,
+   "idem_key": "plan-promote:ISS-75158be0b8e3:PLANNING",
+   "ts": "2026-12-28T13:54:52.119661+00:00"
+  },
+  {
+   "event_id": 566,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "planning_promoted",
+   "from_state": "PLANNING",
+   "to_state": "READY",
+   "result": "no unresolved dependencies",
+   "idem_key": "plan-promote:ISS-75158be0b8e3:PLANNING",
+   "ts": "2026-12-28T13:54:52.131052+00:00"
+  },
+  {
+   "event_id": 567,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "READY",
+   "to_state": "CLAIMED",
+   "result": null,
+   "idem_key": "dispatch:ISS-75158be0b8e3",
+   "ts": "2026-12-28T13:54:58.591941+00:00"
+  },
+  {
+   "event_id": 568,
+   "object_id": "WT-e6fdf3e182d6",
+   "kind": "worktree",
+   "from_state": null,
+   "to_state": "created",
+   "result": null,
+   "idem_key": "wt-create:ISS-75158be0b8e3",
+   "ts": "2026-12-28T13:54:59.616097+00:00"
+  },
+  {
+   "event_id": 569,
+   "object_id": "WT-e6fdf3e182d6",
+   "kind": "worktree",
+   "from_state": "created",
+   "to_state": "ready",
+   "result": null,
+   "idem_key": "wt-ready:ISS-75158be0b8e3",
+   "ts": "2026-12-28T13:54:59.625496+00:00"
+  },
+  {
+   "event_id": 570,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "task_created",
+   "from_state": "CLAIMED",
+   "to_state": "DEVELOPING",
+   "result": "task_id=Tb72586abf55b;run_id=Rdd67de631161;branch=factory/issue-46;worktree=d:\\python project\\local_dots\\.scratch\\factory-test\\t23-worktrees\\issue-46",
+   "idem_key": "task-created:ISS-75158be0b8e3",
+   "ts": "2026-12-28T13:54:59.649090+00:00"
+  },
+  {
+   "event_id": 571,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "CLAIMED",
+   "to_state": "DEVELOPING",
+   "result": null,
+   "idem_key": "dispatch-developing:ISS-75158be0b8e3",
+   "ts": "2026-12-28T13:54:59.690288+00:00"
+  },
+  {
+   "event_id": 572,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "DEVELOPING",
+   "to_state": "PR_OPEN",
+   "result": null,
+   "idem_key": "pr-open:ISS-75158be0b8e3:Tb72586abf55b",
+   "ts": "2026-12-28T13:57:08.291284+00:00"
+  },
+  {
+   "event_id": 573,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "PR_OPEN",
+   "to_state": "BLOCKED",
+   "result": null,
+   "idem_key": "pr-identity:ISS-75158be0b8e3:Tb72586abf55b",
+   "ts": "2026-12-28T13:57:12.150133+00:00"
+  },
+  {
+   "event_id": 574,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "pr_identity_rejected",
+   "from_state": "PR_OPEN",
+   "to_state": "BLOCKED",
+   "result": "head.ref=factory/issue-13≠factory/issue-46",
+   "idem_key": "pr-identity:ISS-75158be0b8e3:Tb72586abf55b",
+   "ts": "2026-12-28T13:57:12.161471+00:00"
+  },
+  {
+   "event_id": 575,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "machine_transition",
+   "from_state": "BLOCKED",
+   "to_state": "WAITING_HUMAN",
+   "result": "actor=machine;rule=root-cause-fatal;target=WAITING_HUMAN",
+   "idem_key": "root-cause-fatal:ISS-75158be0b8e3:ev574",
+   "ts": "2026-12-28T13:58:23.195791+00:00"
+  },
+  {
+   "event_id": 576,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "issue",
+   "from_state": "REVIEWING",
+   "to_state": "NEEDS_FIX",
+   "result": null,
+   "idem_key": "review-fail:ISS-605c8e7417cf:f60134d6ca4ca71fc0a9dc6d230e5113bb984d93",
+   "ts": "2026-12-28T13:59:22.915813+00:00"
+  },
+  {
+   "event_id": 577,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "review_failed",
+   "from_state": "REVIEWING",
+   "to_state": "NEEDS_FIX",
+   "result": "head_sha=f60134d6ca4ca71fc0a9dc6d230e5113bb984d93;已被 PR #271 取代并合入 main（#270 已关闭）；PR 与 main 冲突（CONFLICTING/DIRTY）；未完成 is",
+   "idem_key": "review-fail:ISS-605c8e7417cf:f60134d6ca4ca71fc0a9dc6d230e5113bb984d93",
+   "ts": "2026-12-28T13:59:22.923187+00:00"
+  },
+  {
+   "event_id": 578,
+   "object_id": "ISS-17437f953ec1",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-17437f953ec1",
+   "ts": "2026-12-28T14:42:14.253111+00:00"
+  },
+  {
+   "event_id": 579,
+   "object_id": "ISS-b95e15a862c0",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-b95e15a862c0",
+   "ts": "2026-12-28T14:42:14.258971+00:00"
+  },
+  {
+   "event_id": 580,
+   "object_id": "ISS-68b173686f2e",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-68b173686f2e",
+   "ts": "2026-12-28T14:42:14.265143+00:00"
+  },
+  {
+   "event_id": 581,
+   "object_id": "ISS-a6dbd67d48f1",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-a6dbd67d48f1",
+   "ts": "2026-12-28T14:42:14.270514+00:00"
+  },
+  {
+   "event_id": 582,
+   "object_id": "ISS-1c74cffea5be",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-verifying-wait",
+   "idem_key": "restart-reconciled:ISS-1c74cffea5be",
+   "ts": "2026-12-28T14:42:14.278097+00:00"
+  },
+  {
+   "event_id": 583,
+   "object_id": "ISS-31eb16e8b2de",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-31eb16e8b2de",
+   "ts": "2026-12-28T14:42:14.286919+00:00"
+  },
+  {
+   "event_id": 584,
+   "object_id": "ISS-e9a049254e73",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-e9a049254e73",
+   "ts": "2026-12-28T14:42:14.294662+00:00"
+  },
+  {
+   "event_id": 585,
+   "object_id": "ISS-227662c64f90",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-227662c64f90",
+   "ts": "2026-12-28T14:42:14.302393+00:00"
+  },
+  {
+   "event_id": 586,
+   "object_id": "ISS-f7873bfcf0e4",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-f7873bfcf0e4",
+   "ts": "2026-12-28T14:42:14.308210+00:00"
+  },
+  {
+   "event_id": 587,
+   "object_id": "ISS-0c736f41dee3",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-0c736f41dee3",
+   "ts": "2026-12-28T14:42:14.315648+00:00"
+  },
+  {
+   "event_id": 588,
+   "object_id": "ISS-b80cd2c8ab1b",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-b80cd2c8ab1b",
+   "ts": "2026-12-28T14:42:14.323479+00:00"
+  },
+  {
+   "event_id": 589,
+   "object_id": "ISS-a8c897840f83",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-a8c897840f83",
+   "ts": "2026-12-28T14:42:14.330072+00:00"
+  },
+  {
+   "event_id": 590,
+   "object_id": "ISS-fca6d3948632",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-fca6d3948632",
+   "ts": "2026-12-28T14:42:14.335346+00:00"
+  },
+  {
+   "event_id": 591,
+   "object_id": "ISS-1f4640a6506a",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-1f4640a6506a",
+   "ts": "2026-12-28T14:42:14.342624+00:00"
+  },
+  {
+   "event_id": 592,
+   "object_id": "ISS-367f95207008",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-367f95207008",
+   "ts": "2026-12-28T14:42:14.348673+00:00"
+  },
+  {
+   "event_id": 593,
+   "object_id": "ISS-b45cec16c3dd",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-b45cec16c3dd",
+   "ts": "2026-12-28T14:42:14.358409+00:00"
+  },
+  {
+   "event_id": 594,
+   "object_id": "ISS-0f3cd3a4bb69",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-0f3cd3a4bb69",
+   "ts": "2026-12-28T14:42:14.367635+00:00"
+  },
+  {
+   "event_id": 595,
+   "object_id": "ISS-581d4e9b5ae9",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-581d4e9b5ae9",
+   "ts": "2026-12-28T14:42:14.375292+00:00"
+  },
+  {
+   "event_id": 596,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-75158be0b8e3",
+   "ts": "2026-12-28T14:42:14.383131+00:00"
+  },
+  {
+   "event_id": 597,
+   "object_id": "ISS-cafa7043921c",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-cafa7043921c",
+   "ts": "2026-12-28T14:42:14.393759+00:00"
+  },
+  {
+   "event_id": 598,
+   "object_id": "ISS-697e43fbca14",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-697e43fbca14",
+   "ts": "2026-12-28T14:42:14.400666+00:00"
+  },
+  {
+   "event_id": 599,
+   "object_id": "ISS-1d6cb5f74870",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-1d6cb5f74870",
+   "ts": "2026-12-28T14:42:14.408482+00:00"
+  },
+  {
+   "event_id": 600,
+   "object_id": "ISS-b0f4b5ff5fb2",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-b0f4b5ff5fb2",
+   "ts": "2026-12-28T14:42:14.417449+00:00"
+  },
+  {
+   "event_id": 601,
+   "object_id": "ISS-427ce7b949f5",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-427ce7b949f5",
+   "ts": "2026-12-28T14:42:14.424980+00:00"
+  },
+  {
+   "event_id": 602,
+   "object_id": "ISS-0e0d2396398e",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-0e0d2396398e",
+   "ts": "2026-12-28T14:42:14.438956+00:00"
+  },
+  {
+   "event_id": 603,
+   "object_id": "ISS-d83a64bc0b06",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-d83a64bc0b06",
+   "ts": "2026-12-28T14:42:14.450262+00:00"
+  },
+  {
+   "event_id": 604,
+   "object_id": "ISS-f1fedf1e3aff",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-f1fedf1e3aff",
+   "ts": "2026-12-28T14:42:14.458875+00:00"
+  },
+  {
+   "event_id": 605,
+   "object_id": "ISS-f60aa24f27e1",
+   "kind": "restart_reconciled",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "action=recovery-waiting-human",
+   "idem_key": "restart-reconciled:ISS-f60aa24f27e1",
+   "ts": "2026-12-28T14:42:14.467201+00:00"
+  },
+  {
+   "event_id": 606,
+   "object_id": "ISS-1c74cffea5be",
+   "kind": "machine_transition",
+   "from_state": "RECOVERY_VERIFYING",
+   "to_state": "WAITING_HUMAN",
+   "result": "actor=machine;rule=verify-failed;target=WAITING_HUMAN",
+   "idem_key": "verify-failed:ISS-1c74cffea5be:ev328:identity-rejected:head.ref=factory/issue-13≠factory/issue-22",
+   "ts": "2026-12-28T14:42:19.282213+00:00"
+  },
+  {
+   "event_id": 607,
+   "object_id": "ISS-1c74cffea5be",
+   "kind": "recovery_verify_failed",
+   "from_state": "BLOCKED",
+   "to_state": "BLOCKED",
+   "result": "identity-rejected:head.ref=factory/issue-13≠factory/issue-22",
+   "idem_key": "verify-failed:ISS-1c74cffea5be:ev328:identity-rejected:head.ref=factory/issue-13≠factory/issue-22",
+   "ts": "2026-12-28T14:42:19.292534+00:00"
+  },
+  {
+   "event_id": 608,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "human_transition",
+   "from_state": "BLOCKED",
+   "to_state": "PR_OPEN",
+   "result": "actor=web-ui;reason=#46 真机验收解除：根因 #54（find_open_pr head 过滤格式错误误配陈旧 PR#14，PR #56 修复）+ #55（PR_OPEN 无 pr_open 事件解除死路，PR #57 修复）已合并；身份门禁当时 fail-closed 正确拦截。经设计内人工解除通道（UnblockService，human_transition 留审计）重入收尾链，非手改数据库。",
+   "idem_key": null,
+   "ts": "2026-12-28T14:44:39.448291+00:00"
+  },
+  {
+   "event_id": 609,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "pr_open",
+   "from_state": "PR_OPEN",
+   "to_state": "PR_OPEN",
+   "result": "pr=https://github.com/newkicar/local-dots-factory-test/pull/47;number=47",
+   "idem_key": "pr-opened:ISS-75158be0b8e3:Tb72586abf55b",
+   "ts": "2026-12-28T14:44:51.254481+00:00"
+  },
+  {
+   "event_id": 610,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": null,
+   "idem_key": "reviewing:ISS-75158be0b8e3:Tb72586abf55b",
+   "ts": "2026-12-28T14:44:54.193694+00:00"
+  },
+  {
+   "event_id": 611,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "review_task_created",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": "review_task_id=T4282d8abfa35;pr_number=47;head_sha=cc3439d183b3800883f3b2e112fa20d58e7dec3b",
+   "idem_key": "review-created:ISS-75158be0b8e3:T4282d8abfa35",
+   "ts": "2026-12-28T14:44:54.227946+00:00"
+  },
+  {
+   "event_id": 612,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "REVIEWING",
+   "to_state": "NEEDS_FIX",
+   "result": null,
+   "idem_key": "review-fail:ISS-75158be0b8e3:cc3439d183b3800883f3b2e112fa20d58e7dec3b",
+   "ts": "2026-12-28T14:46:22.076081+00:00"
+  },
+  {
+   "event_id": 613,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "review_failed",
+   "from_state": "REVIEWING",
+   "to_state": "NEEDS_FIX",
+   "result": "head_sha=cc3439d183b3800883f3b2e112fa20d58e7dec3b;代码实现与 issue #46 要求逐字一致且本地 python smoke.py 与 ruff check 均通过，但 PR 与 mast",
+   "idem_key": "review-fail:ISS-75158be0b8e3:cc3439d183b3800883f3b2e112fa20d58e7dec3b",
+   "ts": "2026-12-28T14:46:22.084025+00:00"
+  },
+  {
+   "event_id": 614,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "NEEDS_FIX",
+   "to_state": "DEVELOPING",
+   "result": null,
+   "idem_key": "fix-cycle:ISS-75158be0b8e3:1",
+   "ts": "2026-12-28T15:21:49.908825+00:00"
+  },
+  {
+   "event_id": 615,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "task_retry",
+   "from_state": "NEEDS_FIX",
+   "to_state": "NEEDS_FIX",
+   "result": "task_id=Tb72586abf55b;retry=1;prev_error=unknown;path=resume;snapshot=ok;class=review-fix",
+   "idem_key": "task-retry:ISS-75158be0b8e3:1",
+   "ts": "2026-12-28T15:21:51.304215+00:00"
+  },
+  {
+   "event_id": 616,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "issue",
+   "from_state": "NEEDS_FIX",
+   "to_state": "DEVELOPING",
+   "result": null,
+   "idem_key": "fix-cycle:ISS-605c8e7417cf:2",
+   "ts": "2026-12-28T15:21:51.386266+00:00"
+  },
+  {
+   "event_id": 617,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "task_retry",
+   "from_state": "NEEDS_FIX",
+   "to_state": "NEEDS_FIX",
+   "result": "task_id=Tfafd07f14750;retry=2;prev_error=codex 轮次失败：Reconnecting... waiting for network (Connection failed: error sending;path=resume;snapshot=ok;class=review-fix",
+   "idem_key": "task-retry:ISS-605c8e7417cf:2",
+   "ts": "2026-12-28T15:21:53.439856+00:00"
+  },
+  {
+   "event_id": 618,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "review_task_created",
+   "from_state": "DEVELOPING",
+   "to_state": "REVIEWING",
+   "result": "review_task_id=T7dfd5a628b4c;pr_number=272;head_sha=f60134d6ca4ca71fc0a9dc6d230e5113bb984d93",
+   "idem_key": "review-created:ISS-605c8e7417cf:T7dfd5a628b4c",
+   "ts": "2026-12-28T15:23:28.433106+00:00"
+  },
+  {
+   "event_id": 619,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "review_task_created",
+   "from_state": "DEVELOPING",
+   "to_state": "REVIEWING",
+   "result": "review_task_id=T867b8bde8c11;pr_number=47;head_sha=aa121b8616b4cef906f142943e444c7b62657239",
+   "idem_key": "review-created:ISS-75158be0b8e3:T867b8bde8c11",
+   "ts": "2026-12-28T15:25:30.985789+00:00"
+  },
+  {
+   "event_id": 620,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "DEVELOPING",
+   "to_state": "PR_OPEN",
+   "result": null,
+   "idem_key": "pr-open:ISS-75158be0b8e3:R3df7e1335a83",
+   "ts": "2026-12-28T15:52:18.614436+00:00"
+  },
+  {
+   "event_id": 621,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "pr_open",
+   "from_state": "PR_OPEN",
+   "to_state": "PR_OPEN",
+   "result": "pr=https://github.com/newkicar/local-dots-factory-test/pull/47;number=47",
+   "idem_key": "pr-opened:ISS-75158be0b8e3:R3df7e1335a83",
+   "ts": "2026-12-28T15:52:21.201566+00:00"
+  },
+  {
+   "event_id": 622,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": null,
+   "idem_key": "reviewing:ISS-75158be0b8e3:R3df7e1335a83",
+   "ts": "2026-12-28T15:52:22.589771+00:00"
+  },
+  {
+   "event_id": 623,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "review_task_created",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": "review_task_id=Tbb89dddf7551;pr_number=47;head_sha=aa121b8616b4cef906f142943e444c7b62657239",
+   "idem_key": "review-created:ISS-75158be0b8e3:Tbb89dddf7551",
+   "ts": "2026-12-28T15:52:22.637887+00:00"
+  },
+  {
+   "event_id": 624,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "issue",
+   "from_state": "DEVELOPING",
+   "to_state": "PR_OPEN",
+   "result": null,
+   "idem_key": "pr-open:ISS-605c8e7417cf:R54c1930b6044",
+   "ts": "2026-12-28T15:52:25.222440+00:00"
+  },
+  {
+   "event_id": 625,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "pr_open",
+   "from_state": "PR_OPEN",
+   "to_state": "PR_OPEN",
+   "result": "pr=https://github.com/newkicar/truly-jarvis/pull/272;number=272",
+   "idem_key": "pr-opened:ISS-605c8e7417cf:R54c1930b6044",
+   "ts": "2026-12-28T15:52:28.878921+00:00"
+  },
+  {
+   "event_id": 626,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "issue",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": null,
+   "idem_key": "reviewing:ISS-605c8e7417cf:R54c1930b6044",
+   "ts": "2026-12-28T15:52:30.273184+00:00"
+  },
+  {
+   "event_id": 627,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "review_task_created",
+   "from_state": "PR_OPEN",
+   "to_state": "REVIEWING",
+   "result": "review_task_id=Tdc104d72a0ea;pr_number=272;head_sha=f60134d6ca4ca71fc0a9dc6d230e5113bb984d93",
+   "idem_key": "review-created:ISS-605c8e7417cf:Tdc104d72a0ea",
+   "ts": "2026-12-28T15:52:30.291469+00:00"
+  },
+  {
+   "event_id": 628,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "restart_reconciled",
+   "from_state": "DEVELOPING",
+   "to_state": "REVIEWING",
+   "result": "action=completed-finished",
+   "idem_key": "restart-reconciled:ISS-605c8e7417cf",
+   "ts": "2026-12-28T15:52:30.298327+00:00"
+  },
+  {
+   "event_id": 629,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "REVIEWING",
+   "to_state": "WAITING_CI",
+   "result": null,
+   "idem_key": "review-pass:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T15:53:50.613771+00:00"
+  },
+  {
+   "event_id": 630,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "review_passed",
+   "from_state": "REVIEWING",
+   "to_state": "WAITING_CI",
+   "result": "head_sha=aa121b8616b4cef906f142943e444c7b62657239;cube(n) 纯函数与三条自检断言逐字实现 issue #46 全部要求，ruff check 与 python smoke.py 本地及",
+   "idem_key": "review-pass:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T15:53:50.620705+00:00"
+  },
+  {
+   "event_id": 631,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "issue",
+   "from_state": "REVIEWING",
+   "to_state": "WAITING_CI",
+   "result": null,
+   "idem_key": "review-pass:ISS-605c8e7417cf:f60134d6ca4ca71fc0a9dc6d230e5113bb984d93",
+   "ts": "2026-12-28T15:56:46.776229+00:00"
+  },
+  {
+   "event_id": 632,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "review_passed",
+   "from_state": "REVIEWING",
+   "to_state": "WAITING_CI",
+   "result": "head_sha=f60134d6ca4ca71fc0a9dc6d230e5113bb984d93;20 条边界用例逐条对照 vault_guard/scheduler/shell_backend/permissions/skill_dis",
+   "idem_key": "review-pass:ISS-605c8e7417cf:f60134d6ca4ca71fc0a9dc6d230e5113bb984d93",
+   "ts": "2026-12-28T15:56:46.784834+00:00"
+  },
+  {
+   "event_id": 633,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "merge_refused",
+   "from_state": "WAITING_CI",
+   "to_state": "WAITING_CI",
+   "result": "checks-pending;app-unconfigured=ruff/smoke",
+   "idem_key": "merge-refused:ISS-75158be0b8e3:checks-pending",
+   "ts": "2026-12-28T15:57:57.408632+00:00"
+  },
+  {
+   "event_id": 634,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "rebase_skipped",
+   "from_state": "WAITING_CI",
+   "to_state": "WAITING_CI",
+   "result": "cost-exceeded;cost=34;max=3",
+   "idem_key": "rebase-skip:ISS-605c8e7417cf:34",
+   "ts": "2026-12-28T15:58:07.986825+00:00"
+  },
+  {
+   "event_id": 635,
+   "object_id": "ISS-605c8e7417cf",
+   "kind": "merge_refused",
+   "from_state": "WAITING_CI",
+   "to_state": "WAITING_CI",
+   "result": "mergeable-not-confirmed",
+   "idem_key": "merge-refused:ISS-605c8e7417cf:mergeable-not-confirmed",
+   "ts": "2026-12-28T15:58:09.188558+00:00"
+  },
+  {
+   "event_id": 636,
+   "object_id": "MG-382cf058d744",
+   "kind": "merge",
+   "from_state": null,
+   "to_state": "created",
+   "result": null,
+   "idem_key": "merge-recorded:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T16:03:27.596787+00:00"
+  },
+  {
+   "event_id": 637,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "WAITING_CI",
+   "to_state": "MERGE_READY",
+   "result": null,
+   "idem_key": "merge-ready:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T16:03:27.602160+00:00"
+  },
+  {
+   "event_id": 638,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "MERGE_READY",
+   "to_state": "MERGING",
+   "result": null,
+   "idem_key": "merging:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T16:03:27.609670+00:00"
+  },
+  {
+   "event_id": 639,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "merge_started",
+   "from_state": "MERGE_READY",
+   "to_state": "MERGING",
+   "result": "pr=47;head=aa121b8616b4cef906f142943e444c7b62657239",
+   "idem_key": "merge-started:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T16:03:27.615958+00:00"
+  },
+  {
+   "event_id": 640,
+   "object_id": "MG-382cf058d744",
+   "kind": "merge",
+   "from_state": "created",
+   "to_state": "merged",
+   "result": null,
+   "idem_key": "merge-merged:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T16:03:34.566091+00:00"
+  },
+  {
+   "event_id": 641,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "MERGING",
+   "to_state": "VERIFYING_BASE",
+   "result": null,
+   "idem_key": "verifying-base:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T16:03:34.583497+00:00"
+  },
+  {
+   "event_id": 642,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "merged",
+   "from_state": "MERGING",
+   "to_state": "VERIFYING_BASE",
+   "result": "sha=e3d17583756e662d8afb6ea7eeb2de22af5368ba;pr=47",
+   "idem_key": "merged:ISS-75158be0b8e3:aa121b8616b4cef906f142943e444c7b62657239",
+   "ts": "2026-12-28T16:03:34.594742+00:00"
+  },
+  {
+   "event_id": 643,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "VERIFYING_BASE",
+   "to_state": "DONE",
+   "result": null,
+   "idem_key": "base-verified:ISS-75158be0b8e3:e3d17583756e662d8afb6ea7eeb2de22af5368ba",
+   "ts": "2026-12-28T16:08:42.087689+00:00"
+  },
+  {
+   "event_id": 644,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "base_verified",
+   "from_state": "VERIFYING_BASE",
+   "to_state": "DONE",
+   "result": "pr=47;sha=e3d17583756e662d8afb6ea7eeb2de22af5368ba;checks=3;ok;required=3",
+   "idem_key": "base-verified-event:ISS-75158be0b8e3:e3d17583756e662d8afb6ea7eeb2de22af5368ba",
+   "ts": "2026-12-28T16:08:42.096371+00:00"
+  },
+  {
+   "event_id": 645,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "factory_report",
+   "from_state": null,
+   "to_state": "DONE",
+   "result": "cid=Cfd8ac9c91d91",
+   "idem_key": "factory-report:ISS-75158be0b8e3:DONE",
+   "ts": "2026-12-28T16:08:42.129356+00:00"
+  },
+  {
+   "event_id": 646,
+   "object_id": "ISS-03941453ca92",
+   "kind": "rebase_refused",
+   "from_state": "WAITING_CI",
+   "to_state": "WAITING_CI",
+   "result": "state-waiting_ci",
+   "idem_key": "rebase-refused:ISS-03941453ca92:state-waiting_ci",
+   "ts": "2026-12-28T16:08:52.903759+00:00"
+  },
+  {
+   "event_id": 647,
+   "object_id": "WT-e6fdf3e182d6",
+   "kind": "worktree",
+   "from_state": "ready",
+   "to_state": "removed",
+   "result": null,
+   "idem_key": "wt-remove:ISS-75158be0b8e3",
+   "ts": "2026-12-28T17:00:31.119357+00:00"
+  },
+  {
+   "event_id": 648,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "janitor-branch-deleted",
+   "from_state": null,
+   "to_state": "deleted",
+   "result": "factory/issue-46",
+   "idem_key": "janitor-branch-deleted:ISS-75158be0b8e3",
+   "ts": "2026-12-28T17:00:31.304238+00:00"
+  },
+  {
+   "event_id": 649,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "DONE",
+   "to_state": "CLEANUP_ELIGIBLE",
+   "result": null,
+   "idem_key": "janitor-eligible:ISS-75158be0b8e3",
+   "ts": "2026-12-28T17:00:31.310189+00:00"
+  },
+  {
+   "event_id": 650,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "issue",
+   "from_state": "CLEANUP_ELIGIBLE",
+   "to_state": "CLEANED",
+   "result": null,
+   "idem_key": "janitor-cleaned:ISS-75158be0b8e3",
+   "ts": "2026-12-28T17:00:31.313847+00:00"
+  },
+  {
+   "event_id": 651,
+   "object_id": "ISS-75158be0b8e3",
+   "kind": "janitor-cleaned",
+   "from_state": "DONE",
+   "to_state": "CLEANED",
+   "result": "branch=deleted;head=aa121b8616b4cef906f142943e444c7b62657239",
+   "idem_key": "janitor-cleaned-event:ISS-75158be0b8e3",
+   "ts": "2026-12-28T17:00:31.318772+00:00"
+  }
+ ]
+}

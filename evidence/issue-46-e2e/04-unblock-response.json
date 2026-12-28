@@ -1,0 +1,21 @@
+{
+  "issue_id": "ISS-75158be0b8e3",
+  "from_state": "BLOCKED",
+  "to_state": "PR_OPEN",
+  "actor": "web-ui",
+  "reason": "#46 真机验收解除：根因 #54（find_open_pr head 过滤格式错误误配陈旧 PR#14，PR #56 修复）+ #55（PR_OPEN 无 pr_open 事件解除死路，PR #57 修复）已合并；身份门禁当时 fail-closed 正确拦截。经设计内人工解除通道（UnblockService，human_transition 留审计）重入收尾链，非手改数据库。",
+  "audit": {
+    "event_id": 608,
+    "ts": "2026-12-28T14:44:39.448291+00:00",
+    "result": "actor=web-ui;reason=#46 真机验收解除：根因 #54（find_open_pr head 过滤格式错误误配陈旧 PR#14，PR #56 修复）+ #55（PR_OPEN 无 pr_open 事件解除死路，PR #57 修复）已合并；身份门禁当时 fail-closed 正确拦截。经设计内人工解除通道（UnblockService，human_transition 留审计）重入收尾链，非手改数据库。"
+  },
+  "redispatch": {
+    "requested": true,
+    "dispatched": true,
+    "chain": "review-redispatch",
+    "result": {
+      "issue_id": "ISS-75158be0b8e3",
+      "result": "finish-reentered"
+    }
+  }
+}
