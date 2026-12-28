@@ -95,6 +95,9 @@ reason_rule, idem_key, ...)`：
 - 验证是「独立」的：验证器不读恢复任务自己的成功标记，只复读远端事实
   （GitHub PR 身份、CI checks、合并锁台账）——与 §6.3 fail-closed 一致：
   机器只信外部复读，不信自己的话。
+- 放行通道：三者全过后经 store.machine_release（受控放行，ADR-0008 修订）
+  把 issue 交还阻塞前主态并清空恢复台账，常规链从主状态机继续推进
+  （redispatch 续跑 PR_OPEN → … → 合并），不新设并行状态机。
 
 ## 5. 重启幂等
 

@@ -20,6 +20,8 @@ import logging
 import re
 from typing import Any
 
+from app.factory.github import redact_secrets
+
 logger = logging.getLogger(__name__)
 
 #: 报告的终态集（均为 store 终态，无迁出）
@@ -55,6 +57,21 @@ class FactoryReporter:
                 issue_id)
             return False
 
+    async def report_recovery_verify_failed(self, issue_id: str,
+                                            detail: str) -> bool:
+        """#37 恢复验证失败回推：成功推送返 True；无来源对话/已报告/失败返 False。
+
+        与终态报告分键（factory-report:{iid}:BLOCKED:verify-failed），
+        互不吞键；fail 隔离，不打断恢复编排。
+        """
+        try:
+            return await self._report_verify(issue_id, detail)
+        except Exception:
+            logger.exception(
+                "T22: 工厂恢复验证失败回推失败（fail 隔离） issue=%s",
+                issue_id)
+            return False
+
     # ---------- 内部 ----------
 
     async def _report(self, issue_id: str) -> bool:
@@ -83,6 +100,39 @@ class FactoryReporter:
         await self._hub.publish(
             {"type": "conversation_updated", "conversation_id": cid})
         return True
+
+    async def _report_verify(self, issue_id: str, detail: str) -> bool:
+        issue = await self._store.get_issue(issue_id)
+        if issue is None:
+            return False
+        req_id = issue.get("request_id")
+        req = await self._store.get_request(req_id) if req_id else None
+        cid = (req or {}).get("conversation_id")
+        if not cid:
+            return False
+        idem = f"factory-report:{issue_id}:BLOCKED:verify-failed"
+        inserted = await self._store.append_event(
+            "factory_report", issue_id, "BLOCKED", "BLOCKED",
+            idem_key=idem, result=f"cid={cid}")
+        if not inserted:
+            return False
+        text = await self._compose_verify_failed(issue, detail)
+        await self._conv.append_message(cid, "report", text)
+        await self._hub.publish(
+            {"type": "conversation_updated", "conversation_id": cid})
+        return True
+
+    async def _compose_verify_failed(self, issue: dict[str, Any],
+                                     detail: str) -> str:
+        repo = issue["repo_id"]
+        proj = await self._store.get_project(repo)
+        name = (proj or {}).get("name") or repo
+        no = issue["gh_issue_number"]
+        safe = redact_secrets(detail)[:120]
+        return (f"工厂状态：{name} 的 issue #{no} 恢复验证未通过"
+                f"（已升级 WAITING_HUMAN，等待人工处理）。"
+                f"\n- 验证结果：{safe}"
+                "\n- 请在工厂面板核对恢复台账，人工处理后再解除阻塞")
 
     async def _compose(self, issue: dict[str, Any],
                        state: str) -> str | None:

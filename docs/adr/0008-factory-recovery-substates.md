@@ -49,3 +49,19 @@
   人工面板新增只读「机器诊断」区。
 - 与 ADR-0007 一致：平台能力不可用时安全门由工厂自持，本 ADR 的
   恢复链同样自持（验证器复读远端事实，不假设平台拦截）。
+
+## 修订（#37）
+
+- 新增受控放行通道 `machine_release`（store.py）：机器离开 BLOCKED 的唯一
+  受控出口。前置：主态 BLOCKED 且子态 RECOVERY_VERIFYING；放行目标限定
+  `RELEASE_RULES["verify-passed"]` 白名单（常规链可继续推进的 9 个主态，
+  排除在途/收尾态 MERGING、VERIFYING_BASE 与全部终态）；恢复台账 5 列同步
+  清空（与人工迁出同语义）；CAS + 幂等键，独立台账 kind=machine_release。
+- 理由：§6.3「BLOCKED 为终态」原本只有人工 unblock 能打破；#37 恢复验证
+  通过后 Issue 须回到主态续跑（验收①），此变更由 #34「如需变更既有状态机
+  不变量，记录 ADR 并同步文档/测试」授权。
+- fail-closed 决策：验证链依赖不可用（merges/gateway 未注入、PR 复读失败、
+  required_checks 未配置）时直接升级 WAITING_HUMAN，不做投机放行；CI
+  pending/missing/nonpass 留 RECOVERY_VERIFYING 下轮复核（不耗预算）。
+- 验证不写 recovery_attempt、不增 attempts_used：验证是复读不是重试，不占
+  恢复预算；重启幂等由 reconcile 台账核对与 machine_release 幂等键兜底。

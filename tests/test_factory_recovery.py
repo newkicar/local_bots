@@ -604,15 +604,12 @@ async def test_inflight_task_waits_for_completion(env36):
 
 
 async def test_completed_task_advances_to_verifying(env36):
-    """#36-212：恢复任务 completed → RECOVERY_VERIFYING；下轮不再候选。"""
+    """#36-212：恢复任务 completed → RECOVERY_VERIFYING；#37 起第二轮进入验证门。"""
     env = env36
-    iid, _ = await _blocked_dev_issue(env, gh=212, with_task=True,
-                                      task_state="completed")
+    iid, _ = await _blocked_dev_issue(env, gh=212, with_task=True, task_state="completed")
     await _fail_entry(env, iid, kind="task_failed", gh=212)
-    await env.store.machine_transition(
-        iid, recovery_state="RECOVERING", reason_rule="enter-recovering",
-        idem_key=f"orch-seed-verify:{iid}",
-    )
+    await env.store.machine_transition(iid, recovery_state="RECOVERING",
+                                        reason_rule="enter-recovering", idem_key=f"orch-seed-verify:{iid}")
     results = await asyncio.wait_for(env.orch.run_cycle(), timeout=20)
     assert len(results) == 1
     assert results[0]["action"] == "verifying"
@@ -620,7 +617,15 @@ async def test_completed_task_advances_to_verifying(env36):
     row = await env.store.get_issue(iid)
     assert row["recovery_state"] == "RECOVERY_VERIFYING"
     again = await asyncio.wait_for(env.orch.run_cycle(), timeout=20)
-    assert again == []
+    # #37 语义变更：第二轮进入 _verify_gate 放行通道（无 PR → Case B），
+    # 放行回 DEVELOPING 续跑常规收尾链；放行链在 FakeGh 下因 PR 身份复读
+    # 失败而 skipped（fail-closed），但全程不得新增恢复 attempt。
+    assert len(again) == 1
+    assert again[0]["action"] in {"skipped", "released"}
+    assert await env.store.events("recovery_attempt", iid) == []
+    row2 = await env.store.get_issue(iid)
+    assert row2["recovery_state"] is None
+    assert row2["state"] == "BLOCKED"
 
 
 async def test_recovery_tick_without_orchestrator_returns_empty(env36):

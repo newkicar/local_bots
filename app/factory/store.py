@@ -174,6 +174,16 @@ MACHINE_RULES: dict[str, frozenset[str]] = {
     "restart-orphan-exhausted": frozenset({"WAITING_HUMAN"}),
 }
 
+# machine_release 放行白名单（#37 设计扩展，ADR-0008 修订）：verify-passed → 允许迁出的
+# 主态目标。排除 PLANNING/WAITING_DEPENDENCY/PAUSED 与在途/收尾态（MERGING、
+# VERIFYING_BASE）及全部终态——放行目标必须是常规链可继续推进的主态。
+RELEASE_RULES: dict[str, frozenset[str]] = {
+    "verify-passed": frozenset({
+        "READY", "CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING",
+        "WAITING_CI", "NEEDS_FIX", "MERGE_READY", "NEEDS_REBASE",
+    }),
+}
+
 # 根因 fail-closed 集合：命中即升级 WAITING_HUMAN，永不机器恢复（ADR-0007）。
 RECOVERY_FATAL_CAUSES: frozenset[str] = frozenset({"fatal-security", "unknown"})
 
@@ -1167,6 +1177,69 @@ class FactoryStore:
             recovery_state, idem_key,
             result=(f"actor=machine;rule={reason_rule};"
                     f"target={recovery_state}"))
+        await self.db.commit()
+        got2 = await self.get_issue(issue_id)
+        assert got2 is not None
+        return got2
+
+    @staticmethod
+    def _release_update_sql(issue_id: str,
+                            to_state: str) -> tuple[str, list[Any]]:
+        """machine_release 放行 UPDATE SQL（#37）：主态 + 清恢复台账 5 列。
+
+        CAS 条件：主态仍为 BLOCKED 且子态仍为 RECOVERY_VERIFYING。
+        """
+        return (
+            ("UPDATE factory_issue SET state=?, recovery_state=NULL, "
+             "attempts_used=NULL, attempts_total=NULL, "
+             "last_attempt_ts=NULL, last_root_cause=NULL, updated_at=? "
+             "WHERE issue_id=? AND state='BLOCKED' "
+             "AND recovery_state='RECOVERY_VERIFYING'"),
+            [to_state, _now(), issue_id])
+
+    async def machine_release(self, issue_id: str, *, to_state: str,
+                              reason_rule: str,
+                              idem_key: str | None = None) -> dict[str, Any]:
+        """BLOCKED 受控放行通道（#37 设计扩展，ADR-0008 修订）。
+
+        机器离开 BLOCKED 的唯一受控出口：恢复验证通过，Issue 回到阻塞前
+        主态续跑常规链。前置：主态 BLOCKED 且恢复子态 RECOVERY_VERIFYING；
+        to_state 须在 RELEASE_RULES[reason_rule] 白名单内；恢复台账 5 列同步
+        清空（与人工迁出同语义）。CAS 守本：子态已被并发写改变则抛
+        IllegalTransition（事件不双写）；台账独立 kind=machine_release。
+        """
+        got = await self.get_issue(issue_id)
+        if got is None:
+            raise KeyError(f"issue not found: {issue_id}")
+        if idem_key is not None and await self._event_exists(
+                "machine_release", issue_id, idem_key):
+            return got
+        if got["state"] != "BLOCKED":
+            raise ValueError(
+                f"machine_release requires state=BLOCKED, "
+                f"got {got['state']} (issue {issue_id})")
+        if got["recovery_state"] != "RECOVERY_VERIFYING":
+            raise IllegalTransition(
+                f"machine_release requires recovery_state="
+                f"RECOVERY_VERIFYING, got {got['recovery_state']} "
+                f"(issue {issue_id})")
+        targets = RELEASE_RULES.get(reason_rule)
+        if targets is None:
+            raise ValueError(f"unknown release rule: {reason_rule}")
+        if to_state not in targets:
+            raise ValueError(
+                f"release rule '{reason_rule}' cannot target {to_state} "
+                f"(allowed: {sorted(targets)})")
+        sql, params = self._release_update_sql(issue_id, to_state)
+        cur = await self.db.execute(sql, tuple(params))
+        if (cur.rowcount or 0) != 1:
+            # CAS 守本：并发写已改变子态，拒绝写入，事件不双写
+            raise IllegalTransition(
+                f"concurrent release on issue {issue_id} "
+                f"(recovery_state changed from RECOVERY_VERIFYING)")
+        await self._insert_event(
+            "machine_release", issue_id, "BLOCKED", to_state, idem_key,
+            result=(f"actor=machine;rule={reason_rule};to={to_state}"))
         await self.db.commit()
         got2 = await self.get_issue(issue_id)
         assert got2 is not None

@@ -486,6 +486,7 @@ class FactoryDashboard:
             "state": issue.get("state"),
             "state_label": _label_issue(issue.get("state")),
             "prior_state": issue.get("prior_state"),
+            "recovery_state": issue.get("recovery_state"),
             "completed": issue.get("state") in _COMPLETED_STATES,
             "waiting": issue.get("state") in _WAITING_STATES,
             "created_at": issue.get("created_at"),

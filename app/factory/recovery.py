@@ -37,11 +37,14 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
+from app.factory.checks_gate import evaluate_checks, required_app_map
 from app.factory.failure_classify import classify_failure
-from app.factory.github import redact_secrets
+from app.factory.github import GhError, redact_secrets
+from app.factory.pr_verify import verify_pr_identity
 from app.factory.scheduler import FactoryScheduler, blocked_recovery_action
 from app.factory.store import (
     RECOVERY_FATAL_CAUSES,
+    RELEASE_RULES,
     FactoryStore,
     IllegalTransition,
     _now,
@@ -111,6 +114,12 @@ class RecoveryOrchestrator:
     WAITING_HUMAN），并复用 unblock 既有重派路由表重新驱动既有开发链；
     issue 经主状态机既有边自然前进。恢复任务与原执行者不并发修改同一现场
     （原任务非终态时等待，见 _episode_gate）。
+
+    #37 验证链（ADR-0008 修订）：RECOVERY_VERIFYING 子态经 _verify_gate
+    复读远端事实（PR 身份 6 项 + checks_gate + 合并锁），全过才经
+    store.machine_release 受控放行回阻塞前主态续链；任一硬失败升级
+    WAITING_HUMAN 并发验证失败报告；CI pending 留 VERIFYING 下轮复核
+    （复读不是重试，不耗恢复预算）。
     """
 
     def __init__(
@@ -120,6 +129,8 @@ class RecoveryOrchestrator:
         *,
         unblock: UnblockService | None = None,
         gateway_probe: Any = None,
+        gateway: Any = None,
+        merges: Any = None,
         attempts_total: int = DEFAULT_ATTEMPTS_TOTAL,
         concurrency_cap: int = DEFAULT_CONCURRENCY_CAP,
         cooldown_s: int = DEFAULT_COOLDOWN_S,
@@ -130,6 +141,8 @@ class RecoveryOrchestrator:
         self._scheduler = scheduler
         self._unblock = unblock or UnblockService(store, scheduler)
         self._gateway_probe = gateway_probe
+        self._gateway = gateway
+        self._merges = merges
         self._attempts_total = max(1, int(attempts_total))
         self._concurrency_cap = max(1, int(concurrency_cap))
         self._cooldown_s = max(0, int(cooldown_s))
@@ -151,7 +164,8 @@ class RecoveryOrchestrator:
         return results
 
     async def _candidates(self) -> list[tuple[str, dict[str, Any]]]:
-        """候选扫描：BLOCKED 且 recovery_state ∈ {NULL, RECOVERING} 且非致命冻结。
+        """候选扫描：BLOCKED 且 recovery_state ∈ {NULL, RECOVERING,
+        RECOVERY_VERIFYING} 且非致命冻结。
 
         此处不做台账预算过滤：预算耗尽的 issue 仍须进入编排、由 episode 逻辑
         升级 WAITING_HUMAN；在候选层过滤会让它们永远滞留 BLOCKED。致命根因
@@ -166,7 +180,8 @@ class RecoveryOrchestrator:
                 continue
             for issue in await self._store.list_issues(repo_id, state="BLOCKED"):
                 rs = issue.get("recovery_state")
-                if rs is not None and rs != "RECOVERING":
+                if rs is not None and rs not in (
+                        "RECOVERING", "RECOVERY_VERIFYING"):
                     continue
                 if issue.get("last_root_cause") in RECOVERY_FATAL_CAUSES:
                     continue
@@ -193,6 +208,8 @@ class RecoveryOrchestrator:
     ) -> dict[str, Any]:
         if row.get("recovery_state") == "RECOVERING":
             return await self._episode_gate(issue_id, row)
+        if row.get("recovery_state") == "RECOVERY_VERIFYING":
+            return await self._verify_gate(issue_id, row)
         entry = await self._entry_info(issue_id)
         if entry is None:
             return {"action": "skipped", "reason": "no-entry-event"}
@@ -429,3 +446,146 @@ class RecoveryOrchestrator:
                     "reported": reported,
                     "recovery_state": out.get("recovery_state")}
         return {"action": "skipped", "reason": action, "attempt": count}
+
+    async def _verify_gate(self, issue_id: str,
+                           row: dict[str, Any]) -> dict[str, Any]:
+        """RECOVERY_VERIFYING 验证门（#37）：复读远端事实，只信外部。
+
+        分支（ADR-0008 修订 / 设计文档 §4）：
+        - 无 pr_open 事件（Case B）：恢复任务已 completed → machine_release
+          放行回 DEVELOPING 并经 finish_dev_task 续跑常规收尾链
+          （PR_OPEN → 评审派发）；续链失败（fail-closed 路径已自行回
+          BLOCKED 并留事件）→ 不再迁移，下轮常规恢复路径按新事故处理。
+        - 有 pr_open 事件（Case C）：PR 身份 6 项复读 + checks_gate CI 判定；
+          全过 → 归还合并锁（release_after_verify）+ machine_release 放行回
+          阻塞前主态 + redispatch 续链；任一硬失败 → WAITING_HUMAN；
+          CI pending/missing/nonpass → 留 VERIFYING 下轮复核（不耗预算）。
+        验证不写 recovery_attempt、不占恢复预算（复读不是重试）。
+        """
+        entry = await self._entry_info(issue_id)
+        if entry is None:
+            return {"action": "skipped", "reason": "no-entry-event"}
+        event_id = entry["event_id"]
+        pre = await self._unblock._pre_blocked_state(issue_id)
+        pr_number = await self._scheduler._pr_number(issue_id)
+        if pr_number is None:
+            return await self._verify_case_b(issue_id, event_id, pre)
+        return await self._verify_case_c(issue_id, event_id, row, pre,
+                                         pr_number)
+
+    async def _verify_case_b(self, issue_id: str, event_id: int,
+                             pre: str) -> dict[str, Any]:
+        """Case B（无 PR）：放行回 DEVELOPING 续跑常规收尾链。"""
+        if pre not in ("CLAIMED", "DEVELOPING", "NEEDS_FIX"):
+            return await self._verify_fail(
+                issue_id, event_id, f"verify-prestate-unsupported:{pre}")
+        task = await self._scheduler.last_dev_task(issue_id)
+        if task is None or task.get("status") != "completed":
+            return await self._verify_fail(issue_id, event_id,
+                                           "verify-task-missing")
+        try:
+            await self._store.machine_release(
+                issue_id, to_state="DEVELOPING",
+                reason_rule="verify-passed",
+                idem_key=f"verify-release:{issue_id}:ev{event_id}")
+        except (ValueError, IllegalTransition) as exc:
+            return await self._verify_fail(
+                issue_id, event_id,
+                "verify-release-rejected:"
+                + redact_secrets(str(exc))[-120:])
+        finish = await self._scheduler.finish_dev_task(
+            issue_id, str(task["task_id"]))
+        if not finish.get("finished"):
+            # fail-closed 路径已自行回 BLOCKED 并留事件，不再迁移
+            return {"action": "skipped", "reason": "release-chain-failed",
+                    "detail": str(finish.get("reason") or "")[:120]}
+        return {"action": "released", "reason": "verify-passed",
+                "to_state": "DEVELOPING",
+                "pr_number": finish.get("pr_number")}
+
+    async def _verify_case_c(self, issue_id: str, event_id: int,
+                             row: dict[str, Any], pre: str,
+                             pr_number: int) -> dict[str, Any]:
+        """Case C（有 PR）：身份复读 + CI 判定 + 合并锁，全过才放行。"""
+        if self._gateway is None or self._merges is None:
+            return await self._verify_fail(issue_id, event_id,
+                                           "verify-unavailable")
+        repo = row["repo_id"]
+        proj = await self._store.get_project(repo)
+        if proj is None:
+            return await self._verify_fail(issue_id, event_id,
+                                           "project-missing")
+        gh_no = row["gh_issue_number"]
+        branch = f"factory/issue-{gh_no}"
+        try:
+            pr = await self._gateway.read_pr(repo, pr_number)
+        except GhError as exc:
+            return await self._verify_fail(
+                issue_id, event_id,
+                "pr-read-failed:" + redact_secrets(str(exc))[-120:])
+        reasons = verify_pr_identity(pr, repo=repo, head_ref=branch,
+                                     base_ref=proj["base_ref"])
+        if reasons:
+            return await self._verify_fail(
+                issue_id, event_id,
+                "identity-rejected:"
+                + redact_secrets(";".join(reasons))[-120:])
+        app_map = required_app_map(proj["required_checks"]["pre_merge"])
+        if not app_map:
+            return await self._verify_fail(issue_id, event_id,
+                                           "checks-unconfigured")
+        head = (pr.get("head") or {}).get("sha")
+        try:
+            runs = await self._gateway.read_checks(repo, head)
+        except GhError:
+            return await self._verify_fail(issue_id, event_id,
+                                           "checks-read-failed")
+        verdict = evaluate_checks(set(app_map), runs, expected_sha=head,
+                                  app_ids=app_map)
+        if not verdict["ok"]:
+            if any(v == "failed" for v in verdict["problems"].values()):
+                return await self._verify_fail(issue_id, event_id,
+                                               "checks-failed")
+            return {"action": "waiting", "reason": "checks-pending",
+                    "detail": str(verdict.get("detail") or "")[:120]}
+        if pre not in RELEASE_RULES["verify-passed"]:
+            return await self._verify_fail(
+                issue_id, event_id, f"release-target-unsupported:{pre}")
+        await self._merges.release_after_verify(issue_id)
+        await self._store.machine_release(
+            issue_id, to_state=pre, reason_rule="verify-passed",
+            idem_key=f"verify-release:{issue_id}:ev{event_id}")
+        dispatch = await self._redispatch(issue_id)
+        return {"action": "released", "reason": "verify-passed",
+                "to_state": pre, "pr_number": pr_number,
+                "dispatch": dispatch}
+
+    async def _verify_fail(self, issue_id: str, event_id: int,
+                           token: str) -> dict[str, Any]:
+        """验证硬失败：WAITING_HUMAN 升级 + 验证失败报告（fail-soft）。"""
+        idem = f"verify-failed:{issue_id}:ev{event_id}:{token}"
+        out = await self._store.machine_transition(
+            issue_id, recovery_state="WAITING_HUMAN",
+            reason_rule="verify-failed", idem_key=idem)
+        await self._store.append_event(
+            "recovery_verify_failed", issue_id, "BLOCKED", "BLOCKED",
+            idem_key=idem, result=redact_secrets(token)[:120])
+        reported = await self._report_verify_failed(issue_id, token)
+        return {"action": "escalated", "reason": "verify-failed",
+                "detail": redact_secrets(token)[:120],
+                "reported": reported,
+                "recovery_state": out.get("recovery_state")}
+
+    async def _report_verify_failed(self, issue_id: str,
+                                    token: str) -> bool:
+        """验证失败报告（复用 FactoryReporter；fail-soft，不打断编排）。"""
+        if self._reporter is None:
+            return False
+        try:
+            return bool(
+                await self._reporter.report_recovery_verify_failed(
+                    issue_id, token))
+        except Exception:
+            logger.warning("recovery verify report failed: issue=%s",
+                           issue_id, exc_info=True)
+            return False
