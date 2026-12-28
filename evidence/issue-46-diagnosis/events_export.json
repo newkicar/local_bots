@@ -1,0 +1,441 @@
+{
+  "_meta": {
+    "source_db": "factory.db (opened mode=ro, read-only)",
+    "generated_for": "newkicar/local_bots#46 subtask E (diagnosis of blocked issues)",
+    "scope": "factory_event rows whose object_id is one of the three diagnosed issue ids, plus their worktree ledger events",
+    "redaction": "absolute paths replaced with <path>; result fields truncated to 120 chars; no credentials present in source rows",
+    "enum_note": "root-cause enum per app/factory/failure_classify.py + docs/factory-recovery-design.md section 3: transient-network / transient-gateway / retry-exhausted / restart-orphan / fatal-security / unknown"
+  },
+  "issues": {
+    "gh34": {
+      "ledger_row": {
+        "issue_id": "ISS-b45cec16c3dd",
+        "repo_id": "newkicar/local-dots-factory-test",
+        "request_id": "FRQ-d5144f0b9051",
+        "gh_issue_number": 34,
+        "state": "BLOCKED",
+        "recovery_state": "WAITING_HUMAN",
+        "attempts_used": null,
+        "attempts_total": null,
+        "last_attempt_ts": null,
+        "last_root_cause": "fatal-security",
+        "created_at": "2026-12-17T22:31:09.582047+00:00",
+        "updated_at": "2026-12-28T00:34:16.465392+00:00"
+      },
+      "events": [
+        {
+          "event_id": 169,
+          "kind": "issue",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": null,
+          "to_state": "PLANNING",
+          "retry_at": null,
+          "idem_key": "intake-issue:FRQ-d5144f0b9051:34",
+          "ts": "2026-12-17T22:31:09.583536+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 181,
+          "kind": "issue",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "PLANNING",
+          "to_state": "READY",
+          "retry_at": null,
+          "idem_key": "plan-promote:ISS-b45cec16c3dd:PLANNING",
+          "ts": "2026-12-17T22:31:46.096934+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 182,
+          "kind": "planning_promoted",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "PLANNING",
+          "to_state": "READY",
+          "retry_at": null,
+          "idem_key": "plan-promote:ISS-b45cec16c3dd:PLANNING",
+          "ts": "2026-12-17T22:31:46.106517+00:00",
+          "result_redacted": "no unresolved dependencies"
+        },
+        {
+          "event_id": 205,
+          "kind": "issue",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "READY",
+          "to_state": "CLAIMED",
+          "retry_at": null,
+          "idem_key": "dispatch:ISS-b45cec16c3dd",
+          "ts": "2026-12-17T22:31:47.149941+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 208,
+          "kind": "task_created",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "CLAIMED",
+          "to_state": "DEVELOPING",
+          "retry_at": null,
+          "idem_key": "task-created:ISS-b45cec16c3dd",
+          "ts": "2026-12-17T22:31:48.302329+00:00",
+          "result_redacted": "task_id=T0fdaebf083eb;run_id=R89602849bcd4;branch=factory/issue-34;worktree=<path>"
+        },
+        {
+          "event_id": 209,
+          "kind": "issue",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "CLAIMED",
+          "to_state": "DEVELOPING",
+          "retry_at": null,
+          "idem_key": "dispatch-developing:ISS-b45cec16c3dd",
+          "ts": "2026-12-17T22:31:48.332199+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 235,
+          "kind": "issue",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "DEVELOPING",
+          "to_state": "BLOCKED",
+          "retry_at": null,
+          "idem_key": "task-failed:ISS-b45cec16c3dd:T0fdaebf083eb",
+          "ts": "2026-12-17T22:44:19.338582+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 236,
+          "kind": "task_failed",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "DEVELOPING",
+          "to_state": "BLOCKED",
+          "retry_at": null,
+          "idem_key": "task-failed:ISS-b45cec16c3dd:T0fdaebf083eb",
+          "ts": "2026-12-17T22:44:19.346039+00:00",
+          "result_redacted": "_core::util: in-flight tool future failed during drain: Fatal error: tool apply_patch invoked with incompatible payload）"
+        },
+        {
+          "event_id": 445,
+          "kind": "machine_transition",
+          "object_id": "ISS-b45cec16c3dd",
+          "from_state": "BLOCKED",
+          "to_state": "WAITING_HUMAN",
+          "retry_at": null,
+          "idem_key": "root-cause-fatal:ISS-b45cec16c3dd:ev236",
+          "ts": "2026-12-28T00:34:16.467793+00:00",
+          "result_redacted": "actor=machine;rule=root-cause-fatal;target=WAITING_HUMAN"
+        }
+      ]
+    },
+    "gh42": {
+      "ledger_row": {
+        "issue_id": "ISS-0f3cd3a4bb69",
+        "repo_id": "newkicar/local-dots-factory-test",
+        "request_id": "FRQ-d5144f0b9051",
+        "gh_issue_number": 42,
+        "state": "BLOCKED",
+        "recovery_state": "WAITING_HUMAN",
+        "attempts_used": null,
+        "attempts_total": null,
+        "last_attempt_ts": null,
+        "last_root_cause": "fatal-security",
+        "created_at": "2026-12-17T22:31:25.262746+00:00",
+        "updated_at": "2026-12-28T00:34:16.485735+00:00"
+      },
+      "events": [
+        {
+          "event_id": 177,
+          "kind": "issue",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": null,
+          "to_state": "PLANNING",
+          "retry_at": null,
+          "idem_key": "intake-issue:FRQ-d5144f0b9051:42",
+          "ts": "2026-12-17T22:31:25.264056+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 197,
+          "kind": "issue",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "PLANNING",
+          "to_state": "READY",
+          "retry_at": null,
+          "idem_key": "plan-promote:ISS-0f3cd3a4bb69:PLANNING",
+          "ts": "2026-12-17T22:31:46.212408+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 198,
+          "kind": "planning_promoted",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "PLANNING",
+          "to_state": "READY",
+          "retry_at": null,
+          "idem_key": "plan-promote:ISS-0f3cd3a4bb69:PLANNING",
+          "ts": "2026-12-17T22:31:46.217654+00:00",
+          "result_redacted": "no unresolved dependencies"
+        },
+        {
+          "event_id": 210,
+          "kind": "issue",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "READY",
+          "to_state": "CLAIMED",
+          "retry_at": null,
+          "idem_key": "dispatch:ISS-0f3cd3a4bb69",
+          "ts": "2026-12-17T22:31:49.131692+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 213,
+          "kind": "task_created",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "CLAIMED",
+          "to_state": "DEVELOPING",
+          "retry_at": null,
+          "idem_key": "task-created:ISS-0f3cd3a4bb69",
+          "ts": "2026-12-17T22:31:49.900538+00:00",
+          "result_redacted": "task_id=Ta86e3d43edde;run_id=Rc08c1eebd435;branch=factory/issue-42;worktree=<path>"
+        },
+        {
+          "event_id": 214,
+          "kind": "issue",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "CLAIMED",
+          "to_state": "DEVELOPING",
+          "retry_at": null,
+          "idem_key": "dispatch-developing:ISS-0f3cd3a4bb69",
+          "ts": "2026-12-17T22:31:49.909988+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 216,
+          "kind": "issue",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "DEVELOPING",
+          "to_state": "BLOCKED",
+          "retry_at": null,
+          "idem_key": "task-failed:ISS-0f3cd3a4bb69:Ta86e3d43edde",
+          "ts": "2026-12-17T22:35:27.637974+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 217,
+          "kind": "task_failed",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "DEVELOPING",
+          "to_state": "BLOCKED",
+          "retry_at": null,
+          "idem_key": "task-failed:ISS-0f3cd3a4bb69:Ta86e3d43edde",
+          "ts": "2026-12-17T22:35:27.644485+00:00",
+          "result_redacted": "_core::util: in-flight tool future failed during drain: Fatal error: tool apply_patch invoked with incompatible payload）"
+        },
+        {
+          "event_id": 446,
+          "kind": "machine_transition",
+          "object_id": "ISS-0f3cd3a4bb69",
+          "from_state": "BLOCKED",
+          "to_state": "WAITING_HUMAN",
+          "retry_at": null,
+          "idem_key": "root-cause-fatal:ISS-0f3cd3a4bb69:ev217",
+          "ts": "2026-12-28T00:34:16.488166+00:00",
+          "result_redacted": "actor=machine;rule=root-cause-fatal;target=WAITING_HUMAN"
+        }
+      ]
+    },
+    "gh43": {
+      "ledger_row": {
+        "issue_id": "ISS-581d4e9b5ae9",
+        "repo_id": "newkicar/local-dots-factory-test",
+        "request_id": "FRQ-d5144f0b9051",
+        "gh_issue_number": 43,
+        "state": "BLOCKED",
+        "recovery_state": "WAITING_HUMAN",
+        "attempts_used": null,
+        "attempts_total": null,
+        "last_attempt_ts": null,
+        "last_root_cause": "fatal-security",
+        "created_at": "2026-12-17T22:31:27.047518+00:00",
+        "updated_at": "2026-12-28T00:34:16.514387+00:00"
+      },
+      "events": [
+        {
+          "event_id": 178,
+          "kind": "issue",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": null,
+          "to_state": "PLANNING",
+          "retry_at": null,
+          "idem_key": "intake-issue:FRQ-d5144f0b9051:43",
+          "ts": "2026-12-17T22:31:27.048733+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 199,
+          "kind": "issue",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "PLANNING",
+          "to_state": "READY",
+          "retry_at": null,
+          "idem_key": "plan-promote:ISS-581d4e9b5ae9:PLANNING",
+          "ts": "2026-12-17T22:31:46.226658+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 200,
+          "kind": "planning_promoted",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "PLANNING",
+          "to_state": "READY",
+          "retry_at": null,
+          "idem_key": "plan-promote:ISS-581d4e9b5ae9:PLANNING",
+          "ts": "2026-12-17T22:31:46.233419+00:00",
+          "result_redacted": "no unresolved dependencies"
+        },
+        {
+          "event_id": 215,
+          "kind": "dispatch_refused",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "READY",
+          "to_state": "READY",
+          "retry_at": null,
+          "idem_key": "dispatch-refused:ISS-581d4e9b5ae9:rolling-limit",
+          "ts": "2026-12-17T22:31:49.917791+00:00",
+          "result_redacted": "rolling limit 2 reached (in-flight=2)"
+        },
+        {
+          "event_id": 218,
+          "kind": "issue",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "READY",
+          "to_state": "CLAIMED",
+          "retry_at": null,
+          "idem_key": "dispatch:ISS-581d4e9b5ae9",
+          "ts": "2026-12-17T22:35:29.560166+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 221,
+          "kind": "task_created",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "CLAIMED",
+          "to_state": "DEVELOPING",
+          "retry_at": null,
+          "idem_key": "task-created:ISS-581d4e9b5ae9",
+          "ts": "2026-12-17T22:35:30.716737+00:00",
+          "result_redacted": "task_id=T7a305052cf37;run_id=R7c2bca882c8f;branch=factory/issue-43;worktree=<path>"
+        },
+        {
+          "event_id": 222,
+          "kind": "issue",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "CLAIMED",
+          "to_state": "DEVELOPING",
+          "retry_at": null,
+          "idem_key": "dispatch-developing:ISS-581d4e9b5ae9",
+          "ts": "2026-12-17T22:35:30.730407+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 224,
+          "kind": "issue",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "DEVELOPING",
+          "to_state": "BLOCKED",
+          "retry_at": null,
+          "idem_key": "task-failed:ISS-581d4e9b5ae9:T7a305052cf37",
+          "ts": "2026-12-17T22:38:13.704769+00:00",
+          "result_redacted": null
+        },
+        {
+          "event_id": 225,
+          "kind": "task_failed",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "DEVELOPING",
+          "to_state": "BLOCKED",
+          "retry_at": null,
+          "idem_key": "task-failed:ISS-581d4e9b5ae9:T7a305052cf37",
+          "ts": "2026-12-17T22:38:13.711017+00:00",
+          "result_redacted": "_core::util: in-flight tool future failed during drain: Fatal error: tool apply_patch invoked with incompatible payload）"
+        },
+        {
+          "event_id": 447,
+          "kind": "machine_transition",
+          "object_id": "ISS-581d4e9b5ae9",
+          "from_state": "BLOCKED",
+          "to_state": "WAITING_HUMAN",
+          "retry_at": null,
+          "idem_key": "root-cause-fatal:ISS-581d4e9b5ae9:ev225",
+          "ts": "2026-12-28T00:34:16.517031+00:00",
+          "result_redacted": "actor=machine;rule=root-cause-fatal;target=WAITING_HUMAN"
+        }
+      ]
+    }
+  },
+  "related_worktree_events": [
+    {
+      "event_id": 206,
+      "kind": "worktree",
+      "object_id": "WT-2d4376cf4721",
+      "from_state": null,
+      "to_state": "created",
+      "retry_at": null,
+      "idem_key": "wt-create:ISS-b45cec16c3dd",
+      "ts": "2026-12-17T22:31:48.269475+00:00",
+      "result_redacted": null
+    },
+    {
+      "event_id": 207,
+      "kind": "worktree",
+      "object_id": "WT-2d4376cf4721",
+      "from_state": "created",
+      "to_state": "ready",
+      "retry_at": null,
+      "idem_key": "wt-ready:ISS-b45cec16c3dd",
+      "ts": "2026-12-17T22:31:48.281135+00:00",
+      "result_redacted": null
+    },
+    {
+      "event_id": 211,
+      "kind": "worktree",
+      "object_id": "WT-e9d44c11c3cf",
+      "from_state": null,
+      "to_state": "created",
+      "retry_at": null,
+      "idem_key": "wt-create:ISS-0f3cd3a4bb69",
+      "ts": "2026-12-17T22:31:49.874483+00:00",
+      "result_redacted": null
+    },
+    {
+      "event_id": 212,
+      "kind": "worktree",
+      "object_id": "WT-e9d44c11c3cf",
+      "from_state": "created",
+      "to_state": "ready",
+      "retry_at": null,
+      "idem_key": "wt-ready:ISS-0f3cd3a4bb69",
+      "ts": "2026-12-17T22:31:49.882395+00:00",
+      "result_redacted": null
+    },
+    {
+      "event_id": 219,
+      "kind": "worktree",
+      "object_id": "WT-45bfc2b49645",
+      "from_state": null,
+      "to_state": "created",
+      "retry_at": null,
+      "idem_key": "wt-create:ISS-581d4e9b5ae9",
+      "ts": "2026-12-17T22:35:30.684971+00:00",
+      "result_redacted": null
+    },
+    {
+      "event_id": 220,
+      "kind": "worktree",
+      "object_id": "WT-45bfc2b49645",
+      "from_state": "created",
+      "to_state": "ready",
+      "retry_at": null,
+      "idem_key": "wt-ready:ISS-581d4e9b5ae9",
+      "ts": "2026-12-17T22:35:30.693871+00:00",
+      "result_redacted": null
+    }
+  ]
+}
