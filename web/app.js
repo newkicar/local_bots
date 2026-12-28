@@ -776,6 +776,54 @@ async function refreshFactory() {
   if (!projects.length) { box.innerHTML = '<div class="empty">暂无登记工厂仓库</div>'; return; }
   for (const p of projects) box.appendChild(factoryRow(p));
 }
+/* #38 子单 D：BLOCKED 卡片「机器诊断」区（只读）。
+   数据来源 /api/factory/status blocked_issues[].recovery——全部为规则表
+   枚举词/数字/状态名（后端 recovery_view 已脱敏），此处仅做展示映射。 */
+const RECOVERY_OUTCOME_LABELS = {
+  "in-flight": "进行中",
+  released: "已放行",
+  escalated: "已升级人工",
+};
+const RECOVERY_ACTION_LABELS = {
+  none: "无需动作",
+  "machine-working": "机器恢复中，等待",
+  "human-intervention": "需人工处置",
+};
+
+function factoryDiagHtml(rec) {
+  if (!rec || !rec.state) {
+    return '<div class="factory-diag muted">机器未介入恢复</div>';
+  }
+  const budget = rec.budget || {};
+  const parts = ["子态 " + esc(rec.state)];
+  if (budget.attempts_total !== null && budget.attempts_total !== undefined) {
+    const used = budget.attempts_used === null || budget.attempts_used === undefined
+      ? 0 : budget.attempts_used;
+    parts.push("预算 " + esc(String(used)) + "/" + esc(String(budget.attempts_total)));
+  }
+  if (budget.last_root_cause) {
+    parts.push("根因 " + esc(budget.last_root_cause));
+  }
+  parts.push("建议 " + esc(RECOVERY_ACTION_LABELS[rec.suggested_action]
+    || rec.suggested_action || "未知"));
+  let html = '<div class="factory-diag"><b>机器诊断</b> ' + parts.join(" · ") + "</div>";
+  const attempts = rec.attempts || [];
+  if (attempts.length) {
+    const lines = attempts.map((a) => {
+      const outcome = RECOVERY_OUTCOME_LABELS[a.outcome] || a.outcome || "未知";
+      let line = "尝试 " + esc(String(a.n))
+        + (a.cause ? " · " + esc(a.cause) : "")
+        + " → " + esc(outcome);
+      if (a.verify) line += "（验证 " + esc(a.verify) + "）";
+      if (a.escalation_rule) line += " [" + esc(a.escalation_rule) + "]";
+      if (a.to_state) line += " → " + esc(a.to_state);
+      return "<div>" + line + "</div>";
+    });
+    html += '<div class="factory-diag-attempts">' + lines.join("") + "</div>";
+  }
+  return html;
+}
+
 function factoryRow(p) {
   const row = document.createElement("div");
   row.className = "factory-row" + (p.integration_breaker ? " factory-bad" : "");
@@ -801,7 +849,8 @@ function factoryRow(p) {
     card.className = "factory-blocked kv";
     card.innerHTML =
       '<b style="color:var(--bad)">BLOCKED #' + esc(b.gh_issue_number) + "</b> " +
-      '<span class="muted">' + esc(b.issue_id) + "</span> " +
+      '<span class="muted">' + esc(b.issue_id) + "</span>" +
+      factoryDiagHtml(b.recovery) +
       '<input class="factory-unblock-reason" type="text" placeholder="解除理由（必填）" /> ' +
       '<label class="muted"><input type="checkbox" class="factory-unblock-redispatch" /> 解除后重新派发</label> ' +
       '<button class="ghost factory-unblock-btn" type="button">解除阻塞</button>';
@@ -941,6 +990,24 @@ async function fdashIssueDetail(iid) {
   const evs = (d.events || []).slice(-5)
     .map(e => e.kind + " → " + (e.to_state || "-")).join("；");
   rows.push(["最近事件", evs || "无"]);
+  // #38 子单 D：BLOCKED 恢复现场增补机器诊断行（仅恢复子态存在时）
+  const rec = b.recovery || {};
+  if (rec.state) {
+    const budget = rec.budget || {};
+    const used = budget.attempts_used === null || budget.attempts_used === undefined
+      ? 0 : budget.attempts_used;
+    const total = budget.attempts_total === null || budget.attempts_total === undefined
+      ? "?" : budget.attempts_total;
+    const att = (rec.attempts || []).map(a =>
+      "#" + a.n + (a.cause ? " " + a.cause : "")
+      + "→" + (RECOVERY_OUTCOME_LABELS[a.outcome] || a.outcome || "?")
+      + (a.verify ? "（验证 " + a.verify + "）" : "")).join("；");
+    rows.push(["恢复子态", rec.state]);
+    rows.push(["恢复预算", used + "/" + total]);
+    rows.push(["尝试历史", att || "无"]);
+    rows.push(["建议动作", RECOVERY_ACTION_LABELS[rec.suggested_action]
+      || rec.suggested_action || "未知"]);
+  }
   rows.forEach(([k, v]) => {
     const r = document.createElement("div");
     r.className = "kv";
@@ -1038,10 +1105,14 @@ async function fdashLoadTimeline(reset) {
   if (reset) more.style.display = "none";
   (t.events || []).forEach(e => {
     const d = document.createElement("div");
-    d.className = "kv";
+    // #38 子单 D：恢复泳道（machine_transition / recovery_attempt /
+    // machine_release / recovery_verify_failed）高亮标记
+    const isRec = e.lane === "recovery";
+    d.className = "kv" + (isRec ? " fdash-recovery" : "");
     const at = e.ts ? String(e.ts).slice(5, 16) : "";
     d.innerHTML = "<b>" + esc(at) + "</b> " + esc(e.object_id || "")
-      + " [" + esc(e.kind || "") + "] → " + esc(e.to_state || "-");
+      + " [" + esc(e.kind || "") + "] → " + esc(e.to_state || "-")
+      + (isRec ? ' <span class="fdash-lane">恢复</span>' : "");
     head.appendChild(d);
   });
   if (!reset) more.style.display = "none";

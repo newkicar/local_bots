@@ -372,3 +372,9 @@ button.warn { background: transparent; border: 1px solid var(--warn); color: var
 .fdash-tl { display: block; }
 .fdash-more { margin: 8px 0; }
 @media (max-width: 640px) { .fdash-grid { grid-template-columns: 1fr 1fr; } }
+
+/* #38 子单 D：BLOCKED 卡片机器诊断区 + 时间线恢复泳道 */
+.factory-diag { margin: 6px 0; padding: 6px 10px; border-left: 3px solid var(--warn); border-radius: 6px; background: rgba(229, 165, 58, .08); font-size: 12.5px; }
+.factory-diag-attempts { margin-top: 4px; padding-left: 8px; color: var(--muted); font-size: 12px; }
+.fdash-recovery { border-left: 3px solid var(--warn); padding-left: 6px; }
+.fdash-lane { color: var(--warn); font-size: 11px; font-weight: 600; }
