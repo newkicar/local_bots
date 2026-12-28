@@ -2115,8 +2115,10 @@ class TestT23bStaleHeadRedispatch:
 
 
 class TestT24ReentryCycle:
-    """T24: cycle-level idempotency keys are scoped per dev task; an open PR
-    on the same head branch is reused (find_open_pr), no duplicate creation."""
+    """T24: cycle-level idempotency keys are scoped per dev cycle (#60: the
+    cycle token is the latest run_id, so the resume path that reuses a task_id
+    still gets a fresh key); an open PR on the same head branch is reused
+    (find_open_pr), no duplicate creation."""
 
     async def test_second_cycle_reuses_open_pr(self, store, tm, catalog,
                                                 tmp_dir):
@@ -2169,9 +2171,13 @@ class TestT24ReentryCycle:
             assert len(
                 [c for c in gh.calls if c[:2] == ("pr", "create")]) == 1
             assert sched._review_tasks.get("T-cycle2") is not None
+            # #60：pr_open 幂等键按周期令牌（最新 run_id）作用域——
+            # 周期 1 用 dev1 的 run_id；周期 2 的 T-cycle2 无 run 史，
+            # 回退 task_id（旧键形）。两周期键不同，收尾链各走完整。
+            run1 = (await tm2.get_runs(dev1))[-1]["run_id"]
             keys = [e["idem_key"]
                     for e in await store.events("pr_open", i)]
-            assert keys == [f"pr-opened:{i}:{dev1}",
+            assert keys == [f"pr-opened:{i}:{run1}",
                             f"pr-opened:{i}:T-cycle2"]
         finally:
             await tm2.close()
@@ -2761,5 +2767,116 @@ class TestNeedsFixCycle:
             got = await store.get_issue(i)
             assert got["state"] == "DEVELOPING", f"实际 {got['state']}"
             assert len(await store.events("task_retry", i)) == 1
+        finally:
+            await tm2.close()
+
+
+class TestCycleTokenReentry:
+    """#60：resume 路径（followup 复用同 task_id 新增 Run）下，收尾链
+    幂等键必须按周期（Run）作用域。否则第二周期的 pr-open / reviewing
+    迁移被幂等重放跳过，issue 卡 DEVELOPING、评审 verdict 被静默丢弃
+    （生产实证：jarvis 仓事件 618 from_state=DEVELOPING）。"""
+
+    async def test_resume_cycle_reruns_finish_chain(
+            self, store, tm, catalog, tmp_dir):
+        """#60 主验收：NEEDS_FIX → 修复环 resume → 任务再 completed，
+        收尾链必须完整重走（DEVELOPING→PR_OPEN→REVIEWING），
+        pr_open 事件按周期各记一次。"""
+        i = await _make_ready_issue(store, gh_no=107)
+        gh = FakeGh()
+        gh.pr_results = [{"url": f"https://github.com/{REPO}/pull/807",
+                          "number": 807}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
+                       "worktree add": [GitResult(True, 0, "", "")],
+                       "push -u": [GitResult(True, 0, "", "")]})
+        wtm = WorktreeManager(store, git)
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "i60a.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            holder["sched"] = sched
+            await ensure_captain_identity(catalog)
+            await ensure_reviewer_identity(catalog)
+            # 周期 1：dispatch → 线程绑定（resume 前提）→ completed → REVIEWING
+            r = await sched.dispatch(i)
+            dev = r["task_id"]
+            await tm2.set_task_thread(dev, "thread-60")
+            assert await tm2.transition_task(dev, "running")
+            assert await tm2.transition_task(dev, "completed")
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
+            assert len(await store.events("pr_open", i)) == 1
+            # 评审失败 → NEEDS_FIX（模拟 finish_review_task 评审失败侧）
+            await store.append_event(
+                "review_failed", i, "REVIEWING", "NEEDS_FIX",
+                idem_key=f"review-failed:{i}:{dev}",
+                result="head_sha=x;评审失败：与 master 冲突，需 rebase 返工")
+            await store.transition_issue(i, "NEEDS_FIX")
+            # 修复环：resume 路径（同 task 新 Run）
+            gh.open_prs = [{"number": 807, "state": "open",
+                            "head": {"ref": "factory/issue-107",
+                                     "repo": {"full_name": REPO}}}]
+            results = await sched.poll()
+            entry = next(x for x in results if x.get("issue_id") == i)
+            assert entry["dispatched"] is True, entry
+            retry_ev = (await store.events("task_retry", i))[-1]
+            assert "path=resume" in retry_ev["result"], retry_ev["result"]
+            assert (await store.get_issue(i))["state"] == "DEVELOPING"
+            # 周期 2：Run 再 completed → 收尾链必须完整重走
+            assert await tm2.transition_task(dev, "running")
+            assert await tm2.transition_task(dev, "completed")
+            got = await store.get_issue(i)
+            assert got["state"] == "REVIEWING", (
+                f"#60 回归：state={got['state']}"
+                f"（幂等键碰撞应卡 DEVELOPING、verdict 被丢弃）")
+            assert len(await store.events("pr_open", i)) == 2
+        finally:
+            await tm2.close()
+
+    async def test_same_cycle_duplicate_finish_still_deduped(
+            self, store, tm, catalog, tmp_dir):
+        """#60 去重语义不变：同周期（同 Run）重复 finish 仍按幂等键去重，
+        不产生第二条 pr_open 事件。"""
+        i = await _make_ready_issue(store, gh_no=108)
+        gh = FakeGh()
+        gh.pr_results = [{"url": f"https://github.com/{REPO}/pull/808",
+                          "number": 808}]
+        gh.pr_head_sha = REVIEWER_SHA
+        gw = GitHubGateway(runner=gh)
+        git = FakeGit()
+        wtm = WorktreeManager(store, git)
+        holder: dict[str, Any] = {}
+
+        async def _notify(event: dict):
+            s = holder.get("sched")
+            if s:
+                await s.on_task_state(event)
+
+        tm2 = TaskManager(tmp_dir / "i60b.db", notify=_notify)
+        await tm2.open()
+        try:
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            holder["sched"] = sched
+            await ensure_captain_identity(catalog)
+            await ensure_reviewer_identity(catalog)
+            r = await sched.dispatch(i)
+            dev = r["task_id"]
+            await tm2.set_task_thread(dev, "thread-60b")
+            assert await tm2.transition_task(dev, "running")
+            assert await tm2.transition_task(dev, "completed")
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
+            # 同周期手动重放 finish（模拟重复通知/重启核对）
+            fin = await sched.finish_dev_task(i, dev)
+            assert fin["finished"] is False, fin
+            assert len(await store.events("pr_open", i)) == 1
+            assert (await store.get_issue(i))["state"] == "REVIEWING"
         finally:
             await tm2.close()
