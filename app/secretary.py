@@ -117,12 +117,17 @@ class Secretary:
         caps: dict[str, Any] | None = None,
         memory: MemoryStore | None = None,
         router: AgentRouter | None = None,
+        default_engine: str = "jarvis",
     ) -> None:
         self._tm = tm
         self._dispatcher = dispatcher
         self._memory = memory
         self._router = router
-        self._submission = SubmissionService(tm, router, settings)
+        # #47: 缺省引擎与 router/submission 消费同一兜底结果（main 解析后注入）；
+        # 未注入时保持旧行为（缺省 jarvis）
+        self._default_engine = (default_engine or "jarvis").strip().lower()
+        self._submission = SubmissionService(
+            tm, router, settings, default_engine=self._default_engine)
         self._settings = settings
         self._caps = {**DEFAULT_CAPS, **(caps or {})}
         self._model = model
@@ -303,7 +308,7 @@ class Secretary:
         session: bool,
         agent_id: str | None = None,
     ) -> str:
-        eng = (engine or "jarvis").strip().lower()
+        eng = (engine or self._default_engine).strip().lower()
         if eng not in self._engine_names:
             return _jerr(f"未知引擎: {engine!r}；可用: {sorted(self._engine_names)}")
         if agent_id is not None and self._router is None:

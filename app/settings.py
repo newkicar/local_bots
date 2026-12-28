@@ -40,7 +40,12 @@ class Settings(BaseSettings):
     ld_secretary_authorized_dirs: str = "D:\\"
 
     # Codex CLI（ADR-0002：子进程，继承 ~/.codex/config.toml，绝不改该文件）
+    # #47：codex 未安装（探测未命中）→ 不注册 codex 引擎、不阻断启动
     ld_codex_cli: str = "codex"
+
+    # #47：缺省引擎偏好；未挂载时按 jarvis → codex → opencode → cline
+    # 回退到优先级最高的已安装引擎（app/adapters/registry.py::resolve_default_engine）
+    ld_default_engine: str = "jarvis"
 
     # 票 07：agent 启动 sync 开关（默认开；sync 失败不阻断启动，仅记日志）
     ld_agent_sync_on_startup: bool = True

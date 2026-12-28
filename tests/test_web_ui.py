@@ -35,7 +35,8 @@ def _settings(name: str, **kw) -> Settings:
         ld_data_dir=os.path.join(d, "data"),
         ld_workspace_dir=os.path.join(d, "workspace"),
         ld_api_token="test-token",
-        # #22: 生产路径 lifespan fail-fast CLI 钉选校验——fake CLI 保证无 codex 环境（CI）也绿
+        # #22/#47: 生产路径 lifespan CLI 校验（已降级为信息性元数据）——fake CLI
+        # 保证无 codex 环境（CI）也绿
         ld_codex_cli=make_fake_cli(os.path.join(BASE, "fake_codex_cli")),
         _env_file=None,
         **kw,

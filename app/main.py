@@ -21,9 +21,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.adapters.base import EngineAdapter
-from app.adapters.codex import CodexAdapter
 from app.adapters.codex_mcp import McpTiering, parse_required_servers
-from app.adapters.jarvis import JarvisAdapter
+from app.adapters.registry import (
+    EngineContext,
+    EngineRegistry,
+    resolve_default_engine,
+)
 from app.agents.catalog import AgentCatalog, InvalidAgentTransition
 from app.agents.discovery import DiscoveryProvider
 from app.agents.project_trust import ProjectTrustService
@@ -31,7 +34,7 @@ from app.agents.router import AgentRouter, RoutingError
 from app.agents.sync import VALID_SYNC_SCOPES, AgentSyncOrchestrator
 from app.approval import ApprovalGate
 from app.auto_approve import MODES, AutoApprover
-from app.cli_validator import validate_cli
+from app.cli_validator import CliValidationError, validate_cli
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
 from app.factory.dashboard import (
@@ -186,19 +189,28 @@ class AgentSyncRequest(BaseModel):
 
 
 def _default_engines(settings: Settings,
-                    mcp_tiering: McpTiering | None = None) -> dict[str, EngineAdapter]:
-    """票 02 挂 codex（外部 CLI，经 mimo2codex 网关）；票 05 在此加 jarvis。测试注入假引擎。"""
-    return {
-        "codex": CodexAdapter(cli=settings.ld_codex_cli,
-                              mcp_tiering=mcp_tiering,
-                              codex_home_root=settings.ld_data_dir / "codex-home"),
-        "jarvis": JarvisAdapter(settings.checkpoints_db_path),
-    }
+                     mcp_tiering: McpTiering | None = None,
+                     registry: EngineRegistry | None = None) -> dict[str, EngineAdapter]:
+    """#47: 经引擎注册表探测驱动装配——装了 → 注册；没装 → warning、不注册（不抛）。
+
+    探测输入来自 Settings（钉选 CLI 路径 / checkpoints.db / 任务级 CODEX_HOME 根）；
+    探测结果在单次启动周期内缓存。测试经 engines 参数注入假引擎，或经 registry
+    注入自定义规格表 / 探测缝（which / find_spec）。
+    """
+    reg = registry if registry is not None else EngineRegistry()
+    ctx = EngineContext(
+        codex_cli=settings.ld_codex_cli,
+        checkpoints_db=settings.checkpoints_db_path,
+        codex_home_root=settings.ld_data_dir / "codex-home",
+        mcp_tiering=mcp_tiering,
+    )
+    return reg.assemble(ctx)
 
 
 def create_app(
     settings: Settings | None = None,
     engines: dict[str, EngineAdapter] | None = None,
+    engine_registry: EngineRegistry | None = None,
     secretary: Secretary | None = None,
     secretary_factory: Callable[[TaskManager, Dispatcher, Settings], Secretary] | None = None,
     agent_sync_providers: list[DiscoveryProvider] | None = None,
@@ -238,12 +250,21 @@ def create_app(
     factory_store = FactoryStore(settings.factory_db_path)
     # #20：MCP 依赖分级（required 名单来自 settings；空 = 全 optional ≈ 现状降级）
     mcp_tiering = McpTiering(parse_required_servers(settings.ld_mcp_required_servers))
-    resolved_engines = _default_engines(settings, mcp_tiering) if engines is None else engines
+    # #47：探测驱动装配——装了 → 注册；没装 → warning、不注册（全链路不抛错）
+    resolved_engines = (
+        _default_engines(settings, mcp_tiering, engine_registry)
+        if engines is None else engines
+    )
+    # #47：缺省路由兜底——缺省引擎（LD_DEFAULT_ENGINE，缺省 jarvis）未挂载时
+    # 回退到优先级最高的已安装引擎；router / submission / secretary 消费同一结果
+    default_engine = resolve_default_engine(settings.ld_default_engine, resolved_engines)
     trust = ProjectTrustService(catalog, trust_required=settings.ld_project_trust_required)
     router = AgentRouter(catalog, trust, available_engines=set(resolved_engines),
                          routing_mode=settings.ld_agent_routing_mode,
-                         catalog_enabled=settings.ld_agent_catalog_enabled)
-    # #22: CLI 钉选校验推迟到 lifespan 启动执行（fail-fast：校验失败 → 中止启动）；
+                         catalog_enabled=settings.ld_agent_catalog_enabled,
+                         default_engine=default_engine)
+    # #47：#22 校验由 fail-fast 降级为信息性元数据——仅当 codex 引擎实际注册
+    # （已安装）才读版本元数据；读取失败只 warning，不阻断启动。
     # import / create_app 永不抛（CI 无 codex CLI 的环境也能安全 import 本模块）。
     # cli_metadata 为可变持有者：lifespan 校验通过后填充 cli_path/cli_version，
     # SubmissionService 引用同一 dict，submit 时即可写入任务元数据
@@ -251,6 +272,7 @@ def create_app(
     cli_validation_required = engines is None and "codex" in resolved_engines
     submission = SubmissionService(
         tm, router, settings,
+        default_engine=default_engine,
         cli_metadata=cli_metadata,
     )
     dispatcher = Dispatcher(
@@ -272,7 +294,8 @@ def create_app(
         sec = (
             secretary_factory(tm, dispatcher, settings)
             if secretary_factory is not None
-            else Secretary(tm, dispatcher, settings, memory=memory, router=router)
+            else Secretary(tm, dispatcher, settings, memory=memory, router=router,
+                           default_engine=default_engine)
         )
 
     # 票 19：工厂服务接线——调度器/网关/合并控制器随服务生命周期构造；
@@ -328,15 +351,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # #22: CLI 钉选 fail-fast 校验（仅生产路径；engines 注入的测试路径跳过）。
-        # 校验失败 → CliValidationError 中止启动，服务不进入运行状态
+        # #47：#22 CLI 校验降级为信息性元数据（仅 codex 引擎已注册/安装时执行）：
+        # 版本读取失败 → warning + cli_metadata 保持空，不再阻断启动（原 fail-fast）。
         if cli_validation_required:
-            cli_path, cli_version = validate_cli(settings.ld_codex_cli)
-            cli_metadata["cli_path"] = cli_path
-            cli_metadata["cli_version"] = cli_version
-            logger.info(
-                "lifespan codex CLI 校验通过: %s (%s)", cli_path, cli_version
-            )
+            try:
+                cli_path, cli_version = validate_cli(settings.ld_codex_cli)
+                cli_metadata["cli_path"] = cli_path
+                cli_metadata["cli_version"] = cli_version
+                logger.info(
+                    "lifespan codex CLI 校验通过: %s (%s)", cli_path, cli_version
+                )
+            except CliValidationError as exc:
+                logger.warning(
+                    "lifespan codex CLI 校验失败（#47 降级：任务元数据不记录 CLI 信息，"
+                    "不阻断启动）: %s",
+                    exc,
+                )
         # 分步限时护栏（防僵尸）：uvicorn 先绑端口后跑 lifespan，任一环节挂起则端口
         # LISTENING 但所有请求永久挂起；自启 netstat-only 守卫见 LISTENING 跳过重启
         # → 僵尸状态持续到人工干预。故：挂起步骤必须限时。

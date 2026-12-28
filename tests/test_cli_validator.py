@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.adapters.codex import CodexAdapter
+from app.adapters.registry import EngineRegistry, EngineSpec
 from app.cli_validator import CliValidationError, validate_cli
 from app.main import create_app
 from app.settings import Settings
@@ -97,10 +99,14 @@ class TestTaskCliMetadata:
 
 
 class TestStartupValidationWiring:
-    """#22 验收②: 钉选路径缺失/不可执行 → 启动 fail-fast 报明确错误。
+    """#22 验收② + #47 降级：CLI 校验由 fail-fast 改为信息性元数据。
 
-    校验在 lifespan 启动时执行: import / create_app 永不抛（CI 无 codex CLI 环境可
-    安全 import app.main）; 仅真实服务启动才 fail-fast 拒绝。"""
+    校验仅在 codex 引擎实际注册（已安装）时于 lifespan 启动执行：
+    - codex 未安装（探测未命中）→ 不注册 codex、不校验、不阻断启动（#47）；
+    - 校验（--version 读取）失败 → warning + cli_metadata 保持空，不阻断启动
+      （#47；原 fail-fast 契约废弃）；
+    - 校验通过 → cli_path/cli_version 写入任务元数据持有者（照旧）。
+    import / create_app 永不抛。"""
 
     @staticmethod
     def _settings(name: str, ld_codex_cli: str) -> Settings:
@@ -122,15 +128,38 @@ class TestStartupValidationWiring:
         app = create_app(settings)
         assert app.state.cli_metadata == {}
 
-    def test_lifespan_startup_fail_fast(self):
-        """(b) 生产路径 lifespan 启动校验失败 → CliValidationError 中止启动。"""
-        settings = self._settings("failfast", "D:/nonexistent/path/to/codex.cmd")
+    def test_lifespan_codex_absent_skips_validation(self):
+        """(b) #47: codex 未安装（钉选路径不存在 → 探测未命中）→ 不注册 codex、
+        不执行 #22 校验、正常启动（原 fail-fast 契约废弃）。"""
+        settings = self._settings("absent", "D:/nonexistent/path/to/codex.cmd")
         app = create_app(settings)
-        with pytest.raises(CliValidationError), TestClient(app):
-            pass
+        with TestClient(app) as c:
+            assert c.get("/api/health",
+                         headers={"Authorization": "Bearer test-token"}).status_code == 200
+        assert app.state.cli_metadata == {}
+        assert "codex" not in app.state.dispatcher._engines
+
+    def test_lifespan_validation_failure_degrades_not_blocks(self, fake_cli_dir: str):
+        """(c) #47: 探测"已安装"但 --version 读取失败（空文件）→ warning 降级，
+        cli_metadata 保持空，启动不阻断。"""
+        empty = Path(fake_cli_dir) / "empty_codex.cmd"
+        empty.write_text("", encoding="utf-8")
+        settings = self._settings("degrade", str(empty))
+        # 注入探测缝：强制"已安装"，隔离验证校验本身失败时的降级路径
+        reg = EngineRegistry(
+            (EngineSpec("codex", "cli", lambda ctx: ctx.codex_cli,
+                        lambda ctx: CodexAdapter(cli=ctx.codex_cli)),),
+            which=lambda cmd: cmd,
+        )
+        app = create_app(settings, engine_registry=reg)
+        with TestClient(app) as c:
+            assert c.get("/api/health",
+                         headers={"Authorization": "Bearer test-token"}).status_code == 200
+        assert app.state.cli_metadata == {}
+        assert set(app.state.dispatcher._engines) == {"codex"}
 
     def test_lifespan_success_fills_cli_metadata(self, fake_cli_dir: str):
-        """(c) 校验通过 → cli_path/cli_version 写入任务元数据持有者。"""
+        """(d) 校验通过 → cli_path/cli_version 写入任务元数据持有者。"""
         fake = make_fake_cli(fake_cli_dir, version="0.178.0")
         settings = self._settings("ok", fake)
         app = create_app(settings)
