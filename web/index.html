@@ -74,8 +74,24 @@
   <section id="panel-factory" class="panel hidden">
     <div class="panel-head">
       <h2 class="panel-title">工厂</h2>
+      <button id="factory-register-btn" class="ghost" type="button">接入仓库</button>
       <button id="btn-refresh-factory" class="ghost" type="button">刷新</button>
     </div>
+    <!-- #68：接入仓库表单（默认收起；确认框走原生 dialog） -->
+    <form id="factory-register-form" class="factory-register hidden" autocomplete="off">
+      <div class="factory-register-fields">
+        <label class="muted">仓库全名
+          <input id="factory-repo" type="text" placeholder="owner/repo" required>
+        </label>
+        <label class="muted">基线分支（留空 = 自动探测默认分支）
+          <input id="factory-branch" type="text" placeholder="留空自动探测">
+        </label>
+      </div>
+      <div class="factory-register-actions">
+        <button class="primary" type="submit">注册并克隆</button>
+      </div>
+      <div id="factory-register-err" class="kv" style="color:var(--bad)"></div>
+    </form>
     <div id="factory-list"></div>
     <div id="factory-dashboard"></div>
   </section>

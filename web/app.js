@@ -3,6 +3,11 @@
 
 const TERMINAL = new Set(["completed", "reported", "failed", "rejected", "cancelled"]); // "completed" 为瞬态(→reported/追问queued)，结果面板按已了结项显示，保证“查看结果”定位必达
 const ACTIVE = new Set(["queued", "running", "waiting-approval", "interrupted"]);
+// #68：可被「停止工厂跟进」暂停的 issue 状态（与后端 _ISSUE_TRANSITIONS 的 PAUSED 迁出集合一致；
+// BLOCKED/CANCELLED/INTEGRATION_FAILED/CLEANED/DONE/CLEANUP_ELIGIBLE 不可暂停，确认框不列出）
+const FACTORY_STOPPABLE = new Set(["PLANNING", "WAITING_DEPENDENCY", "READY", "CLAIMED",
+  "DEVELOPING", "PR_OPEN", "REVIEWING", "WAITING_CI", "NEEDS_FIX", "MERGE_READY",
+  "NEEDS_REBASE", "MERGING", "VERIFYING_BASE"]);
 const REASON_LABEL = { blacklist: "黑名单拦截", restart_reconciliation: "重启核对", jarvis_interrupt: "Jarvis HITL 审批点" };
 const H = (id) => document.getElementById(id);
 
@@ -852,12 +857,25 @@ function factoryRow(p) {
   row.className = "factory-row" + (p.integration_breaker ? " factory-bad" : "");
   const counts = p.issue_counts ? Object.entries(p.issue_counts).map((kv) => kv[0] + "=" + kv[1]).join(" ") : "";
   row.innerHTML =
-    '<div class="kv"><b>' + esc(p.repo_id) + "</b> " +
+    '<div class="kv factory-row-head"><b>' + esc(p.repo_id) + "</b> " +
     (p.base_ref ? '<span class="muted">' + esc(p.base_ref) + "</span> " : "") +
+    factoryStoppedBadge(!p.enabled) +
+    factorySwitchHtml(p) +
     (counts ? '<div class="factory-counts">' + esc(counts) + "</div>" : "") +
     (p.integration_breaker ? '<div class="kv" style="color:var(--bad)"><b>熔断</b> ' +
       '<span class="factory-bad-label">激活</span></div>' +
       '<button class="ghost factory-clear" type="button">清除熔断</button>' : "");
+  const sw = row.querySelector(".factory-switch-input");
+  if (sw) {
+    sw.addEventListener("change", async () => {
+      sw.disabled = true;
+      const ok = sw.checked
+        ? await factoryConfirmStart(p.repo_id)
+        : await factoryConfirmStop(p.repo_id);
+      if (!ok) sw.checked = !sw.checked;  // 取消确认：回弹开关
+      sw.disabled = false;
+    });
+  }
   if (p.integration_breaker) {
     row.querySelector(".factory-clear").addEventListener("click", async () => {
       try {
@@ -894,6 +912,185 @@ function factoryRow(p) {
 }
 
 H("btn-refresh-factory").addEventListener("click", refreshFactory);
+
+/* ---------- #68 仓库接入与工厂跟进开关 ---------- */
+
+function factoryStoppedBadge(stopped) {
+  return stopped
+    ? '<span class="factory-stopped-badge" title="工厂跟进已关闭：发现/派发/合并全停">'
+      + "已停止</span>"
+    : "";
+}
+
+function factorySwitchHtml(p) {
+  return '<label class="factory-switch"><input type="checkbox" class="factory-switch-input"'
+    + (p.enabled ? " checked" : "") + '> 工厂跟进</label>';
+}
+
+async function factoryRepoIssues(repoId, state) {
+  // repo_id 走查询参数（仓库全名含斜杠，不做路径段——同后端 breaker/clear 约定）
+  let q = "?repo_id=" + encodeURIComponent(repoId);
+  if (state) q += "&state=" + encodeURIComponent(state);
+  const data = await api("/api/factory/repo/issues" + q, { method: "GET" });
+  return Array.isArray(data && data.issues) ? data.issues : [];
+}
+
+function factoryIssueListHtml(issues) {
+  if (!issues.length) return '<p class="muted">（无）</p>';
+  return '<ul class="factory-issue-list">' + issues
+    .map((i) => "<li><code>#" + esc(String(i.gh_issue_number)) + "</code> "
+      + esc(i.state)
+      + (i.prior_state ? ' <span class="muted">(暂停前 ' + esc(i.prior_state) + ")</span>" : "")
+      + "</li>")
+    .join("") + "</ul>";
+}
+
+function factoryDialog(html) {
+  const dlg = document.createElement("dialog");
+  dlg.className = "factory-dialog";
+  dlg.innerHTML = html;
+  document.body.appendChild(dlg);
+  dlg.showModal();
+  dlg.addEventListener("close", () => dlg.remove());
+  return dlg;
+}
+
+/* 关闭开关确认框：仓库名、非终态 issue 清单、处置三选（C 含取消在飞任务）。 */
+async function factoryConfirmStop(repoId) {
+  let issues;
+  try {
+    issues = (await factoryRepoIssues(repoId))
+      .filter((i) => i.state !== "PAUSED" && FACTORY_STOPPABLE.has(i.state));
+  } catch (e) {
+    alert("读取 issue 清单失败：" + ((e && e.message) || e));
+    return false;
+  }
+  const dlg = factoryDialog(
+    "<h3>停止「" + esc(repoId) + "」工厂跟进</h3>"
+    + '<p class="muted">停止后：发现、派发、自动合并全部跳过该仓库；台账与 worktree 保留（停止 ≠ 删除）。</p>'
+    + "<p>将被暂停的非终态 issue（" + issues.length + "）：</p>"
+    + factoryIssueListHtml(issues)
+    + '<div class="factory-dispo">'
+    + '<label><input type="radio" name="fstop-dispo" value="A"> A 只停新派发与合并；在飞任务跑完</label>'
+    + '<label><input type="radio" name="fstop-dispo" value="B" checked> B 停新 + 暂停在飞 issue（防 push/PR，默认）</label>'
+    + '<label><input type="radio" name="fstop-dispo" value="C"> C 在 B 基础上取消在飞任务（全停）</label>'
+    + "</div>"
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="fstop-no">取消</button>'
+    + '<button type="button" class="warn" id="fstop-yes">确认停止</button>'
+    + "</div>");
+  const yes = await new Promise((resolve) => {
+    dlg.querySelector("#fstop-no").addEventListener("click", () => { dlg.close(); resolve(false); });
+    dlg.querySelector("#fstop-yes").addEventListener("click", () => { dlg.close(); resolve(true); });
+  });
+  if (!yes) return false;
+  const dispo = dlg.querySelector('input[name="fstop-dispo"]:checked').value;
+  const ok = await factoryToggle(repoId, false,
+    { disposition: dispo, cancel_tasks: dispo === "C" });
+  if (ok.ok) await refreshFactory();
+  return ok.ok;
+}
+
+/* 开启开关确认框：列出待恢复的 PAUSED issue，确认后批量恢复现场态。 */
+async function factoryConfirmStart(repoId) {
+  let paused;
+  try {
+    paused = await factoryRepoIssues(repoId, "PAUSED");
+  } catch (e) {
+    alert("读取暂停清单失败：" + ((e && e.message) || e));
+    return false;
+  }
+  const dlg = factoryDialog(
+    "<h3>开启「" + esc(repoId) + "」工厂跟进</h3>"
+    + '<p class="muted">开启后恢复发现、派发与自动合并（自动合并仍受该仓库 auto_merge 配置约束）。</p>'
+    + (paused.length
+      ? "<p>将恢复现场态的已暂停 issue（" + paused.length + "）：</p>"
+        + factoryIssueListHtml(paused)
+      : '<p class="muted">没有暂停中的 issue，无需恢复。</p>')
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="fstart-no">取消</button>'
+    + '<button type="button" class="primary" id="fstart-yes">确认开启</button>'
+    + "</div>");
+  const yes = await new Promise((resolve) => {
+    dlg.querySelector("#fstart-no").addEventListener("click", () => { dlg.close(); resolve(false); });
+    dlg.querySelector("#fstart-yes").addEventListener("click", () => { dlg.close(); resolve(true); });
+  });
+  if (!yes) return false;
+  const ok = await factoryToggle(repoId, true, {});
+  if (ok.ok) await refreshFactory();
+  return ok.ok;
+}
+
+async function factoryToggle(repoId, enabled, extra) {
+  try {
+    await api("/api/factory/repo/toggle", {
+      method: "POST",
+      body: JSON.stringify(Object.assign(
+        { repo_id: repoId, enabled: enabled }, extra || {})),
+    });
+    return { ok: true };
+  } catch (e) {
+    alert("操作失败：" + ((e && e.message) || e));
+    return { ok: false };
+  }
+}
+
+/* 接入仓库：表单校验 → 确认框 → POST /api/factory/repos（克隆失败不写台账）。 */
+function factoryWireRegister() {
+  const btn = H("factory-register-btn");
+  const form = H("factory-register-form");
+  if (!btn || !form) return;
+  btn.addEventListener("click", () => {
+    form.classList.toggle("hidden");
+    if (!form.classList.contains("hidden")) H("factory-repo").focus();
+  });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const err = H("factory-register-err");
+    err.textContent = "";
+    const repo = H("factory-repo").value.trim();
+    const branch = H("factory-branch").value.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(repo)) {
+      err.textContent = "仓库全名格式非法（应为 owner/repo）";
+      return;
+    }
+    const yes = await factoryConfirmRegister(repo, branch);
+    if (!yes) return;
+    btn.disabled = true;
+    try {
+      await api("/api/factory/repos", {
+        method: "POST",
+        body: JSON.stringify({ repo: repo, base_branch: branch || null }),
+      });
+      H("factory-repo").value = "";
+      H("factory-branch").value = "";
+      form.classList.add("hidden");
+      await refreshFactory();
+    } catch (e2) {
+      err.textContent = "注册失败：" + ((e2 && e2.message) || e2);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+async function factoryConfirmRegister(repo, branch) {
+  const dlg = factoryDialog(
+    "<h3>接入仓库</h3>"
+    + "<p><b>" + esc(repo) + "</b><br>基线分支："
+    + (branch ? esc(branch) : '<span class="muted">自动探测默认分支（gh api）</span>') + "</p>"
+    + '<p class="muted">系统自动克隆到数据目录（同名目录复用）；新仓库默认关闭工厂跟进，克隆失败不写台账。</p>'
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="freg-no">取消</button>'
+    + '<button type="button" class="primary" id="freg-yes">确认接入</button>'
+    + "</div>");
+  return new Promise((resolve) => {
+    dlg.querySelector("#freg-no").addEventListener("click", () => { dlg.close(); resolve(false); });
+    dlg.querySelector("#freg-yes").addEventListener("click", () => { dlg.close(); resolve(true); });
+  });
+}
+
+factoryWireRegister();
 
 /* ---------- 角标 / 徽章 ---------- */
 async function refreshBadges() {

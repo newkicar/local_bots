@@ -54,6 +54,11 @@ from app.factory.janitor import Janitor
 from app.factory.merge_controller import MergeController
 from app.factory.rebase import RebaseController
 from app.factory.recovery import RecoveryOrchestrator
+from app.factory.repo_config import (
+    RepoConfigService,
+    RepoConflictError,
+    RepoValidationError,
+)
 from app.factory.reporting import FactoryReporter
 from app.factory.scheduler import (
     FactoryScheduler,
@@ -190,6 +195,22 @@ class FactoryUnblockRequest(BaseModel):
     # 票 16：解除理由（必填，空 -> 400）；redispatch 时随解除走既有重试链
     reason: str = ""
     redispatch: bool = False
+
+
+class FactoryRepoRegister(BaseModel):
+    # #68：仓库接入（repo 全名必填；base_branch 留空 -> gh api 探测默认分支）
+    repo: str
+    base_branch: str | None = None
+
+
+class FactoryRepoToggle(BaseModel):
+    # #68：工厂跟进开关。关闭处置：A 只停新 / B 停新+暂停在飞（默认）/
+    # C = B + 取消在飞任务（cancel_tasks 亦可在 A/B 下勾选全停）。
+    # repo_id 走请求体（仓库全名含斜杠，不做路径段——同 breaker/clear 约定）
+    repo_id: str
+    enabled: bool
+    disposition: str = "B"
+    cancel_tasks: bool = False
 
 
 class AgentSyncRequest(BaseModel):
@@ -348,6 +369,11 @@ def create_app(
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
     intake = IntakeService(
         store=factory_store, gateway=gateway,
+        task_manager=tm, dispatcher=dispatcher)
+    # #68：网页端仓库接入与跟进开关（注册/克隆/停止处置/恢复；审计落事件流水）
+    repo_config = RepoConfigService(
+        factory_store, gateway=gateway,
+        repos_root=settings.ld_data_dir / "repos",
         task_manager=tm, dispatcher=dispatcher)
     if hasattr(sec, "set_factory_intake"):
         sec.set_factory_intake(intake)
@@ -587,6 +613,7 @@ def create_app(
     app.state.factory_stop = factory_stop
     app.state.factory_intake = intake
     app.state.factory_unblock = unblock  # 票 16
+    app.state.factory_repo_config = repo_config  # #68
     app.state.factory_recovery = recovery  # #36
     app.state.factory_dashboard = dashboard  # 票 14
 
@@ -1074,6 +1101,56 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc))
         except SchedulerError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
+
+    @app.post("/api/factory/repos", dependencies=[auth])
+    async def factory_repo_register(
+            body: FactoryRepoRegister) -> dict[str, Any]:
+        """#68：网页接入仓库——校验/探测默认分支/克隆/写台账（缺省关闭）。
+
+        克隆或探测失败 → 502（可读原因），台账不写入；重复登记 → 409。
+        """
+        try:
+            return await repo_config.register(
+                body.repo, base_branch=body.base_branch)
+        except RepoValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except RepoConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except (GhError, OSError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    @app.get("/api/factory/repo/issues", dependencies=[auth])
+    async def factory_repo_issues(
+            repo_id: str, state: str | None = None) -> dict[str, Any]:
+        """#68：仓库 issue 清单（停止/开启确认框数据源；只读）。
+
+        repo_id 走查询参数（仓库全名含斜杠，不做路径段）；
+        state 可选过滤（开启确认框只取 PAUSED）。
+        """
+        try:
+            issues = await repo_config.list_repo_issues(repo_id, state=state)
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail="project not registered")
+        return {"repo_id": repo_id, "issues": issues}
+
+    @app.post("/api/factory/repo/toggle", dependencies=[auth])
+    async def factory_repo_toggle(
+            body: FactoryRepoToggle) -> dict[str, Any]:
+        """#68：工厂跟进开关（即时生效，不重启）。
+
+        关闭：disposition A 只停新 / B（默认）停新+暂停在飞 issue /
+        C = B + 取消在飞任务；开启：PAUSED issue 按 prior_state 恢复。
+        """
+        try:
+            return await repo_config.set_enabled(
+                body.repo_id, body.enabled, disposition=body.disposition,
+                cancel_tasks=body.cancel_tasks)
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail="project not registered")
+        except RepoValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/api/events", dependencies=[auth])
     async def events() -> StreamingResponse:
