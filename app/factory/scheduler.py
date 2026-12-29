@@ -14,8 +14,8 @@ writes_authorized=True，非写任务走 TaskManager 默认）。#50 工厂多�
 （claim → worktree → task_created 事件 → DEVELOPING）→ 任务 completed →
 finish_dev_task（push → 一 issue 一 PR → PR_OPEN）；任务 failed /
 push 或 PR 失败 → BLOCKED。所有状态迁移 CAS + 事件幂等键；重启后
-_recover_task_issue 从 task_created 事件流水回填 task→issue 映射
-（reconcile_on_restart 做完整在途核对）。
+task_map() 类型化映射回填 task→issue 映射（reconcile_on_restart 做
+完整在途核对）。
 T10 滚动并发 ≤ rolling_limit（默认 2）：任务终态后 poll 自动补位 +
 容量门（工厂在飞额度只数工厂 issue，独立于平台 Dispatcher 任务池上限）。
 """
@@ -25,7 +25,6 @@ import asyncio
 import json
 import logging
 import ntpath
-import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -258,9 +257,6 @@ PLANNER_DESCRIPTOR: dict[str, Any] = build_planner_descriptor("codex")
 #: 五项就绪检查的顺序（reason 取第一个失败项的 evidence）
 CHECK_ORDER = ("state", "flag", "breaker", "dependencies", "base_ci")
 
-#: task_created 事件 result 字段中的 task_id（T + 12 位小写 hex，与 TaskManager 生成格式一致）
-_TASK_CREATED_RESULT = re.compile(r"task_id=(T[0-9a-f]{12})")
-
 #: T10 滚动并发：在飞状态集合（容量只数工厂 issue，不数 Dispatcher 任务池）
 _INFLIGHT_STATES = ("CLAIMED", "DEVELOPING")
 
@@ -274,13 +270,6 @@ _ORPHAN_TASK_STATES = ("running", "waiting-approval", "interrupted")
 
 #: T15 重启核对：在途状态集合（开发侧 + 评审侧）
 _RECONCILE_STATES = ("CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING")
-
-#: T15 重启核对：事件 result 字段正则（评审任务 ID + PR 号 / PR 号）
-_REVIEW_CREATED_RESULT = re.compile(r"review_task_id=(T[0-9a-f]{12});pr_number=(\d+)")
-_PR_OPEN_NUMBER = re.compile(r"number=(\d+)")
-
-# T23b stale-head 重评：从评审事件 result 提取 head_sha 前缀
-_REVIEW_HEAD_SHA_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
 
 #: 依赖解析回调（DependencyGate.unresolved；None = 未接，deps 检查直接放行）
 DependencyCheck = Callable[[str, int], Awaitable[list[int]]]
@@ -1446,32 +1435,6 @@ class FactoryScheduler:
         return {"issue_id": issue_id, "redispatched": True,
                 "review_task_id": review["review_task_id"]}
 
-    async def _pr_number(self, issue_id: str) -> int | None:
-        """最新 pr_open 事件 → PR 号（无记录返回 None）。
-
-        .. deprecated::
-           #76 起无调用方（调用点经 facts_for["pr_number"]）；
-           死代码待 #77 删除。
-        """
-        for ev in reversed(await self._store.events("pr_open", issue_id)):
-            m = _PR_OPEN_NUMBER.search(ev.get("result") or "")
-            if m:
-                return int(m.group(1))
-        return None
-
-    async def _last_review_head(self, issue_id: str) -> str | None:
-        """最近一次被接受 verdict 的 head（review_passed 事件倒扫）。
-
-        .. deprecated::
-           #76 起无调用方（调用点经 facts_for["review_head"]）；
-           死代码待 #77 删除。
-        """
-        for ev in reversed(await self._store.events("review_passed", issue_id)):
-            m = _REVIEW_HEAD_SHA_RE.search(ev.get("result") or "")
-            if m:
-                return m.group(1)
-        return None
-
     async def _last_review_dev_task(self, issue_id: str) -> str:
         """issue 最新开发任务 ID（兜底 "-"；评审上下文 dev_task 键）。"""
         task = await self._last_dev_task(issue_id)
@@ -1645,8 +1608,7 @@ class FactoryScheduler:
                 return
             issue_id = self._task_issue.get(task_id)
             if issue_id is None:
-                # #76：缓存未命中经 task_map() 类型化映射兜底（task_map
-                # 喂薄缓存；旧 _recover_task_issue 正则扫描退役 → #77）
+                # #76：缓存未命中经 task_map() 类型化映射兜底并回写薄缓存
                 issue_id = (await self._store.task_map()).get(task_id)
                 if issue_id is not None:
                     self._task_issue[task_id] = issue_id
@@ -1662,25 +1624,6 @@ class FactoryScheduler:
             await self.poll()
         except Exception:
             logger.exception("factory 调度器处理任务状态失败 task_id=%s", task_id)
-
-    # ---------- 重启核对 ----------
-
-    async def _recover_task_issue(self, task_id: str) -> None:
-        """从 task_created 事件流水回填 task→issue 映射（reconcile_on_restart 复用）。
-
-        .. deprecated::
-           #76 起无调用方（on_task_state 改经 task_map() 兜底）；
-           死代码待 #77 删除。
-        """
-        if self._task_issue.get(task_id):
-            return
-        for row in await self._store.list_issues():
-            for ev in await self._store.events("task_created", row["issue_id"]):
-                match = _TASK_CREATED_RESULT.search(ev.get("result") or "")
-                if match and match.group(1) == task_id:
-                    self._task_issue[task_id] = row["issue_id"]
-                    return
-
 
     # ---------- 重启核对（T15） ----------
 
@@ -2051,7 +1994,7 @@ class FactoryScheduler:
 
     async def _last_review_task(self, issue_id: str) -> str | None:
         """issue 最新评审任务 ID（#76：review_task_created 类型化 task_id
-        列逆读；旧 result prose 正则退役 → #77）。"""
+        列逆读）。"""
         for ev in reversed(await self._store.events(
                 "review_task_created", issue_id)):
             if ev.get("task_id"):
@@ -2108,29 +2051,12 @@ class FactoryScheduler:
 
     async def _rebuild_task_maps(self) -> None:
         """重启核对入口：task_map() 类型化映射喂 _task_issue 薄缓存，
-        评审映射按 review_task_created 类型化列重建（#76：正则扫描退役；
-        本方法存续为重启入口，子 helper _rebuild_issue_task_map 退役
-        → #77 删除）。"""
+        评审映射按 review_task_created 类型化列重建（#76：正则扫描退役，
+        正则子 helper 已随 #77 删除）。"""
         for task_id, issue_id in (await self._store.task_map()).items():
             self._task_issue[task_id] = issue_id
         for row in await self._store.list_issues():
             await self._rebuild_review_maps(row)
-
-    async def _rebuild_issue_task_map(self, row: dict[str, Any]) -> str | None:
-        """回填单 issue 的 task_created + task_retry 流水到 _task_issue。
-
-        .. deprecated::
-           #76 起无调用方（task_map() 全量供给取代）；死代码待 #77 删除。
-        """
-        last_dev: str | None = None
-        for kind in ("task_created", "task_retry"):
-            for ev in await self._store.events(kind, row["issue_id"]):
-                match = _TASK_CREATED_RESULT.search(ev.get("result") or "")
-                if not match:
-                    continue
-                self._task_issue[match.group(1)] = row["issue_id"]
-                last_dev = match.group(1)
-        return last_dev
 
     async def _rebuild_review_maps(self, row: dict[str, Any]) -> None:
         """回填 review_task_created 流水到 _review_tasks / _review_context。

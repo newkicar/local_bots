@@ -37,10 +37,8 @@ DONE → CLEANUP_ELIGIBLE → CLEANED
 from __future__ import annotations
 
 import json
-import re
 import time
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -414,87 +412,6 @@ FACT_KEYS: tuple[str, ...] = (
     "pr_number", "review_head",
     "merge_id", "merge_state", "merged_sha", "merge_head_sha",
 )
-
-# 回填 shim 专用：旧正则的最后一次使用（私有副本，与各消费方正则同构；
-# PR ② reader 全量切换后，随 PR ③ #77 整体删除——reader 不再解析 result prose）。
-_BACKFILL_TASK_ID_RE = re.compile(r"task_id=(T[0-9a-f]{12})")
-_BACKFILL_RUN_ID_RE = re.compile(r"run_id=([^;]+)")
-_BACKFILL_PR_OPEN_RE = re.compile(r"number=(\d+)")
-_BACKFILL_PR_NUM_RE = re.compile(r"pr_number=(\d+)")
-_BACKFILL_HEAD_SHA_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
-_BACKFILL_INTEG_RE = re.compile(r"pr=(\d+|None);sha=([^;\s]+)")
-_BACKFILL_UNCERTAIN_RE = re.compile(r"pr=(\d+);head=([^;\s]+)")
-_BACKFILL_MERGED_RE = re.compile(r"sha=([^;\s]+);pr=(\d+)")
-
-
-def _bf_task_id(result: str, _idem: str | None) -> str | None:
-    m = _BACKFILL_TASK_ID_RE.search(result)
-    return m.group(1) if m else None
-
-
-def _bf_run_id(result: str, _idem: str | None) -> str | None:
-    m = _BACKFILL_RUN_ID_RE.search(result)
-    return m.group(1) if m else None
-
-
-def _bf_pr_open(result: str, _idem: str | None) -> int | None:
-    m = _BACKFILL_PR_OPEN_RE.search(result)
-    return int(m.group(1)) if m else None
-
-
-def _bf_review_pr(result: str, _idem: str | None) -> int | None:
-    m = _BACKFILL_PR_NUM_RE.search(result)
-    return int(m.group(1)) if m else None
-
-
-def _bf_review_rid(_result: str, idem: str | None) -> str | None:
-    """review_task_created 幂等键 review-created:{issue_id}:{rid} → rid。
-
-    #76 扩展：评审任务 ID 无独立 prose 正则副本，按幂等键形态切分
-    （与 _backfill_one_merge_row 的 merged:{iid}:{head} 切分同范式）；
-    形态异常 / 无幂等键 → None（fail-soft 跳过）。
-    """
-    parts = (idem or "").split(":")
-    if len(parts) != 3 or parts[0] != "review-created":
-        return None
-    return parts[2] or None
-
-
-def _bf_head_sha(result: str, _idem: str | None) -> str | None:
-    m = _BACKFILL_HEAD_SHA_RE.search(result)
-    return m.group(1) if m else None
-
-
-def _bf_integ(result: str) -> tuple[Any, Any]:
-    """integration_failed prose → (pr_number | None, head_sha)；pr=None 合法。"""
-    m = _BACKFILL_INTEG_RE.search(result)
-    if m is None:
-        return None, None
-    pr = None if m.group(1) == "None" else int(m.group(1))
-    return pr, m.group(2)
-
-
-def _bf_integ_pr(result: str, _idem: str | None) -> int | None:
-    return _bf_integ(result)[0]
-
-
-def _bf_integ_head(result: str, _idem: str | None) -> str | None:
-    return _bf_integ(result)[1]
-
-
-def _bf_uncertain(result: str) -> tuple[Any, Any]:
-    m = _BACKFILL_UNCERTAIN_RE.search(result)
-    if m is None:
-        return None, None
-    return int(m.group(1)), m.group(2)
-
-
-def _bf_uncertain_pr(result: str, _idem: str | None) -> int | None:
-    return _bf_uncertain(result)[0]
-
-
-def _bf_uncertain_head(result: str, _idem: str | None) -> str | None:
-    return _bf_uncertain(result)[1]
 
 
 def _now() -> str:
@@ -1791,8 +1708,7 @@ class FactoryStore:
         """开发 task_id → issue_id 全量映射（task_created / task_retry
         类型化列）。
 
-        取代对 result prose 的正则扫描（阶段② #76 切换目标：
-        scheduler._rebuild_issue_task_map / repo_config._last_task_id）。
+        取代对 result prose 的正则扫描（#76 退役）。
         按 event_id 升序构建；幂等键保证 task_id 唯一，防御性后写覆盖。
         #76：kind 过滤与 docstring 语义对齐——review_task_created 自
         #76 起也携带类型化 task_id（评审任务 ID），但评审任务不得进入
@@ -1806,109 +1722,6 @@ class FactoryStore:
         ) as cur:
             rows = await cur.fetchall()
         return {task_id: object_id for task_id, object_id in rows}
-
-    async def backfill_typed_facts(self) -> dict[str, int]:
-        """#75 一次性回填：历史事件 result prose → 类型化 Fact 列（幂等）。
-
-        旧正则的最后一次使用（_BACKFILL_* 私有副本 + _bf_* 解析器，与各
-        消费方正则同构）；阶段② reader 全量切换后，随 PR ③（#77）整体
-        删除本组方法与解析器。幂等：只回填目标列为 NULL 的行，重复运行
-        零副作用；merged 事件按 (repo, pr, head) 匹配既有台账行写
-        merged_sha/issue_id（Q8：合并结果唯一 owner 是 factory_merge）。
-        解析失败 / 无匹配 → 跳过不报错（fail-soft，回填是尽力而为的迁移
-        辅助，不是正确性来源）。返回各族回填行数（部署观测用）。
-        """
-        counts = {"task_id": 0, "review_task_id": 0, "run_id": 0,
-                  "pr_number": 0, "head_sha": 0, "merge_rows": 0}
-        await self._backfill_column(("task_created", "task_retry"),
-                                    "task_id", counts, _bf_task_id)
-        await self._backfill_column(("task_created",), "run_id", counts,
-                                    _bf_run_id)
-        await self._backfill_column(("pr_open",), "pr_number", counts,
-                                    _bf_pr_open)
-        await self._backfill_column(("review_task_created",), "pr_number",
-                                    counts, _bf_review_pr)
-        # #76：评审任务 ID 回填（task_id 列复用，计数单独成键——语义是
-        # 「评审任务 ID 列」而非开发任务 ID 列，避免与上行计数混淆）
-        await self._backfill_column(("review_task_created",), "task_id",
-                                    counts, _bf_review_rid,
-                                    count_key="review_task_id")
-        await self._backfill_column(
-            ("review_task_created", "review_passed", "review_failed"),
-            "head_sha", counts, _bf_head_sha)
-        await self._backfill_column(("integration_failed",), "pr_number",
-                                    counts, _bf_integ_pr)
-        await self._backfill_column(("integration_failed",), "head_sha",
-                                    counts, _bf_integ_head)
-        await self._backfill_column(("merge_uncertain",), "pr_number",
-                                    counts, _bf_uncertain_pr)
-        await self._backfill_column(("merge_uncertain",), "head_sha",
-                                    counts, _bf_uncertain_head)
-        counts["merge_rows"] = await self._backfill_merge_ledger()
-        return counts
-
-    async def _backfill_column(self, kinds: tuple[str, ...], column: str,
-                               counts: dict[str, int],
-                               parse: Callable[[str, str | None], Any],
-                               *, count_key: str | None = None) -> None:
-        """按 kind 集合回填单列（WHERE column IS NULL 守卫 = 幂等）。
-
-        count_key：计数键覆盖（缺省 = 列名）；#76 评审任务 ID 复用
-        task_id 列但单独计数，避免与开发任务 ID 回填计数混淆。
-        """
-        placeholders = ",".join("?" for _ in kinds)
-        sql = (f"SELECT event_id, result, idem_key FROM factory_event "
-               f"WHERE kind IN ({placeholders}) AND {column} IS NULL")
-        async with self.db.execute(sql, kinds) as cur:
-            rows = await cur.fetchall()
-        key = count_key or column
-        for event_id, result, idem in rows:
-            value = parse(result or "", idem)
-            if value is None:
-                continue
-            await self.db.execute(
-                f"UPDATE factory_event SET {column}=? WHERE event_id=?",
-                (value, event_id))
-            counts[key] += 1
-        await self.db.commit()
-
-    async def _backfill_merge_ledger(self) -> int:
-        """merged 事件 → factory_merge.merged_sha/issue_id（Q8）。
-
-        台账是合并结果唯一 owner；head 取自幂等键 merged:{issue_id}:{head}，
-        repo 经 issue 行定位；两 SHA 纪律——merged_sha 是合并提交 sha，
-        与台账 head_sha（PR head）不同值，不得交叉比对。
-        """
-        n = 0
-        async with self.db.execute(
-            "SELECT object_id, result, idem_key FROM factory_event "
-            "WHERE kind='merged'"
-        ) as cur:
-            rows = await cur.fetchall()
-        for object_id, result, idem in rows:
-            n += await self._backfill_one_merge_row(object_id, result, idem)
-        await self.db.commit()
-        return n
-
-    async def _backfill_one_merge_row(self, object_id: str, result: str,
-                                      idem: str | None) -> int:
-        m = _BACKFILL_MERGED_RE.search(result or "")
-        if m is None:
-            return 0
-        parts = (idem or "").split(":")
-        if len(parts) != 3 or parts[0] != "merged":
-            return 0  # 幂等键形态异常：fail-soft 跳过
-        issue = await self.get_issue(object_id)
-        if issue is None:
-            return 0
-        cur = await self.db.execute(
-            "UPDATE factory_merge SET merged_sha=?, "
-            "issue_id=COALESCE(issue_id,?) "
-            "WHERE repo_id=? AND pr_number=? AND head_sha=? "
-            "AND merged_sha IS NULL",
-            (m.group(1), object_id, issue["repo_id"], int(m.group(2)),
-             parts[2]))
-        return 1 if (cur.rowcount or 0) == 1 else 0
 
     async def list_all_worktrees(self) -> list[dict[str, Any]]:
         """全量 worktree 台账行（ORDER BY worktree_id；监控台消费）。"""

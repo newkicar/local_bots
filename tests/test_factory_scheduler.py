@@ -641,9 +641,8 @@ class TestIdempotencyAndEdges:
                 raise RuntimeError("git 冒烟失败（不应外抛）")
 
         sched2._git = _FailingGit()
-        # #76：重启后缓存未命中经 task_map() 类型化映射兜底并回写薄缓存
-        # （旧 _recover_task_issue 正则扫描退役 → #77）；终态事件照常
-        # 路由进 finish_dev_task（git 冒烟失败 → 安全 no-op，现场不动）
+        # #76：重启后缓存未命中经 task_map() 类型化映射兜底并回写薄缓存；
+        # 终态事件照常路由进 finish_dev_task（git 冒烟失败 → 安全 no-op，现场不动）
         await sched2.on_task_state({"type": "task_state", "task_id": task_id,
                                     "to": "completed"})
         assert sched2._task_issue.get(task_id) == issue_id

@@ -28,12 +28,6 @@ logger = logging.getLogger(__name__)
 REPORT_STATES: frozenset[str] = frozenset(
     {"DONE", "INTEGRATION_FAILED", "BLOCKED"})
 
-# 旧 result prose 正则（#76 起无使用方：_compose/_merged_facts/
-# _integration_facts 已切台账 + 类型化列）；死代码待 #77 删除。
-_MERGED_RE = re.compile(r"sha=([^;\s]+);pr=(\d+)")
-_INTEG_RE = re.compile(r"pr=(\d+|None);sha=([^;\s]+);failure=(\d+)")
-_UNCERTAIN_RE = re.compile(r"pr=(\d+);head=([^;\s]+)")
-
 
 class FactoryReporter:
     """T22：工厂终态 → 来源对谍 report 消息 + SSE 刷新。
