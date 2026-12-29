@@ -440,6 +440,68 @@ class FactoryDashboard:
             },
         }
 
+    async def status(
+            self, *, rolling_limit: int,
+            conversation_id: str | None = None) -> dict[str, Any]:
+        """/api/factory/status 聚合（#82 自 main.py 路由移入；路由为薄壳）。
+
+        可选 conversation_id 将 issue 统计圈定到该对话：带 conversation_id
+        的对话视图只返回该对话名下至少 1 个 issue 的项目（breaker_active 随
+        可见行聚合）；仓库 / 熔断 / feature flag 字段本身仍是全局值；发现类
+        issue（request_id=None）只出现在不带 conversation_id 的全量视图，
+        全量视图统计口径不变。rolling_limit 由调用方传入（调度器持有，
+        dashboard 不依赖调度器实例）。
+        """
+        conv_issues: dict[str, list[dict[str, Any]]] = {}
+        if conversation_id is not None:
+            for iss in await self._store.list_issues_by_conversation(
+                    conversation_id):
+                conv_issues.setdefault(iss["repo_id"], []).append(iss)
+        rows: list[dict[str, Any]] = []
+        for p in await self._store.list_projects():
+            repo = p["repo_id"]
+            flags = p["feature_flags"]
+            counts: dict[str, int] = {}
+            if conversation_id is not None:
+                pool = conv_issues.get(repo)
+                if pool is None:
+                    # 对话视图：只保留该对话名下至少 1 个 issue 的项目
+                    continue
+            else:
+                pool = await self._store.list_issues(repo)
+            for iss in pool:
+                counts[iss["state"]] = counts.get(iss["state"], 0) + 1
+            # #38 子单 D：BLOCKED 卡片带机器诊断（恢复子态 + 预算 + attempt
+            # 历史 + 建议动作）；recovery_view 纯呈现，脱敏纪律见其 docstring
+            blocked: list[dict[str, Any]] = []
+            for i in pool:
+                if i["state"] != "BLOCKED":
+                    continue
+                evs = await self._store.list_events(
+                    object_ids=[i["issue_id"]],
+                    kinds=sorted(RECOVERY_EVENT_KINDS), limit=200)
+                blocked.append({
+                    "issue_id": i["issue_id"],
+                    "gh_issue_number": i["gh_issue_number"],
+                    "recovery_state": i.get("recovery_state"),
+                    "recovery": recovery_view(i, evs),
+                })
+            rows.append({
+                "repo_id": repo,
+                "base_ref": p["base_ref"],
+                "enabled": bool(flags.get("enabled")),
+                "auto_merge": bool(flags.get("auto_merge")),
+                "auto_clean": bool(flags.get("auto_clean")),
+                "integration_breaker": bool(flags.get("integration_breaker")),
+                "required_checks": p["required_checks"],
+                "issue_counts": counts,
+                "blocked_issues": blocked,
+            })
+        return {"conversation": conversation_id,
+                "breaker_active": any(r["integration_breaker"] for r in rows),
+                "rolling_limit": rolling_limit,
+                "projects": rows}
+
     async def issue_detail(self, issue_id: str) -> dict[str, Any] | None:
         """单 issue 全貌：简报 + 所属项目 + worktree + 最近事件；无此 issue 返回 None。"""
         issue = await self._store.get_issue(issue_id)
