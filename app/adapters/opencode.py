@@ -217,11 +217,14 @@ class OpenCodeAdapter(EngineAdapter):
         - direct_profile_invocation=False：上游 run.ts 对不存在的具名 agent 静默
           回退 default agent（违反"绝不静默回退"纪律），且无发现面可预校验
           profile 存在性；非默认 profile 显式 EngineError；
-        - 后续若 discovery 框架落地并可显式校验，可解锁 --agent 直通。
+        - 后续若 discovery 框架落地并可显式校验，可解锁 --agent 直通；
+        - thread_resume=True（#50）：resume 带 --session <engine_thread_id>
+          续同一 opencode 会话（session id 建后即写库）。
         """
         return {
             "agent_discovery": False,
             "direct_profile_invocation": False,
+            "thread_resume": True,
             "non_default_profile_policy": "explicit_failure",
         }
 

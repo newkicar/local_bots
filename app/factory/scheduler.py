@@ -2,9 +2,13 @@
 
 把平台四个冻结模块（FactoryStore / GitHubGateway / WorktreeManager /
 TaskManager）拼成"一 issue 一 PR"垂直切片（工单 08 验收框 1–5）。
-本模块是唯一创建 Codex 开发任务的地方（验收框 5/6：写任务显式
-writes_authorized=True，非写任务走 TaskManager 默认；不触碰
-app/adapters/，CodexAdapter 调用方式零差异）。
+本模块是唯一创建工厂开发任务的地方（验收框 5/6：写任务显式
+writes_authorized=True，非写任务走 TaskManager 默认）。#50 工厂多引擎：
+任务引擎跟随 LD_FACTORY_ENGINE（缺省 codex，行为不变）；引擎未挂载 →
+派发前置检查 fail-closed（issue 滞留原状态并记原因，不自动回退其它
+引擎）；resume 判断读引擎能力声明 capabilities()["thread_resume"]
+（base 抽象接口，保守缺省 False），不再硬编码引擎名；适配器调用方式
+零差异纪律不变（能力读取走 base 抽象，不改适配器行为逻辑）。
 
 流程：evaluate_readiness（state/flag/breaker/deps/base_ci 五项）→ dispatch
 （claim → worktree → task_created 事件 → DEVELOPING）→ 任务 completed →
@@ -26,6 +30,11 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from app.adapters.registry import (
+    DEFAULT_ENGINE_SPECS,
+    EngineContext,
+    EngineRegistry,
+)
 from app.factory.dependency import DependencyError
 from app.factory.failure_classify import (
     DEFAULT_RETRY_BACKOFF_S,
@@ -52,68 +61,197 @@ from app.factory.worktrees import (
     WorktreeError,
     WorktreeManager,
 )
+from app.settings import get_settings
 from app.task_manager import InvalidTransition, TaskManager, _now
 
 logger = logging.getLogger(__name__)
 
-#: 内置 Captain 身份（source_scope=builtin → 初始 trusted+available，幂等登记）
-CAPTAIN_AGENT_ID = "codex:captain"
-CAPTAIN_DESCRIPTOR: dict[str, Any] = {
-    "agent_id": CAPTAIN_AGENT_ID,
-    "engine": "codex",
-    "engine_profile_id": "default",
-    "name": "Codex Captain",
-    "description": "软件工厂 Captain：在 issue worktree 内实现并本地 commit（不 push、不开 PR）",
-    "source_scope": "builtin",
-    "source_id": "captain",
-    "invocation_mode": "direct",
-    "profile_version": "builtin",
-    "profile_hash": "builtin",
-    "capabilities": {},
-    "metadata": {"role": "captain"},
-    "source_path": None,
+# ---------- #50 引擎可配置与身份泛化 ----------
+
+
+def _norm_engine(value: str | None) -> str:
+    """引擎名规范化：strip + lower；None/空 → ""。"""
+    return (value or "").strip().lower()
+
+
+_ENGINE_DISPLAY: dict[str, str] = {
+    "codex": "Codex",
+    "jarvis": "Jarvis",
+    "opencode": "OpenCode",
+    "cline": "Cline",
 }
+
+
+def _engine_display(engine: str) -> str:
+    """身份显示名前缀（未登记引擎按 capitalize 兜底）。"""
+    return _ENGINE_DISPLAY.get(engine, engine.capitalize())
+
+
+def resolve_factory_engine(configured: str | None = None) -> str:
+    """#50 工厂引擎解析：显式入参 > LD_FACTORY_ENGINE 配置 > "codex"。
+
+    缺省 codex（验收①：缺省行为与现状一致）；配置不可读同样回落 codex
+    （fail-safe，绝不因配置读取失败抛错）。
+    """
+    explicit = _norm_engine(configured)
+    if explicit:
+        return explicit
+    try:
+        configured = get_settings().ld_factory_engine
+    except Exception:  # noqa: BLE001 — 配置不可读回落缺省（fail-safe）
+        configured = ""
+    return _norm_engine(configured) or "codex"
+
+
+def _factory_engine_context() -> EngineContext:
+    """#50：与 main.py 接线一致的装配上下文（settings 驱动；不可读回落缺省）。"""
+    try:
+        s = get_settings()
+        return EngineContext(
+            codex_cli=s.ld_codex_cli,
+            checkpoints_db=s.checkpoints_db_path,
+            codex_home_root=s.ld_data_dir / "codex-home",
+        )
+    except Exception:  # noqa: BLE001 — settings 不可读回落缺省上下文（fail-safe，绝不抛错）
+        return EngineContext()
+
+
+def _default_engine_probe() -> Callable[[str], bool]:
+    """#50 派发前置检查缺省探测：registry 安装探测（挂载 = 已安装且有适配器构造器）。
+
+    单调度器实例共享一个 EngineRegistry（探测结果单启动周期缓存）；
+    未登记引擎名 / 探测抛错 → 视同未挂载（fail-closed，绝不向上抛）。
+    """
+    registry = EngineRegistry(DEFAULT_ENGINE_SPECS)
+    ctx = _factory_engine_context()
+
+    def probe(engine: str) -> bool:
+        try:
+            return registry.probe(_norm_engine(engine), ctx)
+        except Exception:  # noqa: BLE001 — KeyError（未登记）等 → 视同未挂载（fail-closed）
+            return False
+
+    return probe
+
+
+def _default_engine_capabilities() -> Callable[[str], dict[str, Any]]:
+    """#50 能力读取缺省：经 registry 规格惰性构造适配器并读 capabilities()。
+
+    构造器轻量（无 I/O、无副作用；registry 纪律：延迟导入真实适配器，
+    模块加载不依赖引擎安装状态）。构造失败 / 未登记 → 空 dict；
+    读取方（can_resume）按 .get("thread_resume", False) 保守缺省为假——
+    回退新建任务，绝不盲目 resume。结果按引擎缓存。
+    """
+    cache: dict[str, dict[str, Any]] = {}
+
+    def caps(engine: str) -> dict[str, Any]:
+        eng = _norm_engine(engine)
+        if eng in cache:
+            return cache[eng]
+        result: dict[str, Any] = {}
+        try:
+            spec = next((s for s in DEFAULT_ENGINE_SPECS if s.name == eng), None)
+            if spec is not None and spec.build is not None:
+                result = spec.build(_factory_engine_context()).capabilities() or {}
+        except Exception:  # noqa: BLE001 — 能力读取失败 → 保守缺省（不 resume）
+            result = {}
+        cache[eng] = result
+        return result
+
+    return caps
+
+
+def _identity_descriptor(engine: str, *, role: str, name: str,
+                         description: str) -> dict[str, Any]:
+    """#50 内建身份描述符（engine 字段跟随工厂引擎；agent_id = <engine>:<role>）。
+
+    除 engine / agent_id / name 外与 #50 前 codex 内建描述符逐字段一致
+    （builtin → trusted+available 语义不变）。
+    """
+    return {
+        "agent_id": f"{engine}:{role}",
+        "engine": engine,
+        "engine_profile_id": "default",
+        "name": name,
+        "description": description,
+        "source_scope": "builtin",
+        "source_id": role,
+        "invocation_mode": "direct",
+        "profile_version": "builtin",
+        "profile_hash": "builtin",
+        "capabilities": {},
+        "metadata": {"role": role},
+        "source_path": None,
+    }
+
+
+CAPTAIN_DESCRIPTION = ("软件工厂 Captain：在 issue worktree 内实现并本地 commit"
+                       "（不 push、不开 PR）")
+
+#: T11 内置 Reviewer 描述（与开发者/Captain 不同身份，合并不信任作者自评）
+REVIEWER_DESCRIPTION = ("软件工厂独立评审：只读评审 PR 分支 diff，"
+                        "不 push / 不合并 / 不修改；产出结构化 verdict"
+                        "（pass/fail + 理由 + head SHA）")
+
+#: T20 内置 Planner 描述（只读规划任务；规划侧永不写文件）
+PLANNER_DESCRIPTION = ("软件工厂 Planner：只读分析 intake 请求，按任务复杂度选用 "
+                       "Matt Pocock skills（to-spec/to-tickets/ask-matt/prototype），"
+                       "产出结构化 issue 规划 JSON；不写文件、不 push、不建 issue")
+
+
+def captain_agent_id(engine: str) -> str:
+    """Captain 身份 ID（#50：<engine>:captain；空值回落 codex）。"""
+    return f"{_norm_engine(engine) or 'codex'}:captain"
+
+
+def reviewer_agent_id(engine: str) -> str:
+    """Reviewer 身份 ID（#50：<engine>:reviewer；空值回落 codex）。"""
+    return f"{_norm_engine(engine) or 'codex'}:reviewer"
+
+
+def planner_agent_id(engine: str) -> str:
+    """Planner 身份 ID（#50：<engine>:planner；空值回落 codex）。"""
+    return f"{_norm_engine(engine) or 'codex'}:planner"
+
+
+def build_captain_descriptor(engine: str) -> dict[str, Any]:
+    """构造 Captain 身份描述符（engine 跟随入参；#50 身份泛化）。"""
+    eng = _norm_engine(engine) or "codex"
+    return _identity_descriptor(eng, role="captain",
+                                name=f"{_engine_display(eng)} Captain",
+                                description=CAPTAIN_DESCRIPTION)
+
+
+def build_reviewer_descriptor(engine: str) -> dict[str, Any]:
+    """构造 Reviewer 身份描述符（engine 跟随入参；#50 身份泛化）。"""
+    eng = _norm_engine(engine) or "codex"
+    return _identity_descriptor(eng, role="reviewer",
+                                name=f"{_engine_display(eng)} Reviewer",
+                                description=REVIEWER_DESCRIPTION)
+
+
+def build_planner_descriptor(engine: str) -> dict[str, Any]:
+    """构造 Planner 身份描述符（engine 跟随入参；#50 身份泛化）。"""
+    eng = _norm_engine(engine) or "codex"
+    return _identity_descriptor(eng, role="planner",
+                                name=f"{_engine_display(eng)} Planner",
+                                description=PLANNER_DESCRIPTION)
+
+
+#: 内置 Captain 身份（source_scope=builtin → 初始 trusted+available，幂等登记；
+#: #50 前缺省 codex:*，保留向后兼容；动态引擎见 captain_agent_id() /
+#: build_captain_descriptor()）
+CAPTAIN_AGENT_ID = "codex:captain"
+CAPTAIN_DESCRIPTOR: dict[str, Any] = build_captain_descriptor("codex")
 
 #: T11 内置 Reviewer 身份（与开发者/ Captain 不同身份，合并不信任作者自评）
 REVIEWER_AGENT_ID = "codex:reviewer"
-REVIEWER_DESCRIPTOR: dict[str, Any] = {
-    "agent_id": REVIEWER_AGENT_ID,
-    "engine": "codex",
-    "engine_profile_id": "default",
-    "name": "Codex Reviewer",
-    "description": ("软件工厂独立评审：只读评审 PR 分支 diff，"
-                    "不 push / 不合并 / 不修改；产出结构化 verdict"
-                    "（pass/fail + 理由 + head SHA）"),
-    "source_scope": "builtin",
-    "source_id": "reviewer",
-    "invocation_mode": "direct",
-    "profile_version": "builtin",
-    "profile_hash": "builtin",
-    "capabilities": {},
-    "metadata": {"role": "reviewer"},
-    "source_path": None,
-}
+REVIEWER_DESCRIPTOR: dict[str, Any] = build_reviewer_descriptor("codex")
 
 #: T20 内置 Planner 身份（只读规划任务；与 captain/reviewer 不同身份，
-#: 规划侧永不写文件——codex 沙箱 read-only）
+#: 规划侧永不写文件——引擎沙箱 read-only）
 PLANNER_AGENT_ID = "codex:planner"
-PLANNER_DESCRIPTOR: dict[str, Any] = {
-    "agent_id": PLANNER_AGENT_ID,
-    "engine": "codex",
-    "engine_profile_id": "default",
-    "name": "Codex Planner",
-    "description": ("软件工厂 Planner：只读分析 intake 请求，按任务复杂度选用 "
-                   "Matt Pocock skills（to-spec/to-tickets/ask-matt/prototype），"
-                   "产出结构化 issue 规划 JSON；不写文件、不 push、不建 issue"),
-    "source_scope": "builtin",
-    "source_id": "planner",
-    "invocation_mode": "direct",
-    "profile_version": "builtin",
-    "profile_hash": "builtin",
-    "capabilities": {},
-    "metadata": {"role": "planner"},
-    "source_path": None,
-}
+PLANNER_DESCRIPTOR: dict[str, Any] = build_planner_descriptor("codex")
 
 #: 五项就绪检查的顺序（reason 取第一个失败项的 evidence）
 CHECK_ORDER = ("state", "flag", "breaker", "dependencies", "base_ci")
@@ -190,19 +328,38 @@ def blocked_recovery_action(
     return "recovery-inflight-wait"
 
 
-async def ensure_captain_identity(catalog: Any) -> dict[str, Any]:
-    """幂等把内置 Captain 登记进 AgentCatalog（builtin → trusted+available）。"""
-    return await catalog.upsert_agent(CAPTAIN_DESCRIPTOR, change_kind="metadata")
+async def ensure_captain_identity(catalog: Any,
+                                  engine: str | None = None) -> dict[str, Any]:
+    """幂等把内置 Captain 登记进 AgentCatalog（builtin → trusted+available）。
+
+    #50：engine 跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）；
+    main.py 既有调用不传参 → 行为不变（缺省 codex:captain）。
+    """
+    return await catalog.upsert_agent(
+        build_captain_descriptor(resolve_factory_engine(engine)),
+        change_kind="metadata")
 
 
-async def ensure_reviewer_identity(catalog: Any) -> dict[str, Any]:
-    """T11 幂等把内置 Reviewer 登记进 AgentCatalog（builtin → trusted+available）。"""
-    return await catalog.upsert_agent(REVIEWER_DESCRIPTOR, change_kind="metadata")
+async def ensure_reviewer_identity(catalog: Any,
+                                   engine: str | None = None) -> dict[str, Any]:
+    """T11 幂等把内置 Reviewer 登记进 AgentCatalog（builtin → trusted+available）。
+
+    #50：engine 跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）。
+    """
+    return await catalog.upsert_agent(
+        build_reviewer_descriptor(resolve_factory_engine(engine)),
+        change_kind="metadata")
 
 
-async def ensure_planner_identity(catalog: Any) -> dict[str, Any]:
-    """T20 幂等把内置 Planner 登记进 AgentCatalog（builtin → trusted+available）。"""
-    return await catalog.upsert_agent(PLANNER_DESCRIPTOR, change_kind="metadata")
+async def ensure_planner_identity(catalog: Any,
+                                  engine: str | None = None) -> dict[str, Any]:
+    """T20 幂等把内置 Planner 登记进 AgentCatalog（builtin → trusted+available）。
+
+    #50：engine 跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）。
+    """
+    return await catalog.upsert_agent(
+        build_planner_descriptor(resolve_factory_engine(engine)),
+        change_kind="metadata")
 
 
 def captain_instruction(*, repo_id: str, gh_issue_number: int,
@@ -340,24 +497,34 @@ class SchedulerError(RuntimeError):
 
 
 class FactoryScheduler:
-    """单 issue 垂直切片调度器：检查 → 认领 → worktree → Codex 任务 → PR。"""
+    """单 issue 垂直切片调度器：检查 → 认领 → worktree → 工厂引擎任务 → PR。"""
 
     def __init__(self, store: FactoryStore, gateway: GitHubGateway,
                  worktrees: WorktreeManager, task_manager: TaskManager, *,
-                 git_runner: GitRunner | None = None, agent_id: str = CAPTAIN_AGENT_ID,
+                 git_runner: GitRunner | None = None, agent_id: str | None = None,
                  dependency_check: DependencyCheck | None = None,
                  rolling_limit: int = 2,
                  merge_controller: Any = None,
                  reporter: Any = None,
                  retry_cap: int | None = None,
                  retry_backoff_s: tuple[int, ...] | None = None,
-                 recovery: Any = None) -> None:
+                 recovery: Any = None,
+                 engine: str | None = None,
+                 engine_probe: Callable[[str], bool] | None = None,
+                 engine_capabilities: Callable[[str], dict[str, Any]] | None = None,
+                 ) -> None:
         self._store = store
         self._gateway = gateway
         self._worktrees = worktrees
         self._task_manager = task_manager
         self._git = git_runner or SubprocessGitRunner()
-        self._agent_id = agent_id
+        # #50 工厂多引擎：引擎跟随 LD_FACTORY_ENGINE（缺省 codex，行为不变）；
+        # captain 身份缺省 <engine>:captain（显式 agent_id 入参优先）
+        self._engine = resolve_factory_engine(engine)
+        self._agent_id = agent_id or captain_agent_id(self._engine)
+        # #50 派发前置检查 / 能力读取缝（注入优先；缺省走 registry 探测 + 适配器能力面）
+        self._engine_probe = engine_probe or _default_engine_probe()
+        self._engine_capabilities = engine_capabilities or _default_engine_capabilities()
         self._dependency_check = dependency_check
         self._task_issue: dict[str, str] = {}
         # T11 独立评审：dev_task→review_task 映射 + 评审任务上下文
@@ -472,6 +639,21 @@ class FactoryScheduler:
             result=reason)
         return {"dispatched": False, "issue_id": issue_id, "reason": reason}
 
+    def _engine_mounted(self) -> bool:
+        """#50 派发前置检查：工厂引擎是否挂载（探测缝可注入；探测抛错 → 视同未挂载）。"""
+        try:
+            return bool(self._engine_probe(self._engine))
+        except Exception:  # noqa: BLE001 — 探测抛错 fail-closed（宁可滞留，不可派发不存在的引擎）
+            return False
+
+    def _thread_resume(self, engine: str | None) -> bool:
+        """#50：引擎能否在既有线程上续行（能力面 thread_resume；保守缺省 False）。"""
+        try:
+            return bool(
+                self._engine_capabilities(engine or "").get("thread_resume", False))
+        except Exception:  # noqa: BLE001 — 能力读取抛错 → 不 resume（回退新建任务）
+            return False
+
     async def dispatch(self, issue_id: str) -> dict[str, Any]:
         """公开派发入口：滚动并发锁下串行，委托 _dispatch_locked。"""
         async with self._poll_lock:
@@ -479,7 +661,22 @@ class FactoryScheduler:
 
     async def _dispatch_locked(self, issue_id: str) -> dict[str, Any]:
         """容量门先于 ready 判定；非 ready 仅记 dispatch_refused 记账事件（不迁移）；
-        ready 走 认领→worktree→Codex 任务→DEVELOPING。"""
+        ready 走 认领→worktree→工厂引擎任务→DEVELOPING。
+
+        #50 派发前置检查（容量门之前）：工厂引擎未挂载 → fail-closed——issue
+        滞留原状态、dispatch_refused 记原因、不创建任务、不抛错、绝不静默
+        回退其它引擎。
+        """
+        if not self._engine_mounted():
+            cur_issue = await self._store.get_issue(issue_id)
+            cur_state = cur_issue["state"] if cur_issue else "missing"
+            reason = (f"engine unavailable: {self._engine}"
+                      "（LD_FACTORY_ENGINE 未挂载，拒绝派发）")
+            await self._store.append_event(
+                "dispatch_refused", issue_id, cur_state, cur_state,
+                idem_key=f"dispatch-refused:{issue_id}:engine-unavailable",
+                result=reason)
+            return {"dispatched": False, "issue_id": issue_id, "reason": reason}
         gated = await self._rolling_gate(issue_id)
         if gated is not None:
             return gated
@@ -534,7 +731,7 @@ class FactoryScheduler:
             instruction=captain_instruction(
                 repo_id=repo, gh_issue_number=gh_no,
                 branch=branch, worktree_path=rec["path"]),
-            engine="codex",
+            engine=self._engine,
             workspace=rec["path"],
             sandbox_root=compute_sandbox_root(
                 proj["local_clone_path"], proj["worktree_root"]),
@@ -1030,12 +1227,12 @@ class FactoryScheduler:
             instruction=review_instruction(
                 repo_id=repo, gh_issue_number=gh_no, pr_number=pr_number,
                 head_sha=head_sha, branch=branch, worktree_path=worktree),
-            engine="codex",
+            engine=self._engine,
             workspace=worktree,
             sandbox_root=compute_sandbox_root(
                 proj["local_clone_path"], proj["worktree_root"]),
             writes_authorized=False,
-            agent_id=REVIEWER_AGENT_ID,
+            agent_id=reviewer_agent_id(self._engine),
         )
         review_task_id = task["task_id"]
         self._review_tasks[dev_task_id] = review_task_id
@@ -1708,11 +1905,14 @@ class FactoryScheduler:
         instruction = render_retry_instruction(
             snapshot, base_instruction=base_instruction)
         # #17/#18：engine_thread_id 创建即写库——线程可 resume 优先
-        # followup（同任务新 Run，codex 侧 codex exec resume 读持久线程）；
+        # followup（同任务新 Run，引擎侧沿同一会话/线程续行）；
+        # #50：可 resume 性读引擎能力面 capabilities()["thread_resume"]
+        # （base 抽象，保守缺省 False），不再硬编码引擎名；
         # 快照注入为内容层兜底；resume 不可用回退新建任务
         path = "new-task"
         new_task: dict[str, Any] | None = None
-        can_resume = bool(task.get("engine_thread_id")) and task.get("engine") == "codex"
+        can_resume = bool(task.get("engine_thread_id")) and self._thread_resume(
+            task.get("engine"))
         if can_resume:
             try:
                 new_task = await self._task_manager.followup_task(
@@ -1723,7 +1923,7 @@ class FactoryScheduler:
         if new_task is None:
             new_task = await self._task_manager.create_task(
                 instruction=instruction,
-                engine="codex",
+                engine=self._engine,
                 workspace=worktree,
                 sandbox_root=sandbox_root,
                 writes_authorized=True,

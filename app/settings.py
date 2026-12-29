@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     # 回退到优先级最高的已安装引擎（app/adapters/registry.py::resolve_default_engine）
     ld_default_engine: str = "jarvis"
 
+    # #50：工厂引擎——软件工厂 captain/reviewer/planner 身份与任务引擎跟随此配置
+    # （缺省 codex，行为不变）；未挂载（registry 探测缺席）→ 派发 fail-closed：
+    # issue 滞留原状态并记原因，不自动回退其它引擎（app/factory/scheduler.py）
+    ld_factory_engine: str = "codex"
+
     # 票 07：agent 启动 sync 开关（默认开；sync 失败不阻断启动，仅记日志）
     ld_agent_sync_on_startup: bool = True
 

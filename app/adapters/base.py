@@ -81,7 +81,11 @@ class EngineAdapter(abc.ABC):
 
         - agent_discovery：是否提供 user 级 agent/profile 发现来源（discover_agents）；
         - direct_profile_invocation：能否按 engine_profile_id 直接以具名 profile
-          启动引擎执行。
+          启动引擎执行；
+        - thread_resume（#50）：能否在既有 engine_thread_id 上继续执行
+          （resume/followup 复用同一会话/线程）。基类不声明该键 = 保守缺省：
+          读取方按 .get("thread_resume", False) 判定（如工厂重试链的 can_resume），
+          未声明时回退新建任务，绝不盲目 resume。
         路由/调用方依此能力面判断显式 profile/agent 请求能否在本引擎执行；
         无法执行的非默认 profile 必须显式失败（EngineError），绝不静默回退 default。
         FakeEngine 等无 profile API 的引擎继承基类默认即可，无需改动。

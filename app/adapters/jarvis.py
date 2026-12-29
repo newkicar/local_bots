@@ -68,11 +68,14 @@ class JarvisAdapter(EngineAdapter):
         - agent_discovery=False：无 user 级 agent/profile 发现来源（ticket 03 provider
           仅能生成 jarvis:default 一条 builtin 描述符，非真实发现面）；
         - direct_profile_invocation=False：不存在按 engine_profile_id 具名启动 profile
-          的 API；非默认 profile 请求在 execute 显式 EngineError，绝不静默回退 default。
+          的 API；非默认 profile 请求在 execute 显式 EngineError，绝不静默回退 default；
+        - thread_resume=True（#50）：检查点（AsyncSqliteSaver）持久线程，
+          ainvoke 沿同一 thread_id 续行（followup 复用既有会话上下文）。
         """
         return {
             "agent_discovery": False,
             "direct_profile_invocation": False,
+            "thread_resume": True,
             "non_default_profile_policy": "explicit_failure",
         }
 
