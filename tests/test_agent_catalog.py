@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import sqlite3
 
 import pytest
 
@@ -235,4 +237,162 @@ async def test_project_registration_and_trust_states():
         await cat.set_project_trust(p["project_id"], "weird")
     with pytest.raises(KeyError):
         await cat.set_project_trust("Px", "trusted")
+    await cat.close()
+
+
+# ---------- #96：agent_catalog.project_id 列（demote 脱离 LIKE-against-JSON） ----------
+
+_OLD_AGENT_CATALOG_SCHEMA = """
+CREATE TABLE agent_catalog(
+    agent_id TEXT PRIMARY KEY,
+    engine TEXT NOT NULL,
+    engine_profile_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    source_scope TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_path TEXT,
+    capabilities TEXT NOT NULL DEFAULT '{}',
+    invocation_mode TEXT NOT NULL DEFAULT 'direct',
+    profile_version TEXT,
+    profile_hash TEXT,
+    discovery_status TEXT NOT NULL DEFAULT 'discovered',
+    trust_state TEXT NOT NULL DEFAULT 'pending',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(engine, engine_profile_id, source_scope, source_id)
+);
+"""
+
+
+async def _project_id_col(cat: AgentCatalog, agent_id: str) -> str | None | bool:
+    """直读 project_id 列（不经 get_agent 合并视图）；行不存在返回 False。"""
+    async with cat.db.execute(
+        "SELECT project_id FROM agent_catalog WHERE agent_id=?", (agent_id,)
+    ) as cur:
+        r = await cur.fetchone()
+    return None if r is None else r["project_id"]
+
+
+def _seed_old_db(db: str) -> None:
+    """手工造旧库：无 project_id 列的 agent_catalog + 5 种形态的历史行。"""
+    rows = [
+        # 规范 JSON（json.dumps 默认分隔符，旧 LIKE 能匹配的形态）
+        ("codex:project:Pa:alpha", "project", "Pa:alpha", "available",
+         json.dumps({"project_id": "Pa", "source_file": "alpha.toml"})),
+        # 紧凑 JSON（无空格——旧 LIKE 模式匹配不到的格式漂移形态）
+        ("codex:project:Pa:beta", "project", "Pa:beta", "available",
+         '{"project_id":"Pa"}'),
+        ("codex:project:Pb:gamma", "project", "Pb:gamma", "available",
+         json.dumps({"project_id": "Pb"})),
+        # 非 project scope：metadata 带 project_id 也不回填（scope 过滤）
+        ("codex:u1", "user", "u1", "available",
+         json.dumps({"project_id": "Px"})),
+        # 坏 JSON → 回填跳过，保持 NULL
+        ("codex:project:bad:one", "project", "bad:one", "available", "{not json"),
+    ]
+    conn = sqlite3.connect(db)
+    conn.executescript(_OLD_AGENT_CATALOG_SCHEMA)
+    conn.executemany(
+        "INSERT INTO agent_catalog(agent_id, engine, engine_profile_id, name, source_scope,"
+        " source_id, discovery_status, metadata, created_at, updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [(aid, "codex", aid.split(":")[-1], aid, scope, sid, st, meta, "t", "t")
+         for aid, scope, sid, st, meta in rows],
+    )
+    conn.commit()
+    conn.close()
+
+
+async def test_old_db_project_id_backfill_idempotent():
+    """#96：旧库（无 project_id 列）升级 → ALTER + 回填；重复 open 幂等。
+
+    回填走 json.loads 而非字符串匹配：紧凑 JSON 也解出；坏 JSON / 缺键 /
+    非 project scope 保持 NULL。
+    """
+    db = _db("cat_pid_backfill")
+    _seed_old_db(db)
+    cat = AgentCatalog(db)
+    await cat.open()
+    assert await _project_id_col(cat, "codex:project:Pa:alpha") == "Pa"
+    assert await _project_id_col(cat, "codex:project:Pa:beta") == "Pa"   # 紧凑 JSON 也解出
+    assert await _project_id_col(cat, "codex:project:Pb:gamma") == "Pb"
+    assert await _project_id_col(cat, "codex:u1") is None                # 非 project scope 不回填
+    assert await _project_id_col(cat, "codex:project:bad:one") is None   # 坏 JSON 保持 NULL
+    await cat.close()
+
+    cat2 = AgentCatalog(db)
+    await cat2.open()  # 重复 open：ALTER 跳过、回填无 NULL 可填（幂等）
+    assert await _project_id_col(cat2, "codex:project:Pa:alpha") == "Pa"
+    assert await _project_id_col(cat2, "codex:project:Pa:beta") == "Pa"
+    assert await _project_id_col(cat2, "codex:project:Pb:gamma") == "Pb"
+    await cat2.close()
+
+
+async def test_upsert_writes_project_id_column():
+    """#96 写入侧：project-scope 注册/同步直接落列；重复 upsert（UPDATE 路径）保持。"""
+    db = _db("cat_pid_write")
+    cat = AgentCatalog(db)
+    await cat.open()
+    p = await cat.register_project("wp", r"D:\Projects\wp")
+    pid = p["project_id"]
+    d = {**_desc("codex:project:wp:a1", "project"), "metadata": {"project_id": pid}}
+    await cat.upsert_agent(d)
+    assert await _project_id_col(cat, "codex:project:wp:a1") == pid
+    await cat.upsert_agent({**d, "profile_version": "v2"})  # UPDATE 路径
+    assert await _project_id_col(cat, "codex:project:wp:a1") == pid
+    # 非 project scope 不落列（即使 metadata 带 project_id）
+    du = {**_desc("codex:u1", "user"), "metadata": {"project_id": pid}}
+    await cat.upsert_agent(du)
+    assert await _project_id_col(cat, "codex:u1") is None
+    await cat.close()
+
+
+async def test_demote_hits_column_multi_project_isolation():
+    """#96：demote 走 project_id 列等值命中；多项目隔离 + 格式漂移行仍命中。
+
+    a4 为手工插入的格式漂移行（metadata 紧凑 JSON——旧 LIKE 匹配不到），
+    列已填 → demote 必须命中，证明匹配不再依赖 metadata 序列化形态。
+    """
+    db = _db("cat_demote_iso")
+    cat = AgentCatalog(db)
+    await cat.open()
+    pa = await cat.register_project("pa", r"D:\Projects\pa")
+    pb = await cat.register_project("pb", r"D:\Projects\pb")
+    for pid, aid in ((pa["project_id"], "codex:project:a1"),
+                     (pa["project_id"], "codex:project:a2"),
+                     (pb["project_id"], "codex:project:a3")):
+        d = {**_desc(aid, "project"), "metadata": {"project_id": pid}}
+        await cat.upsert_agent(d)
+        await cat.transition_agent(aid, "available")
+    # 格式漂移行：紧凑 metadata + 列已填（绕过 upsert 直接落库，模拟历史形态）
+    await cat.db.execute(
+        "INSERT INTO agent_catalog(agent_id, engine, engine_profile_id, name, source_scope,"
+        " source_id, project_id, discovery_status, trust_state, metadata, created_at, updated_at)"
+        " VALUES('codex:project:a4','codex','a4','pa/a4','project','pa:a4',?,"
+        " 'available','pending',?,'t','t')",
+        (pa["project_id"], '{"project_id":"' + pa["project_id"] + '"}'),
+    )
+    await cat.db.commit()
+
+    out = await cat.demote_project_agents(pa["project_id"])
+    assert {a["agent_id"] for a in out} == {
+        "codex:project:a1", "codex:project:a2", "codex:project:a4"}  # 含格式漂移行
+    assert all(a["discovery_status"] == "stale" for a in out)
+    # 多项目隔离：另一项目的 agent 不受影响
+    assert (await cat.get_agent("codex:project:a3"))["discovery_status"] == "available"
+    await cat.close()
+
+
+async def test_demote_query_uses_project_index():
+    """#96：demote 的等值查询命中 idx_agent_catalog_project 索引（非全表扫）。"""
+    db = _db("cat_demote_idx")
+    cat = AgentCatalog(db)
+    await cat.open()
+    plan = await (await cat.db.execute(
+        "EXPLAIN QUERY PLAN SELECT agent_id FROM agent_catalog"
+        " WHERE source_scope=? AND project_id=?", ("project", "Px"))).fetchall()
+    detail = " ".join(r["detail"] for r in plan)
+    assert "idx_agent_catalog_project" in detail
     await cat.close()

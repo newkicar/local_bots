@@ -32,6 +32,10 @@ _Avoid_: Bridge, wrapper, client
 任务级工作目录（`workspace/<task_id>/`），引擎的文件读写与命令执行被约束在其中；引擎进程永不 `os.chdir`。这是纪律约定，不是 OS 级沙箱。
 _Avoid_: 目录, folder, sandbox
 
+**Project**:
+独立登记、独立信任的代码目录（projects 表，`project_id` 标识）：项目级 agent（source_scope=project）的发现域，也是信任撤销的降级单位。Project Root ≠ Task Workspace（前者是身份与发现域，后者是任务执行沙箱）。三模块分工：`app/agents/catalog.py` = 持久化（projects 表 + agent_catalog 的 project_id 列 + 撤销降级 demote_project_agents）；`app/agents/project_trust.py` = 信任生命周期（pending → trusted → revoked 状态机）+ 项目根路径校验（拒绝 UNC / `..` 穿越 / 盘符切换 / symlink 逃逸，安全边界）；`app/agents/router.py` = 路由 gate（仅 trusted 项目的项目级 agent 可路由）。
+_Avoid_: repo, repository, workspace, 目录
+
 **Queue**:
 持久化任务队列 + 溢出等待队列：并发上限 10 个 Run，超出 FIFO 排队（ADR-0003）。
 _Avoid_: Pool, scheduler, pipeline

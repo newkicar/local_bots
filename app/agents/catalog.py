@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS agent_catalog(
     description TEXT,
     source_scope TEXT NOT NULL,
     source_id TEXT NOT NULL,
+    project_id TEXT,
     source_path TEXT,
     capabilities TEXT NOT NULL DEFAULT '{}',
     invocation_mode TEXT NOT NULL DEFAULT 'direct',
@@ -145,6 +146,20 @@ def _row_to_dict(row) -> dict[str, Any]:
     return d
 
 
+def _descriptor_project_id(desc: dict[str, Any]) -> str | None:
+    """#96：project-scope agent 的 project_id——descriptor.metadata 为唯一来源。
+
+    与 _migrate_project_id 回填语义一致（metadata.project_id 是权威）；
+    非 project scope 或缺 project_id → None（列留空，demote 匹配不到，
+    与旧 LIKE 语义一致）。
+    """
+    if desc.get("source_scope") != "project":
+        return None
+    meta = desc.get("metadata") or {}
+    pid = meta.get("project_id") if isinstance(meta, dict) else None
+    return str(pid) if pid else None
+
+
 class AgentCatalog:
     """Agent Catalog 存储（挂既有 tasks.db，与 TaskManager 共享文件、各持连接）。"""
 
@@ -164,7 +179,47 @@ class AgentCatalog:
         self._db.row_factory = aiosqlite.Row
         await self._db.executescript(_CATALOG_SCHEMA)
         await self._db.commit()
+        # #96：旧库补齐 agent_catalog.project_id 列 + 索引 + 一次性回填（add-only 幂等迁移）
+        await self._migrate_project_id()
         await self.seed_builtins()
+
+    async def _migrate_project_id(self) -> None:
+        """#96：project_id 列 + 索引幂等迁移（先例 TaskManager T18：新库建表已含列，旧库 ALTER）。
+
+        索引不放进 _CATALOG_SCHEMA：executescript 阶段旧库还没有该列，
+        CREATE INDEX 会失败——列/索引/回填统一在本迁移内按序完成。
+        回填只填 NULL（天然幂等，重复 open 安全）：project-scope 行从 metadata JSON
+        解出 project_id；metadata 坏 JSON 或缺 project_id → 保持 NULL（与旧 LIKE
+        语义一致：匹配不到）。
+        """
+        async with self.db.execute("PRAGMA table_info(agent_catalog)") as cur:
+            cols = {r[1] for r in await cur.fetchall()}
+        if "project_id" not in cols:
+            await self.db.execute("ALTER TABLE agent_catalog ADD COLUMN project_id TEXT")
+            await self.db.commit()
+        await self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_catalog_project"
+            " ON agent_catalog(source_scope, project_id)"
+        )
+        await self.db.commit()
+        async with self.db.execute(
+            "SELECT agent_id, metadata FROM agent_catalog"
+            " WHERE source_scope='project' AND project_id IS NULL"
+        ) as cur:
+            rows = await cur.fetchall()
+        for r in rows:
+            try:
+                meta = json.loads(r["metadata"]) if isinstance(r["metadata"], str) else r["metadata"]
+            except (ValueError, TypeError):
+                continue
+            pid = meta.get("project_id") if isinstance(meta, dict) else None
+            if pid:
+                await self.db.execute(
+                    "UPDATE agent_catalog SET project_id=? WHERE agent_id=?",
+                    (str(pid), r["agent_id"]),
+                )
+        if rows:
+            await self.db.commit()
 
     @property
     def db(self) -> aiosqlite.Connection:
@@ -197,6 +252,7 @@ class AgentCatalog:
         agent_id = desc["agent_id"]
         capabilities = json.dumps(desc.get("capabilities") or {}, ensure_ascii=False)
         metadata = json.dumps(desc.get("metadata") or {}, ensure_ascii=False)
+        project_id = _descriptor_project_id(desc)  # #96：project scope 直接落列
         async with self.db.execute(
             "SELECT discovery_status FROM agent_catalog WHERE agent_id=?", (agent_id,)
         ) as cur:
@@ -206,13 +262,13 @@ class AgentCatalog:
             trust = "trusted" if desc.get("source_scope") == "builtin" else "pending"
             await self.db.execute(
                 """INSERT INTO agent_catalog(agent_id, engine, engine_profile_id, name,
-                   description, source_scope, source_id, source_path, capabilities,
+                   description, source_scope, source_id, project_id, source_path, capabilities,
                    invocation_mode, profile_version, profile_hash, discovery_status,
                    trust_state, metadata, created_at, updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (agent_id, desc["engine"], desc["engine_profile_id"], desc["name"],
                  desc.get("description"), desc.get("source_scope", "user"),
-                 desc.get("source_id", ""), desc.get("source_path"), capabilities,
+                 desc.get("source_id", ""), project_id, desc.get("source_path"), capabilities,
                  desc.get("invocation_mode", "direct"), desc.get("profile_version"),
                  desc.get("profile_hash"), status, trust, metadata, now, now),
             )
@@ -235,11 +291,11 @@ class AgentCatalog:
                 """UPDATE agent_catalog SET engine=?, engine_profile_id=?, name=?,
                    description=?, source_path=?, capabilities=?, invocation_mode=?,
                    profile_version=?, profile_hash=?, discovery_status=?, metadata=?,
-                   updated_at=? WHERE agent_id=?""",
+                   project_id=?, updated_at=? WHERE agent_id=?""",
                 (desc["engine"], desc["engine_profile_id"], desc["name"],
                  desc.get("description"), desc.get("source_path"), capabilities,
                  desc.get("invocation_mode", "direct"), desc.get("profile_version"),
-                 desc.get("profile_hash"), status, metadata, now, agent_id),
+                 desc.get("profile_hash"), status, metadata, project_id, now, agent_id),
             )
         await self.db.commit()
         return await self.get_agent(agent_id)
@@ -428,11 +484,12 @@ class AgentCatalog:
         """项目信任被撤销：该项目 project-scope agent 降状态，历史行保留（§4）。
 
         available/pending_review/disabled → stale；discovered → unavailable；
-        unavailable/rejected 原样保留。按 metadata 中的 project_id 精确匹配。
+        unavailable/rejected 原样保留。按 project_id 列索引等值匹配（#96：
+        取代对序列化 metadata JSON 的 LIKE 字符串匹配——脆弱且不可索引）。
         """
         rows = await (await self.db.execute(
-            "SELECT agent_id FROM agent_catalog WHERE source_scope=? AND metadata LIKE ?",
-            ("project", f'%"project_id": "{project_id}"%'),
+            "SELECT agent_id FROM agent_catalog WHERE source_scope=? AND project_id=?",
+            ("project", project_id),
         )).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
