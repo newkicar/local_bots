@@ -320,7 +320,7 @@ def test_hitl_structured_actions_in_pending_op():
         _wait_status(c, tid, ("waiting-approval",))
         approvals = c.get("/api/approvals", headers=_headers()).json()
         row = next(a for a in approvals if a["run_id"] == rid)
-        assert row["pending_op"]["pending_op"]["actions"] == [
+        assert row["pending_op"]["actions"] == [  # #84：扁平列，pending_op 即真实操作
             {"tool": "execute", "arg": "git status"},
             {"tool": "write_file", "arg": r"C:\x.txt"},
         ], "脏条目（无 name / name 非 str）被跳过，arg 取 file_path"
@@ -344,7 +344,7 @@ def test_hitl_string_interrupt_yields_no_actions():
         _wait_status(c, tid, ("waiting-approval",))
         approvals = c.get("/api/approvals", headers=_headers()).json()
         row = next(a for a in approvals if a["run_id"] == rid)
-        assert row["pending_op"]["pending_op"]["actions"] == []
+        assert row["pending_op"]["actions"] == []  # #84：扁平列，pending_op 即真实操作
 
 
 # ---------- 票 14 两阶段备注注入：单元直驱（adapter.execute + 假工厂 + pending 接缝），不走 HTTP ----------

@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS runs(
     error TEXT,
     side_effects TEXT NOT NULL DEFAULT '[]',
     pending_op TEXT,
+    approved_paths TEXT,
     wait_reason TEXT,
     wait_requested_at TEXT,
     decision TEXT,
@@ -160,6 +161,16 @@ class TaskManager:
         if "cli_version" not in cols:
             await self.db.execute("ALTER TABLE tasks ADD COLUMN cli_version TEXT")
             await self.db.commit()
+        # #84：旧库补齐 runs.approved_paths 列（add-only 幂等迁移；新库建表已含）
+        async with self.db.execute("PRAGMA table_info(runs)") as cur:
+            run_cols = {r[1] for r in await cur.fetchall()}
+        if "approved_paths" not in run_cols:
+            await self.db.execute("ALTER TABLE runs ADD COLUMN approved_paths TEXT")
+            await self.db.commit()
+        # #84：一次性回填——历史 pending_op 信封拆两扁平列（幂等）。
+        # 时序纪律：回填必须先于读侧切换生效；open() 是唯一 init 入口
+        #（main.py lifespan 最先调用），返回前完成，读侧拿到的必是扁平形态。
+        await self._backfill_pending_op_columns()
 
     async def _migrate_agent_columns(self, cols: set[str]) -> None:
         """幂等补齐 6 个 agent 列（旧库升级安全；新库建表已含）。"""
@@ -167,6 +178,50 @@ class TaskManager:
             if col not in cols:
                 await self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
                 await self.db.commit()
+
+    async def _backfill_pending_op_columns(self) -> None:
+        """#84 一次性回填：历史 pending_op 信封拆两扁平列（幂等；#75 shim 先例）。
+
+        旧形态 pending_op 列存信封 {"pending_op": {...}, "approved_paths": [...]}；
+        新形态 pending_op 存真实操作、approved_paths 独立存已批准路径列表。
+        幂等守卫：只处理 approved_paths IS NULL 且 pending_op IS NOT NULL 的行，
+        重复 open 零副作用；已扁平形态（无信封键）只补 approved_paths='[]'，
+        pending_op 不动。坏 JSON / 信封内层形态异常 → fail-soft 跳过不报错
+        （回填是迁移辅助，不是正确性来源）。
+        """
+        async with self.db.execute(
+            "SELECT run_id, pending_op FROM runs "
+            "WHERE approved_paths IS NULL AND pending_op IS NOT NULL"
+        ) as cur:
+            rows = await cur.fetchall()
+        for run_id, raw in rows:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue  # fail-soft：坏 JSON 原样保留
+            if not isinstance(data, dict):
+                continue
+            if "pending_op" in data or "approved_paths" in data:
+                inner = data.get("pending_op")
+                paths = data.get("approved_paths")
+                if inner is not None and not isinstance(inner, dict):
+                    continue  # fail-soft：信封内层非操作 dict，不动
+                if not isinstance(paths, list):
+                    paths = []
+                await self.db.execute(
+                    "UPDATE runs SET pending_op=?, approved_paths=? "
+                    "WHERE run_id=? AND approved_paths IS NULL",
+                    (json.dumps(inner, ensure_ascii=False) if inner is not None else None,
+                     json.dumps(paths, ensure_ascii=False), run_id),
+                )
+            else:
+                # 已扁平：pending_op 即真实操作（无信封可拆），只补 approved_paths
+                await self.db.execute(
+                    "UPDATE runs SET approved_paths='[]' "
+                    "WHERE run_id=? AND approved_paths IS NULL",
+                    (run_id,),
+                )
+        await self.db.commit()
 
     @property
     def db(self) -> aiosqlite.Connection:
@@ -282,7 +337,7 @@ class TaskManager:
     async def get_run(self, run_id: str) -> dict[str, Any] | None:
         async with self.db.execute(
             "SELECT run_id, task_id, attempt, state, origin, queue_position, started_at, finished_at, "
-            "result, error, side_effects, pending_op, wait_reason, wait_requested_at, decision, created_at "
+            "result, error, side_effects, pending_op, approved_paths, wait_reason, wait_requested_at, decision, created_at "
             "FROM runs WHERE run_id=?",
             (run_id,),
         ) as cur:
@@ -292,16 +347,17 @@ class TaskManager:
     @staticmethod
     def _run_row(row: tuple) -> dict[str, Any]:
         cols = ("run_id", "task_id", "attempt", "state", "origin", "queue_position", "started_at", "finished_at",
-                "result", "error", "side_effects", "pending_op", "wait_reason", "wait_requested_at", "decision", "created_at")
+                "result", "error", "side_effects", "pending_op", "approved_paths", "wait_reason", "wait_requested_at", "decision", "created_at")
         d = dict(zip(cols, row))
         d["side_effects"] = json.loads(d["side_effects"] or "[]")
         d["pending_op"] = json.loads(d["pending_op"]) if d["pending_op"] else None
+        d["approved_paths"] = json.loads(d["approved_paths"] or "[]")
         return d
 
     async def get_runs(self, task_id: str) -> list[dict[str, Any]]:
         async with self.db.execute(
             "SELECT run_id, task_id, attempt, state, origin, queue_position, started_at, finished_at, "
-            "result, error, side_effects, pending_op, wait_reason, wait_requested_at, decision, created_at "
+            "result, error, side_effects, pending_op, approved_paths, wait_reason, wait_requested_at, decision, created_at "
             "FROM runs WHERE task_id=? ORDER BY attempt",
             (task_id,),
         ) as cur:
@@ -464,12 +520,15 @@ class TaskManager:
     # ---------- 审批挂起/恢复 ----------
     async def suspend_run(self, run_id: str, *, wait_reason: str, pending_op: dict[str, Any] | None,
                            approved_paths: list[str]) -> None:
+        # #84：扁平两列各写各的——pending_op 存真实操作（无操作落 NULL），
+        # approved_paths 独立存 JSON 数组（信封结构已拆除，历史行由 open() 回填）
         ts = self._clock()
         await self.db.execute(
             "UPDATE runs SET state='waiting-approval', wait_reason=?, wait_requested_at=?, pending_op=?, "
-            "decision='pending', origin=COALESCE(origin,'submitted') WHERE run_id=?",
-            (wait_reason, ts, json.dumps({"pending_op": pending_op, "approved_paths": approved_paths},
-                                          ensure_ascii=False), run_id),
+            "approved_paths=?, decision='pending', origin=COALESCE(origin,'submitted') WHERE run_id=?",
+            (wait_reason, ts,
+             json.dumps(pending_op, ensure_ascii=False) if pending_op is not None else None,
+             json.dumps(list(approved_paths or []), ensure_ascii=False), run_id),
         )
         await self.db.commit()
         await self._notify_event({"type": "run_state", "run_id": run_id, "to": "waiting-approval",
@@ -478,10 +537,10 @@ class TaskManager:
     async def resume_wait_for_approved_path(self, run_id: str, paths: list[str]) -> None:
         run = await self.get_run(run_id)
         assert run is not None
-        info = run["pending_op"] or {}
-        info["approved_paths"] = sorted(set(info.get("approved_paths", [])) | set(paths))
-        await self.db.execute("UPDATE runs SET pending_op=? WHERE run_id=?",
-                               (json.dumps(info, ensure_ascii=False), run_id))
+        # #84：approved_paths 独立列（_run_row 已解为 list），合并去重排序写回
+        merged = sorted(set(run["approved_paths"]) | set(paths))
+        await self.db.execute("UPDATE runs SET approved_paths=? WHERE run_id=?",
+                               (json.dumps(merged, ensure_ascii=False), run_id))
         await self.db.commit()
 
     # ---------- 票 03：审批查询与决策 ----------
@@ -489,7 +548,7 @@ class TaskManager:
         """全部 waiting-approval Run（审批门禁清扫/待审列表）。"""
         async with self.db.execute(
             "SELECT run_id, task_id, attempt, state, origin, queue_position, started_at, finished_at, "
-            "result, error, side_effects, pending_op, wait_reason, wait_requested_at, decision, created_at "
+            "result, error, side_effects, pending_op, approved_paths, wait_reason, wait_requested_at, decision, created_at "
             "FROM runs WHERE state='waiting-approval' ORDER BY wait_requested_at, created_at"
         ) as cur:
             rows = await cur.fetchall()
@@ -527,8 +586,8 @@ class ResultApplier:
       run 未动而 task 被误迁/通知重发）；
     - `apply_rejected` 例外：run 迁移失败上抛 InvalidTransition（审批流映 409），
       返回值表示 task 迁移是否落地；
-    - 挂起处置复用 `TaskManager.suspend_run`（无条件写；pending_op 信封结构
-      压平归 #84，本类不触碰）。
+    - 挂起处置复用 `TaskManager.suspend_run`（无条件写；pending_op/approved_paths
+      已是扁平两列，#84）。
     """
 
     def __init__(self, tm: TaskManager, *, clock: Callable[[], str] | None = None) -> None:
@@ -604,7 +663,7 @@ class ResultApplier:
                               approved_paths: list[str]) -> bool:
         """Run 挂起（waiting-approval）+ task → waiting-approval + approval_requested 通知。
 
-        suspend_run 无条件写（信封结构归 #84）；通知仅在 task 迁移落地时发出
+        suspend_run 无条件写（扁平两列，#84）；通知仅在 task 迁移落地时发出
         （reconcile 既有语义，防 task 已 waiting-approval 时通知重发）。
         """
         await self._tm.suspend_run(

@@ -246,7 +246,8 @@ class ClineAdapter(EngineAdapter):
         writes_authorized 或已批准挂起操作 → true（放开工具自动批准）。"""
         if task.get("writes_authorized"):
             return "true"
-        if run.get("decision") == "approved" and run.get("pending_op"):
+        # #84：同 codex _sandbox 扁平真值门（有任一字段即真）
+        if run.get("decision") == "approved" and (run.get("pending_op") or run.get("approved_paths")):
             return "true"
         return "false"
 

@@ -383,7 +383,9 @@ class CodexAdapter(EngineAdapter):
     def _sandbox(task: dict[str, Any], run: dict[str, Any]) -> str:
         if task.get("writes_authorized"):
             return "workspace-write"
-        if run.get("decision") == "approved" and run.get("pending_op"):
+        # #84：扁平列真值门——已批准且有待恢复操作/已批准路径任一即放开写
+        #（信封形态下信封 dict 恒真；压平后保持「有任一字段即真」语义）
+        if run.get("decision") == "approved" and (run.get("pending_op") or run.get("approved_paths")):
             return "workspace-write"
         return "read-only"
 

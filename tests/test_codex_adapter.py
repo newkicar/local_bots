@@ -173,7 +173,7 @@ def test_codex_blacklist_coarse_gate_waiting_approval():
         run = cur["runs"][0]
         assert run["state"] == "waiting-approval"
         assert run["wait_reason"] == "blacklist"
-        assert run["pending_op"]["pending_op"]["kind"] == "task_workspace"
+        assert run["pending_op"]["kind"] == "task_workspace"  # #84：扁平列，pending_op 即真实操作
         assert spawn.calls == []  # 引擎从未启动
         kinds = [n["kind"] for n in c.get("/api/notifications",
                                            params={"task_id": tid},
