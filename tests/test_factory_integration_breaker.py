@@ -24,6 +24,7 @@ from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.fakes import FakeEngine
 from tests.test_factory_merge_controller import (
     CI_APP_ID,
@@ -99,7 +100,7 @@ def _scheduler(store, gh, tm):
     gw = GitHubGateway(runner=gh)
     git = FakeGit()
     wtm = WorktreeManager(store, git)
-    return FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+    return FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
 
 
 async def _merged_to_verifying(store, gh, gh_no, red=None, pr_number=PR_NUM):
@@ -483,8 +484,7 @@ def _scheduler_mc(store, gh, tm, mc):
     gw = GitHubGateway(runner=gh)
     git = FakeGit()
     wtm = WorktreeManager(store, git)
-    return FactoryScheduler(
-        store, gw, wtm, tm, git_runner=git, merge_controller=mc)
+    return FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm), merge_controller=mc)
 
 
 class TestSchedulerLiveTrigger:

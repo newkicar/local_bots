@@ -36,6 +36,7 @@ from app.agents.catalog import (
     ensure_captain_identity,
     ensure_planner_identity,
     ensure_reviewer_identity,
+    ensure_triage_identity,
     resolve_factory_engine,
 )
 from app.agents.discovery import DiscoveryProvider
@@ -394,7 +395,7 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     scheduler = FactoryScheduler(
         factory_store, gateway, wt, tm, git_runner=git,
         dependency_check=dep_gate.unresolved, merge_controller=mc,
-        reporter=reporter,
+        reporter=reporter, submission=submission,
         rolling_limit=settings.ld_factory_rolling_limit)
     # 票 16：解除 BLOCKED + 重新派发（人工决策通道，human_transition 留审计）
     unblock = UnblockService(factory_store, scheduler)
@@ -409,7 +410,9 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     # 引擎跟随 LD_FACTORY_ENGINE；注入失败不影响主链——分诊缺失按低置信）
     # #99：引擎解析单点化——resolve_factory_engine 同一结果供分诊与启动 warning
     factory_engine = resolve_factory_engine(None)
-    triage = EngineTriage(tm, engine=factory_engine)
+    # #87：任务创建经提交接缝（triage 身份显式、只读；#99 对位——接缝异常在
+    # EngineTriage 内折入 TriageUnavailable，recovery 审计分流不变）
+    triage = EngineTriage(tm, submission=submission, engine=factory_engine)
     # #99：启动可见性——工厂引擎未注册进本进程装配引擎集（resolved_engines 由
     # 同一 EngineRegistry 实例 assemble 而来，#82 单实例形态，不重复探测）→
     # ai-first 分诊任务无法在该引擎运行，将降级人兜底；warning 留痕（运行期
@@ -439,7 +442,8 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
     intake = IntakeService(
         store=factory_store, gateway=gateway,
-        task_manager=tm, dispatcher=dispatcher)
+        task_manager=tm, dispatcher=dispatcher,
+        submission=submission)
     # #68：网页端仓库接入与跟进开关（注册/克隆/停止处置/恢复；审计落事件流水）
     repo_config = RepoConfigService(
         factory_store, gateway=gateway,
@@ -573,11 +577,12 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
             await ensure_captain_identity(catalog)
             await ensure_reviewer_identity(catalog)
             await ensure_planner_identity(catalog)
+            await ensure_triage_identity(catalog)
             await ensure_coordinator_identity(catalog)
             await ensure_tester_identities(catalog)
         except Exception:
             logger.exception(
-                "工厂调度器：captain/reviewer/planner/coordinator/tester "
+                "工厂调度器：captain/reviewer/planner/triage/coordinator/tester "
                 "身份登记失败（工厂派发保持 fail-closed）")
         # #70：测试战役重启核对（pending 重新泵送 / running 对账 / 幂等重收尾）
         asyncio.create_task(testing.recover_on_startup())

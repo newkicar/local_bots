@@ -205,15 +205,19 @@ async def test_86_04_探针抛错视同未挂载() -> None:
         await tm.close()
 
 
-async def test_86_05_缺省探针未登记引擎拒绝建任务() -> None:
-    # 缺省探针 = registry 安装探测（未注入缝）：未登记引擎 → KeyError → False。
+async def test_86_05_缺省探针未登记引擎拒绝建任务(real_default_engine_probe) -> None:
+    # 缺省探针 = registry 安装探测（未登记引擎 → KeyError → False）。
     # 确定性路径：不依赖本机 CLI 安装态。
+    # #87：探针政策单点化于接缝后，conftest 恒 True patch 只覆盖「未注入」
+    # 缺省路径的测试环境基线；本用例显式注入真实 registry 探针（与缺省
+    # 同一函数），政策断言不受环境基线影响。
     settings = _settings("86_05_")
     fake = FakeRouter(_CAPTAIN_DECISION, _CAPTAIN_ROW)
     tm = _CountingTM(settings.tasks_db_path)
     await tm.open()
     try:
-        svc = SubmissionService(tm, fake, settings)  # 不注入 → 缺省 registry 探针
+        svc = SubmissionService(tm, fake, settings,
+                                engine_probe=real_default_engine_probe(settings))
         with pytest.raises(EngineNotMountedError):
             await svc.submit_for_issue(
                 issue_id="I-5", instruction="x", workspace=r"Z:\wt",

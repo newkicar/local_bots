@@ -26,13 +26,13 @@ from fastapi.testclient import TestClient
 
 from app.agents.catalog import PLANNER_AGENT_ID
 from app.factory.github import GhResult, GitHubGateway
-from app.factory.intake import IntakeService, parse_plan
-from app.factory.scheduler import planner_instruction
+from app.factory.intake import IntakeService, parse_plan, planner_instruction
 from app.factory.store import FactoryStore
 from app.main import create_app
 from app.secretary import Secretary
 from app.settings import Settings
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.fakes import FakeEngine
 from tests.test_factory_scheduler import FakeGh
 from tests.test_factory_wiring import _git, _settings
@@ -160,7 +160,8 @@ async def _seed_project(settings: Settings) -> None:
 def _mk_intake(settings: Settings, tm: TaskManager, store: FactoryStore,
                gh: IssueGh, stub: StubDispatcher) -> IntakeService:
     return IntakeService(store=store, gateway=GitHubGateway(gh),
-                         task_manager=tm, dispatcher=stub)
+                         task_manager=tm, dispatcher=stub,
+                         submission=make_submission(tm))
 
 
 @asynccontextmanager

@@ -14,6 +14,12 @@ router=None 降级路径（B1 修订 2，恢复旧 secretary 契约）：仅允�
 缺省 True（captain/重试形态；reviewer/planner 显式传 False/agent_id）。
 fail-closed engine-mounted 检查（scheduler 现行政策）移入本接缝：探针未命中
 或抛错 → EngineNotMountedError，绝不建任务，外部调用方不可绕过。
+
+#87 单一来源收编：scheduler 的重复探针层（_default_engine_probe/_engine_mounted）
+已删除，工厂调用方（scheduler/intake/triage）一律经本接缝提交；派发前的
+「引擎是否挂载」只读查询经 engine_mounted() 暴露（与接缝内部同一探针政策，
+不新增第二来源）。submit_for_issue 的 workspace 放宽为 str | None（triage
+无项目上下文时沿用 _submit_routed 既有缺省 workspace 分配，语义不变）。
 """
 from __future__ import annotations
 
@@ -102,6 +108,15 @@ class SubmissionService:
         except Exception:  # noqa: BLE001 — 探测抛错 fail-closed（宁拒不建，不可派发不存在的引擎）
             return False
 
+    def engine_mounted(self, eng: str) -> bool:
+        """#87 只读查询：引擎是否挂载（公开缝，供调度器认领前预检复用）。
+
+        与 submit_for_issue 内部 fail-closed 检查同一探针、同一政策——
+        认领前预检只是把拒绝提前到认领/worktree 之前（issue 滞留原状态），
+        不引入第二探针来源。
+        """
+        return self._engine_mounted(eng)
+
     async def submit(
         self,
         instruction: str,
@@ -146,7 +161,7 @@ class SubmissionService:
         *,
         issue_id: str,
         instruction: str,
-        workspace: str,
+        workspace: str | None,
         sandbox_root: str | None = None,
         parent_task_id: str | None = None,
         engine: str | None = None,
@@ -157,7 +172,8 @@ class SubmissionService:
 
         - 身份缺省取工厂身份配置：engine=resolve_factory_engine(engine)、
           agent_id=<engine>:captain；writes_authorized 缺省 True（captain/重试
-          形态）——reviewer/planner 调用时显式传 agent_id 与 writes_authorized=False；
+          形态）——reviewer/planner/triage 调用时显式传 agent_id 与
+          writes_authorized=False；
         - fail-closed 政策（不可绕过）：引擎探针未命中/抛错 → EngineNotMountedError，
           绝不创建任务；调用方按类型记账（如 dispatch_refused）；
         - 复用既有 submit 序列：router.resolve（引擎交叉校验钉死工厂引擎）→
@@ -165,6 +181,10 @@ class SubmissionService:
 
         router 未接线时工厂入口不可用（快照与 decision 回填是本入口的存在意义），
         抛 TaskSubmissionError；RoutingError 原样透传由调用方记账。
+
+        #87：workspace 放宽为 str | None——triage 无项目上下文（项目行缺失）时
+        沿用 _submit_routed 既有缺省分配（ld_workspace_dir/<task_id>），与
+        submit() 的 None 语义一致；#86 既有调用方全部传实际路径，行为不变。
         """
         if self._router is None:
             raise TaskSubmissionError(

@@ -21,8 +21,8 @@ from typing import Any
 from app.agents.catalog import planner_agent_id, resolve_factory_engine
 from app.dispatcher import Dispatcher
 from app.factory.github import GhError, GitHubGateway, redact_secrets
-from app.factory.scheduler import planner_instruction
 from app.factory.store import FactoryStore
+from app.submission import SubmissionService
 from app.task_manager import TASK_TERMINAL_STATES, InvalidTransition, TaskManager
 
 logger = logging.getLogger(__name__)
@@ -129,16 +129,65 @@ def _validate_plan(raw: dict[str, Any]) -> dict[str, Any] | None:
     return plan
 
 
+def planner_instruction(*, repo_id: str, request_id: str,
+                        description: str, clone_path: str,
+                        existing_issues: list[dict] | None = None) -> str:
+    """T20 Planner 只读规划任务工作单（Matt Pocock skills 按复杂度分流）。
+
+    产出契约：回复末尾一个 JSON 对象（schema 见下），由 IntakeService.parse_plan
+    校验；schema 不合 → 请求转 plan_failed（fail-closed）。
+
+    T23：planner 在只读沙箱运行，无法调用 gh 或任何网络命令；
+    existing_issues 非 None 时在工作单末尾追加预取 open issues 快照（intake 时刻取值）；
+    为 None 时不追加（向后兼容既有测试）。
+
+    #87：自 scheduler.py 迁入本模块（唯一使用方归位；scheduler 不再持有
+    planner 指令构造——工厂指令构造各归其主）。
+    """
+    lines = [
+        f"规划 {repo_id} 的 intake 请求 {request_id}（软件工厂 Planner 工作单）：",
+        (f"1. 在 {clone_path} 中只读沙箱里分析需求（无法调用 gh 或任何网络命令；已有 issue 以本工作单末尾的预取快照为准，勿自行查询）："
+         "不写文件、不改代码、不 push、不创建 issue / PR。"),
+        f"2. 需求描述：{description}",
+        ("3. 按任务复杂度选用 skills：简单 bug 修复 → 直接产出单 issue 方案；"
+         "复杂功能 → to-spec / to-tickets（推荐粒度拆分）；拿不准 → ask-matt；"
+         "需要原型验证 → prototype。只记录实际调用的 skill。"),
+        ("4. 回复末尾给出一个 JSON 对象（整段合法 JSON，不要包裹在代码块外再写说明）："),
+        ("{\"issues\":[{\"title\": \"...（唯一、≤120字）\",\n"
+         "  \"body\": \"...（非空）\",\n"
+         "  \"depends_on\": [ \"issue 标题\" 或正整数 gh 号 ]}],\n"
+         " \"plan_summary\": \"...\",\n"
+         " \"skills_used\": [\"实际调用的 skill 名\"]},"),
+        ("   规则：issues 1..12 条；title 在批次内唯一；body 非空；"
+         "depends_on 可省略（无依赖），字符串必须是本批内其它 issue 的 title，"
+         "整数必须是仓库已存在的 gh issue 号；skills_used 可省略。"),
+    ]
+    if existing_issues is not None:
+        lines.append(
+            f"## 预取 open issues 快照（{repo_id}，intake 时刻取值；"
+            "引用已有 issue 时 depends_on 直接写下列 gh 号，勿自行查询）：")
+        if existing_issues:
+            for it in existing_issues:
+                lines.append(f"#{it.get('number')} {it.get('title')}")
+        else:
+            lines.append("（当前无 open issues）")
+    return "\n".join(lines)
+
+
 class IntakeService:
     """T20：intake 请求 → planner 任务 → 批量建 issue（统一入口服务）。"""
 
     def __init__(self, *, store: FactoryStore, gateway: GitHubGateway,
                  task_manager: TaskManager, dispatcher: Dispatcher,
+                 submission: SubmissionService,
                  engine: str | None = None) -> None:
         self._store = store
         self._gateway = gateway
         self._tm = task_manager
         self._dispatcher = dispatcher
+        # #87：任务创建唯一走提交接缝（planner 身份显式、只读不授权写；
+        # 快照/decision 回填补齐迁移前缺失的可审计性）
+        self._submission = submission
         # #50：planner 引擎跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）
         self._engine = resolve_factory_engine(engine)
         self._lock = asyncio.Lock()       # submit 挂接段串行
@@ -214,17 +263,23 @@ class IntakeService:
         （并发时取消孤儿任务），返回锁后刷新 row。"""
         async with self._lock:
             if row["planner_task_id"] is None:
-                task = await self._tm.create_task(
+                # #87：经提交接缝创建（planner 身份显式、只读；issue_id 无工厂
+                # 台账对应——intake 请求尚未产生 issue，以 request_id 作关联
+                # 标签，仅用于接缝错误文案）。引擎未挂载 → EngineNotMountedError
+                # 上抛（#86 接缝政策：planner 入口同样 fail-closed，迁移前无
+                # 此检查——PR 对照表披露）。
+                task, _task_engine = await self._submission.submit_for_issue(
+                    issue_id=row["request_id"],
                     instruction=planner_instruction(
                         repo_id=repo_id, request_id=row["request_id"],
                         description=desc,
                         clone_path=proj["local_clone_path"],
                         existing_issues=open_issues),
-                    engine=self._engine,
                     workspace=proj["local_clone_path"],
                     sandbox_root=proj["local_clone_path"],
                     writes_authorized=False,
                     agent_id=planner_agent_id(self._engine),
+                    engine=self._engine,
                 )
                 tid = task["task_id"]
                 if not await self._store.attach_planner(row["request_id"], tid):

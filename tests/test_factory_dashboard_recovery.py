@@ -37,6 +37,7 @@ from app.factory.store import FactoryStore
 from app.factory.unblock import UnblockService
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.test_factory_dashboard import FakeGate, FakeTaskManager
 from tests.test_factory_recovery_verify import (
     REPO,
@@ -127,8 +128,7 @@ async def env38():
     gateway = GitHubGateway(runner=fake_gh)
     fake_git = FakeGit()
     worktrees = WorktreeManager(instance, fake_git)
-    scheduler = FactoryScheduler(
-        instance, gateway, worktrees, tasks, git_runner=fake_git)
+    scheduler = FactoryScheduler(instance, gateway, worktrees, tasks, git_runner=fake_git, submission=make_submission(tasks))
     unblock = UnblockService(instance, scheduler)
     probe = FakeGatewayProbe()
     verify_gateway = FakeGateway37()

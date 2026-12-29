@@ -9,9 +9,11 @@ WAITING_HUMAN（人兜底）。
 无 PR/合并/推送能力面），结论只落入恢复编排器既有处置路由；CI/身份门禁、
 沙箱、基线保护不因分诊结论改变。
 
-任务管道：TaskManager.create_task → Dispatcher → 引擎适配器（与开发任务
-同一运行时，不造新派发路径）；有界等待（超时按设施不可用 TriageUnavailable，
-#99），结果 JSON 严格校验（缺字段/类型错/置信度越界 → None = 低置信）。
+任务管道：提交接缝 submit_for_issue（#87：工厂侧 create_task 绕过点退役；
+triage 身份 <engine>:triage 启动播种，快照/decision 回填）→ Dispatcher →
+引擎适配器（与开发任务同一运行时，不造新派发路径）；有界等待（超时按设施
+不可用 TriageUnavailable，#99），结果 JSON 严格校验（缺字段/类型错/置信度
+越界 → None = 低置信）。
 """
 from __future__ import annotations
 
@@ -22,7 +24,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from app.agents.catalog import resolve_factory_engine
+from app.agents.catalog import resolve_factory_engine, triage_agent_id
+from app.submission import SubmissionService
 
 logger = logging.getLogger(__name__)
 
@@ -148,16 +151,21 @@ def parse_verdict(result: str | None) -> TriageVerdict | None:
 class EngineTriage:
     """引擎分诊客户端：一次性只读任务 + 有界等待 + 严格解析。
 
-    注入 TaskManager（与工厂开发任务同一运行面）；engine 缺省跟随
-    LD_FACTORY_ENGINE（与调度器同源解析）。任务创建失败 / 任务非成功
-    终态 / 超时 → TriageUnavailable（#99：调用方审计标记 triage-unavailable）；
+    注入提交接缝 SubmissionService（#87：任务创建唯一走 submit_for_issue，
+    triage 身份显式、只读不授权写）与 TaskManager（终态轮询/结果读取，与
+    工厂开发任务同一运行面）；engine 缺省跟随 LD_FACTORY_ENGINE（与调度器
+    同源解析）。任务创建失败（含引擎未挂载 EngineNotMountedError / 路由
+    失败 RoutingError——对位 #99 全部折入 task-create-failed）/ 任务非成功
+    终态 / 超时 → TriageUnavailable（调用方审计标记 triage-unavailable）；
     其余异常 / 解析失败 → None（低置信，调用方升级人工——fail-closed）。
     """
 
-    def __init__(self, task_manager: Any, *, engine: str | None = None,
+    def __init__(self, task_manager: Any, *, submission: SubmissionService,
+                 engine: str | None = None,
                  timeout_s: float = DEFAULT_TRIAGE_TIMEOUT_S,
                  poll_s: float = DEFAULT_TRIAGE_POLL_S) -> None:
         self._tm = task_manager
+        self._submission = submission
         self._engine = resolve_factory_engine(engine)
         self._timeout_s = max(1.0, float(timeout_s))
         self._poll_s = max(0.05, float(poll_s))
@@ -196,12 +204,25 @@ class EngineTriage:
             entry_kind=entry_kind, cause=cause, error_text=error_text,
             context=context)
         try:
-            task = await self._tm.create_task(
-                instruction=instruction, engine=self._engine,
-                workspace=workspace, writes_authorized=False)
+            # #87：经提交接缝创建（triage 身份显式、只读不授权写——语义与
+            # 迁移前一致；快照/decision 回填补齐迁移前缺失的可审计性）。
+            # issue_id 无工厂台账对应（分诊发生在恢复决策点），以
+            # triage:<repo>#<gh> 作关联标签——仅用于接缝错误文案。
+            # workspace 可能为 None（项目行缺失）——接缝按缺省 workspace
+            # 分配兜底（只读分析不依赖克隆存在）。
+            task, _task_engine = await self._submission.submit_for_issue(
+                issue_id=f"triage:{repo_id}:#{gh_issue_number}",
+                instruction=instruction,
+                workspace=workspace,
+                engine=self._engine,
+                agent_id=triage_agent_id(self._engine),
+                writes_authorized=False)
         except Exception as exc:
             # #99：引擎任务创建失败 = 分诊设施不可用（显式区别于解析失败低置信；
-            # 消息只含异常摘要，脱敏在调用方审计边界执行）
+            # 消息只含异常摘要，脱敏在调用方审计边界执行）。#87 对位：接缝的
+            # EngineNotMountedError / RoutingError / TaskSubmissionError 同属
+            # 「任务建不出来」，一律折入本异常——recovery 只捕获
+            # TriageUnavailable，任何接缝异常不得裸穿破坏审计分流。
             raise TriageUnavailable(f"task-create-failed: {exc}") from exc
         task_id = task["task_id"]
         status = await self._await_terminal(task_id)

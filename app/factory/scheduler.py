@@ -32,7 +32,6 @@ from typing import Any
 from app.adapters.registry import (
     DEFAULT_ENGINE_SPECS,
     EngineContext,
-    EngineRegistry,
 )
 
 # #86 身份归一：builtin 身份描述符 / ensure_* 播种 / 工厂引擎解析归入
@@ -73,11 +72,13 @@ from app.factory.worktrees import (
     WorktreeManager,
 )
 from app.settings import get_settings
+from app.submission import SubmissionService
 from app.task_manager import InvalidTransition, TaskManager, _now
 
 logger = logging.getLogger(__name__)
 
-# ---------- #50 引擎装配缝（探测/能力读取；#86 身份泛化已归 app/agents/catalog.py） ----------
+# ---------- #50 引擎装配缝（能力读取；#86 身份泛化已归 app/agents/catalog.py；
+# ---------- #87 探针层已收编 app/submission.py——本模块不再持有探测政策） ----------
 
 
 def _factory_engine_context() -> EngineContext:
@@ -91,24 +92,6 @@ def _factory_engine_context() -> EngineContext:
         )
     except Exception:  # noqa: BLE001 — settings 不可读回落缺省上下文（fail-safe，绝不抛错）
         return EngineContext()
-
-
-def _default_engine_probe() -> Callable[[str], bool]:
-    """#50 派发前置检查缺省探测：registry 安装探测（挂载 = 已安装且有适配器构造器）。
-
-    单调度器实例共享一个 EngineRegistry（探测结果单启动周期缓存）；
-    未登记引擎名 / 探测抛错 → 视同未挂载（fail-closed，绝不向上抛）。
-    """
-    registry = EngineRegistry(DEFAULT_ENGINE_SPECS)
-    ctx = _factory_engine_context()
-
-    def probe(engine: str) -> bool:
-        try:
-            return registry.probe(_norm_engine(engine), ctx)
-        except Exception:  # noqa: BLE001 — KeyError（未登记）等 → 视同未挂载（fail-closed）
-            return False
-
-    return probe
 
 
 def _default_engine_capabilities() -> Callable[[str], dict[str, Any]]:
@@ -232,48 +215,6 @@ def review_instruction(*, repo_id: str, gh_issue_number: int, pr_number: int,
     ])
 
 
-def planner_instruction(*, repo_id: str, request_id: str,
-                        description: str, clone_path: str,
-                        existing_issues: list[dict] | None = None) -> str:
-    """T20 Planner 只读规划任务工作单（Matt Pocock skills 按复杂度分流）。
-
-    产出契约：回复末尾一个 JSON 对象（schema 见下），由 IntakeService.parse_plan
-    校验；schema 不合 → 请求转 plan_failed（fail-closed）。
-
-    T23：planner 在只读沙箱运行，无法调用 gh 或任何网络命令；
-    existing_issues 非 None 时在工作单末尾追加预取 open issues 快照（intake 时刻取值）；
-    为 None 时不追加（向后兼容既有测试）。
-    """
-    lines = [
-        f"规划 {repo_id} 的 intake 请求 {request_id}（软件工厂 Planner 工作单）：",
-        (f"1. 在 {clone_path} 中只读沙箱里分析需求（无法调用 gh 或任何网络命令；已有 issue 以本工作单末尾的预取快照为准，勿自行查询）："
-         "不写文件、不改代码、不 push、不创建 issue / PR。"),
-        f"2. 需求描述：{description}",
-        ("3. 按任务复杂度选用 skills：简单 bug 修复 → 直接产出单 issue 方案；"
-         "复杂功能 → to-spec / to-tickets（推荐粒度拆分）；拿不准 → ask-matt；"
-         "需要原型验证 → prototype。只记录实际调用的 skill。"),
-        ("4. 回复末尾给出一个 JSON 对象（整段合法 JSON，不要包裹在代码块外再写说明）："),
-        ("{\"issues\":[{\"title\": \"...（唯一、≤120字）\",\n"
-         "  \"body\": \"...（非空）\",\n"
-         "  \"depends_on\": [ \"issue 标题\" 或正整数 gh 号 ]}],\n"
-         " \"plan_summary\": \"...\",\n"
-         " \"skills_used\": [\"实际调用的 skill 名\"]},"),
-        ("   规则：issues 1..12 条；title 在批次内唯一；body 非空；"
-         "depends_on 可省略（无依赖），字符串必须是本批内其它 issue 的 title，"
-         "整数必须是仓库已存在的 gh issue 号；skills_used 可省略。"),
-    ]
-    if existing_issues is not None:
-        lines.append(
-            f"## 预取 open issues 快照（{repo_id}，intake 时刻取值；"
-            "引用已有 issue 时 depends_on 直接写下列 gh 号，勿自行查询）：")
-        if existing_issues:
-            for it in existing_issues:
-                lines.append(f"#{it.get('number')} {it.get('title')}")
-        else:
-            lines.append("（当前无 open issues）")
-    return "\n".join(lines)
-
-
 def parse_verdict(text: str | None) -> dict[str, str] | None:
     """T11 从评审任务结果文本提取结构化 verdict。
 
@@ -351,7 +292,7 @@ class FactoryScheduler:
                  retry_backoff_s: tuple[int, ...] | None = None,
                  recovery: Any = None,
                  engine: str | None = None,
-                 engine_probe: Callable[[str], bool] | None = None,
+                 submission: SubmissionService,
                  engine_capabilities: Callable[[str], dict[str, Any]] | None = None,
                  ) -> None:
         self._store = store
@@ -363,8 +304,9 @@ class FactoryScheduler:
         # captain 身份缺省 <engine>:captain（显式 agent_id 入参优先）
         self._engine = resolve_factory_engine(engine)
         self._agent_id = agent_id or captain_agent_id(self._engine)
-        # #50 派发前置检查 / 能力读取缝（注入优先；缺省走 registry 探测 + 适配器能力面）
-        self._engine_probe = engine_probe or _default_engine_probe()
+        # #87：任务创建唯一接缝（必填注入——工厂侧不再持有 create_task 绕过点；
+        # 引擎挂载探针政策随之单点化于接缝，本模块只保留能力读取缝）
+        self._submission = submission
         self._engine_capabilities = engine_capabilities or _default_engine_capabilities()
         self._dependency_check = dependency_check
         self._task_issue: dict[str, str] = {}
@@ -494,11 +436,9 @@ class FactoryScheduler:
         return {"dispatched": False, "issue_id": issue_id, "reason": reason}
 
     def _engine_mounted(self) -> bool:
-        """#50 派发前置检查：工厂引擎是否挂载（探测缝可注入；探测抛错 → 视同未挂载）。"""
-        try:
-            return bool(self._engine_probe(self._engine))
-        except Exception:  # noqa: BLE001 — 探测抛错 fail-closed（宁可滞留，不可派发不存在的引擎）
-            return False
+        """#50 派发前置检查：工厂引擎是否挂载（#87 起委托提交接缝的同一探针——
+        认领前预检只是把拒绝提前，政策单点化于 SubmissionService）。"""
+        return self._submission.engine_mounted(self._engine)
 
     def _thread_resume(self, engine: str | None) -> bool:
         """#50：引擎能否在既有线程上续行（能力面 thread_resume；保守缺省 False）。"""
@@ -581,16 +521,19 @@ class FactoryScheduler:
             return {"dispatched": False, "issue_id": issue_id,
                     "reason": f"worktree: {redact_secrets(str(exc))[-120:]}"}
 
-        task = await self._task_manager.create_task(
+        # #87：经提交接缝创建（路由 → 快照 → decision 回填；引擎/身份/授权
+        # 语义与迁移前一致——captain 身份、可写、worktree 为工作区）
+        task, _task_engine = await self._submission.submit_for_issue(
+            issue_id=issue_id,
             instruction=captain_instruction(
                 repo_id=repo, gh_issue_number=gh_no,
                 branch=branch, worktree_path=rec["path"]),
-            engine=self._engine,
             workspace=rec["path"],
             sandbox_root=compute_sandbox_root(
                 proj["local_clone_path"], proj["worktree_root"]),
             writes_authorized=True,
             agent_id=self._agent_id,
+            engine=self._engine,
         )
         task_id = task["task_id"]
         run_id = task["runs"][0]["run_id"]
@@ -1081,16 +1024,18 @@ class FactoryScheduler:
                         "reason": f"issue state={state}，评审派发跳过"}
         branch = f"factory/issue-{gh_no}"
         worktree = str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
-        task = await self._task_manager.create_task(
+        # #87：经提交接缝创建（reviewer 身份显式、不授权写——语义与迁移前一致）
+        task, _task_engine = await self._submission.submit_for_issue(
+            issue_id=issue_id,
             instruction=review_instruction(
                 repo_id=repo, gh_issue_number=gh_no, pr_number=pr_number,
                 head_sha=head_sha, branch=branch, worktree_path=worktree),
-            engine=self._engine,
             workspace=worktree,
             sandbox_root=compute_sandbox_root(
                 proj["local_clone_path"], proj["worktree_root"]),
             writes_authorized=False,
             agent_id=reviewer_agent_id(self._engine),
+            engine=self._engine,
         )
         review_task_id = task["task_id"]
         self._review_tasks[dev_task_id] = review_task_id
@@ -1790,13 +1735,16 @@ class FactoryScheduler:
             except (InvalidTransition, KeyError):
                 new_task = None
         if new_task is None:
-            new_task = await self._task_manager.create_task(
+            # #87：经提交接缝新建（captain 身份、可写——与 resume 路径同身份；
+            # 快照/decision 回填写入新任务行）
+            new_task, _task_engine = await self._submission.submit_for_issue(
+                issue_id=issue_id,
                 instruction=instruction,
-                engine=self._engine,
                 workspace=worktree,
                 sandbox_root=sandbox_root,
                 writes_authorized=True,
                 agent_id=self._agent_id,
+                engine=self._engine,
             )
         self._task_issue[new_task["task_id"]] = issue_id
         # #18：快照状态写新 run 的 side_effects 台账（run 元数据可验证）

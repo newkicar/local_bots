@@ -641,6 +641,12 @@ PLANNER_DESCRIPTION = ("软件工厂 Planner：只读分析 intake 请求，按�
                        "Matt Pocock skills（to-spec/to-tickets/ask-matt/prototype），"
                        "产出结构化 issue 规划 JSON；不写文件、不 push、不建 issue")
 
+#: #87 内置 Triage 描述（只读故障分诊；与 captain/reviewer/planner 不同身份，
+#: 分诊是恢复决策点的一次性只读分析，永不写文件）
+TRIAGE_DESCRIPTION = ("软件工厂故障分诊：只读分析恢复决策点失败现场，产出结构化"
+                      "分诊结论（根因类别/置信度/建议处置）；不修改任何文件、"
+                      "不执行有副作用的命令")
+
 
 def captain_agent_id(engine: str) -> str:
     """Captain 身份 ID（#50：<engine>:captain；空值回落 codex）。"""
@@ -655,6 +661,11 @@ def reviewer_agent_id(engine: str) -> str:
 def planner_agent_id(engine: str) -> str:
     """Planner 身份 ID（#50：<engine>:planner；空值回落 codex）。"""
     return f"{_norm_engine(engine) or 'codex'}:planner"
+
+
+def triage_agent_id(engine: str) -> str:
+    """Triage 身份 ID（#87：<engine>:triage；空值回落 codex）。"""
+    return f"{_norm_engine(engine) or 'codex'}:triage"
 
 
 def build_captain_descriptor(engine: str) -> dict[str, Any]:
@@ -681,6 +692,14 @@ def build_planner_descriptor(engine: str) -> dict[str, Any]:
                                 description=PLANNER_DESCRIPTION)
 
 
+def build_triage_descriptor(engine: str) -> dict[str, Any]:
+    """构造 Triage 身份描述符（engine 跟随入参；#87 只读分诊角色）。"""
+    eng = _norm_engine(engine) or "codex"
+    return _identity_descriptor(eng, role="triage",
+                                name=f"{_engine_display(eng)} Triage",
+                                description=TRIAGE_DESCRIPTION)
+
+
 #: 内置 Captain 身份（source_scope=builtin → 初始 trusted+available，幂等登记；
 #: #50 前缺省 codex:*，保留向后兼容；动态引擎见 captain_agent_id() /
 #: build_captain_descriptor()）
@@ -695,6 +714,11 @@ REVIEWER_DESCRIPTOR: dict[str, Any] = build_reviewer_descriptor("codex")
 #: 规划侧永不写文件——引擎沙箱 read-only）
 PLANNER_AGENT_ID = "codex:planner"
 PLANNER_DESCRIPTOR: dict[str, Any] = build_planner_descriptor("codex")
+
+#: #87 内置 Triage 身份（恢复决策点只读分诊；与 captain/reviewer/planner
+#: 不同身份——审计与快照必须能区分分诊结论来自哪个角色）
+TRIAGE_AGENT_ID = "codex:triage"
+TRIAGE_DESCRIPTOR: dict[str, Any] = build_triage_descriptor("codex")
 
 
 async def ensure_captain_identity(catalog: Any,
@@ -729,4 +753,17 @@ async def ensure_planner_identity(catalog: Any,
     """
     return await catalog.upsert_agent(
         build_planner_descriptor(resolve_factory_engine(engine)),
+        change_kind="metadata")
+
+
+async def ensure_triage_identity(catalog: Any,
+                                 engine: str | None = None) -> dict[str, Any]:
+    """#87 幂等把内置 Triage 登记进 AgentCatalog（builtin → trusted+available）。
+
+    engine 跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）。分诊任务
+    经提交接缝路由，router 要求 agent 已登记且 available——因此 main.py
+    启动播种与测试都必须调用本函数。
+    """
+    return await catalog.upsert_agent(
+        build_triage_descriptor(resolve_factory_engine(engine)),
         change_kind="metadata")
