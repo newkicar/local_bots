@@ -911,8 +911,26 @@ async function refreshFactory() {
   const projects = st.projects || [];
   factoryProjectsCache = projects;
   if (!projects.length) { box.innerHTML = '<div class="empty">暂无登记工厂仓库</div>'; return; }
-  for (const p of projects) box.appendChild(factoryRow(p));
+  // #99：档位徽章数据流——每仓库并行读既有 GET /api/factory/repo/autonomy
+  // （不加新后端）；单仓库读取失败 → null（该行不渲染徽章，fail-soft）
+  const tiers = await factoryTiersByRepo(projects);
+  for (const p of projects) box.appendChild(factoryRow(p, tiers[p.repo_id]));
 }
+
+/* #99：每仓库自治档位预取（repo_id → config|null）。失败语义：单仓库读取
+   失败只置 null，不拖垮整板；切换档位后重新 refreshFactory 即更新徽章。 */
+async function factoryTiersByRepo(projects) {
+  const out = {};
+  await Promise.all(projects.map(async (p) => {
+    try {
+      const data = await api("/api/factory/repo/autonomy?repo_id="
+        + encodeURIComponent(p.repo_id));
+      out[p.repo_id] = (data && data.config) || null;
+    } catch { out[p.repo_id] = null; }
+  }));
+  return out;
+}
+
 /* #38 子单 D / #92：恢复呈现的单一渲染器——工厂 BLOCKED 卡片与监控台
    issue 详情共用。数据来源 recovery_view（后端已脱敏：规则表枚举词/数字/
    状态名），中文标签取自词表清单 recovery_labels，此处不再硬编码映射。 */
@@ -951,7 +969,7 @@ function recoveryDiagHtml(rec) {
   return html;
 }
 
-function factoryRow(p) {
+function factoryRow(p, tierCfg) {
   const row = document.createElement("div");
   row.className = "factory-row" + (p.integration_breaker ? " factory-bad" : "");
   const counts = p.issue_counts ? Object.entries(p.issue_counts).map((kv) => kv[0] + "=" + kv[1]).join(" ") : "";
@@ -959,6 +977,7 @@ function factoryRow(p) {
     '<div class="kv factory-row-head"><b>' + esc(p.repo_id) + "</b> " +
     (p.base_ref ? '<span class="muted">' + esc(p.base_ref) + "</span> " : "") +
     factoryStoppedBadge(!p.enabled) +
+    factoryTierBadgeHtml(tierCfg) +
     factorySwitchHtml(p) +
     '<button class="ghost factory-test-config" type="button">测试配置</button>' +
     '<button class="ghost factory-autonomy" type="button">自治</button>' +
@@ -1242,6 +1261,37 @@ const FACTORY_AUTONOMY_TIERS = [
   ["human", "人决策", "保持现状：一切升级人工"],
 ];
 
+/* #99：档位徽章——行级生效档位可见（消费上方自治对话框同源静态表，徽章与
+   对话框文案自洽；表外码如实显示原码、不造假标签（#92 纪律）；读取失败/
+   缺失 → 不渲染，fail-soft 不误导）。 */
+function factoryTierBadgeHtml(cfg) {
+  const tier = cfg && cfg.tier;
+  if (!tier) return "";
+  const known = FACTORY_AUTONOMY_TIERS.find(([k]) => k === tier);
+  const label = known ? known[1] + "（" + tier + "）" : String(tier);
+  return '<span class="factory-tier-badge" title="自治档位（热生效）">'
+    + esc(label) + "</span>";
+}
+
+/* #99：开启工厂确认框档位提示——full 档明确告知「失败 issue 将自主终止」
+   （共识 2 默认档语义）；表外码如实显示；读取失败只降级如实提示，不阻断
+   开启流程（开启闸本身仍是唯一人为门）。 */
+function factoryTierNoticeHtml(cfg) {
+  const tier = cfg && cfg.tier;
+  if (!tier) {
+    return '<p class="muted">自治档位读取失败：开启后按后端生效档位执行。</p>';
+  }
+  const known = FACTORY_AUTONOMY_TIERS.find(([k]) => k === tier);
+  const head = known
+    ? "当前自治档位：<b>" + esc(known[1] + "（" + tier + "）") + "</b>"
+    : "当前自治档位：<b>" + esc(tier) + "</b>";
+  if (tier === "full") {
+    return "<p>" + head + "——<b>失败 issue 将自主终止</b>"
+      + "（记录 + 终止该 issue，零人工决策点）。</p>";
+  }
+  return "<p>" + head + (known ? "——" + esc(known[2]) : "") + "。</p>";
+}
+
 async function factoryAutonomyDialog(repoId) {
   let cfg;
   try {
@@ -1424,7 +1474,8 @@ async function factoryConfirmStop(repoId) {
   return ok.ok;
 }
 
-/* 开启开关确认框：列出待恢复的 PAUSED issue，确认后批量恢复现场态。 */
+/* 开启开关确认框：列出待恢复的 PAUSED issue，确认后批量恢复现场态。
+   #99：确认框带当前自治档位提示（full 档明确告知失败 issue 将自主终止）。 */
 async function factoryConfirmStart(repoId) {
   let paused;
   try {
@@ -1433,9 +1484,18 @@ async function factoryConfirmStart(repoId) {
     alert("读取暂停清单失败：" + ((e && e.message) || e));
     return false;
   }
+  // #99：档位提示数据读既有 /api/factory/repo/autonomy（不加新后端）；
+  // 读取失败降级为如实提示，不阻断开启流程
+  let tierCfg = null;
+  try {
+    const data = await api("/api/factory/repo/autonomy?repo_id="
+      + encodeURIComponent(repoId));
+    tierCfg = (data && data.config) || null;
+  } catch { tierCfg = null; }
   const dlg = factoryDialog(
     "<h3>开启「" + esc(repoId) + "」工厂跟进</h3>"
     + '<p class="muted">开启后恢复发现、派发与自动合并（自动合并仍受该仓库 auto_merge 配置约束）。</p>'
+    + factoryTierNoticeHtml(tierCfg)
     + (paused.length
       ? "<p>将恢复现场态的已暂停 issue（" + paused.length + "）：</p>"
         + factoryIssueListHtml(paused)

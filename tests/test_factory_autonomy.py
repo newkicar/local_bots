@@ -21,11 +21,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -47,6 +49,7 @@ from app.factory.store import (
 from app.factory.triage import (
     TRIAGE_CONFIDENCE,
     EngineTriage,
+    TriageUnavailable,
     build_instruction,
     parse_verdict,
 )
@@ -575,26 +578,41 @@ async def test_engine_triage_reads_task_result():
     assert "JSON" in call["instruction"]
 
 
-@pytest.mark.parametrize("tm_kwargs", [
-    {"status": "failed"},
-    {"status": "cancelled"},
-    {"status": "completed", "result": "非 JSON 输出"},
-    {"create_fail": True},
-])
-async def test_engine_triage_failures_are_low_confidence(tm_kwargs):
-    tm = FakeTriageTM(**tm_kwargs)
+async def test_engine_triage_parse_failure_is_low_confidence():
+    """#99 对照：AI 有产出但解析失败 → 仍低置信 None（既有标记语义不变）。"""
+    tm = FakeTriageTM(status="completed", result="非 JSON 输出")
     tri = EngineTriage(tm, engine="codex", timeout_s=5, poll_s=0.05)
     assert await tri.classify(repo_id=REPO, gh_issue_number=2,
                               entry_kind="task_failed", cause="unknown",
                               error_text=None) is None
 
 
-async def test_engine_triage_timeout_is_low_confidence():
+@pytest.mark.parametrize("tm_kwargs,token", [
+    ({"status": "failed"}, "task-not-success: failed"),
+    ({"status": "cancelled"}, "task-not-success: cancelled"),
+    ({"create_fail": True}, "task-create-failed"),
+])
+async def test_engine_triage_infrastructure_failures_raise_unavailable(
+        tm_kwargs, token):
+    """#99：任务创建失败 / 任务非成功终态 → TriageUnavailable（与解析失败
+    低置信显式区分；调用方 recovery 审计标记 triage-unavailable）。"""
+    tm = FakeTriageTM(**tm_kwargs)
+    tri = EngineTriage(tm, engine="codex", timeout_s=5, poll_s=0.05)
+    with pytest.raises(TriageUnavailable, match=re.escape(token)):
+        await tri.classify(repo_id=REPO, gh_issue_number=2,
+                           entry_kind="task_failed", cause="unknown",
+                           error_text=None)
+
+
+async def test_engine_triage_timeout_raises_unavailable():
+    """#99：有界等待超时 → TriageUnavailable（task-not-success: timeout；
+    任务留待自然结束的既有语义不变）。"""
     tm = FakeTriageTM(status="queued")
     tri = EngineTriage(tm, engine="codex", timeout_s=0.2, poll_s=0.05)
-    assert await tri.classify(repo_id=REPO, gh_issue_number=3,
-                              entry_kind="task_failed", cause="unknown",
-                              error_text=None) is None
+    with pytest.raises(TriageUnavailable, match=re.escape("timeout")):
+        await tri.classify(repo_id=REPO, gh_issue_number=3,
+                           entry_kind="task_failed", cause="unknown",
+                           error_text=None)
 
 
 # ============================================================
@@ -685,6 +703,112 @@ async def test_ai_first_unparseable_is_low_confidence(orch_env):
     results = await env.orch.run_cycle()
     assert results[0]["action"] == "escalated"
     assert (await env.store.get_issue(iid))["recovery_state"] == "WAITING_HUMAN"
+
+
+# ---------- #99 分诊降级可见性：triage-unavailable 与低置信审计可区分 ----------
+
+def _no_triage_orch(env) -> RecoveryOrchestrator:
+    """同环境但不注入分诊客户端的编排器（未接入场景）。"""
+    return RecoveryOrchestrator(
+        env.store, env.sched, gateway_probe=env.probe,
+        attempts_total=3, concurrency_cap=2, cooldown_s=0,
+        gateway_window_s=0, reporter=env.reporter, gateway=env.gw)
+
+
+async def test_ai_first_triage_not_connected_audits_unavailable(orch_env):
+    """#99：分诊客户端未接入 → 审计显式标记 triage-unavailable（不再无痕），
+    处置行为不变（升级人工，fail-closed）。"""
+    env = orch_env
+    await _repo(env.store, tier="ai-first")
+    iid = await _blocked_issue(env.store, 41)
+    await _fail_entry(env.store, iid, 41, kind="pr_identity_rejected",
+                      result="identity mismatch")
+    results = await _no_triage_orch(env).run_cycle()
+    assert results[0]["action"] == "escalated"
+    assert (await env.store.get_issue(iid))["recovery_state"] == "WAITING_HUMAN"
+    assert not env.triage.calls  # 未接入即未调用分诊
+    audit = await env.store.events(AUTONOMY_AUDIT_KIND, iid)
+    assert len(audit) == 1
+    assert audit[0]["to_state"] == "triage-unavailable"
+    assert "client-not-connected" in (audit[0]["result"] or "")
+
+
+async def test_ai_first_triage_unavailable_audits_and_escalates(orch_env):
+    """#99：引擎任务创建失败（TriageUnavailable）→ 审计显式标记
+    triage-unavailable + 失败原因，处置行为不变（升级人工）。"""
+    env = orch_env
+    await _repo(env.store, tier="ai-first")
+    iid = await _blocked_issue(env.store, 42)
+    await _fail_entry(env.store, iid, 42, kind="pr_identity_rejected",
+                      result="identity mismatch")
+
+    class BrokenTriage:
+        async def classify(self, **kw):
+            raise TriageUnavailable("task-create-failed: engine unavailable")
+
+    orch = RecoveryOrchestrator(
+        env.store, env.sched, gateway_probe=env.probe,
+        attempts_total=3, concurrency_cap=2, cooldown_s=0,
+        gateway_window_s=0, reporter=env.reporter, gateway=env.gw,
+        triage=BrokenTriage())
+    results = await orch.run_cycle()
+    assert results[0]["action"] == "escalated"
+    assert (await env.store.get_issue(iid))["recovery_state"] == "WAITING_HUMAN"
+    audit = await env.store.events(AUTONOMY_AUDIT_KIND, iid)
+    assert len(audit) == 1
+    assert audit[0]["to_state"] == "triage-unavailable"
+    assert "task-create-failed" in (audit[0]["result"] or "")
+
+
+async def test_triage_unavailable_and_low_confidence_audits_distinguishable(
+        orch_env):
+    """#99 验收第 4 条：triage-unavailable 与低置信在 autonomy_audit 事件中
+    可区分——同一轮恢复两个失败现场：其一任务创建失败（不可用），其一 AI
+    有产出但解析失败（低置信）；两类事件 to_state 与 result 标记互不混淆，
+    处置均升级人工（行为不变）。"""
+    env = orch_env
+    await _repo(env.store, tier="ai-first")
+    iid_a = await _blocked_issue(env.store, 43)
+    await _fail_entry(env.store, iid_a, 43, kind="pr_identity_rejected",
+                      result="identity mismatch")
+    iid_b = await _blocked_issue(env.store, 44)
+    await _fail_entry(env.store, iid_b, 44, kind="pr_identity_rejected",
+                      result="identity mismatch")
+
+    class FirstBrokenTriage:
+        """首次分诊任务创建失败；后续 AI 有产出但解析失败（None=低置信）。"""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def classify(self, **kw):
+            self.calls += 1
+            if self.calls > 1:
+                return  # AI 有产出但解析失败 → 低置信（None 语义）
+            raise TriageUnavailable("task-create-failed: boom")
+
+    orch = RecoveryOrchestrator(
+        env.store, env.sched, gateway_probe=env.probe,
+        attempts_total=3, concurrency_cap=2, cooldown_s=0,
+        gateway_window_s=0, reporter=env.reporter, gateway=env.gw,
+        triage=FirstBrokenTriage())
+    results = await orch.run_cycle()
+    assert [r["action"] for r in results] == ["escalated", "escalated"]
+    ev_a = await env.store.events(AUTONOMY_AUDIT_KIND, iid_a)
+    ev_b = await env.store.events(AUTONOMY_AUDIT_KIND, iid_b)
+    assert len(ev_a) == 1 and len(ev_b) == 1
+    # 两类标记各占其一（不依赖候选扫描顺序）
+    assert {ev_a[0]["to_state"], ev_b[0]["to_state"]} == {
+        "triage-unavailable", "triage"}
+    un = ev_a[0] if ev_a[0]["to_state"] == "triage-unavailable" else ev_b[0]
+    low = ev_b[0] if un is ev_a[0] else ev_a[0]
+    assert "task-create-failed" in (un["result"] or "")
+    assert low["to_state"] == "triage"
+    assert "unparsed(low-confidence)" in (low["result"] or "")
+    # 处置不变：两 issue 均升级人工
+    for iid in (iid_a, iid_b):
+        row = await env.store.get_issue(iid)
+        assert row["recovery_state"] == "WAITING_HUMAN"
 
 
 async def test_ai_first_high_confidence_terminate(orch_env):
@@ -1002,3 +1126,41 @@ def test_audit_endpoint_lists_events(client):
 
 def test_triage_confidence_threshold_sane():
     assert 0.0 < TRIAGE_CONFIDENCE < 1.0
+
+
+# ============================================================
+# #99 启动 warning：工厂引擎未注册 → ai-first 分诊降级人兜底留痕
+# ============================================================
+
+def _warning_messages(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING]
+
+
+def test_factory_engine_unregistered_startup_warning(monkeypatch, caplog):
+    """#99：LD_FACTORY_ENGINE 解析到的引擎未注册进装配引擎集 →
+    启动日志含降级 warning（排查无痕缺口闭合）。"""
+    # #86 归一后 resolve_factory_engine 住 app.agents.catalog（scheduler 再导出），
+    # 配置读取以定义模块的 get_settings 为准
+    monkeypatch.setattr("app.agents.catalog.get_settings",
+                        lambda: SimpleNamespace(
+                            ld_factory_engine="no-such-engine"))
+    with caplog.at_level(logging.WARNING, logger="app.main"), TestClient(create_app(
+            _settings("warn99"), {"fake": FakeEngine()},
+            factory_gateway=GitHubGateway(runner=GhRunner()))):
+        pass
+    msgs = _warning_messages(caplog)
+    assert any("no-such-engine" in m and "降级人兜底" in m
+               for m in msgs), msgs
+
+
+def test_factory_engine_registered_no_downgrade_warning(monkeypatch, caplog):
+    """#99 对照：工厂引擎已注册进装配引擎集 → 无降级 warning（不误报）。"""
+    monkeypatch.setattr("app.agents.catalog.get_settings",
+                        lambda: SimpleNamespace(ld_factory_engine="codex"))
+    with caplog.at_level(logging.WARNING, logger="app.main"), TestClient(create_app(
+            _settings("warn99ok"), {"codex": FakeEngine()},
+            factory_gateway=GitHubGateway(runner=GhRunner()))):
+        pass
+    msgs = _warning_messages(caplog)
+    assert not any("降级人兜底" in m for m in msgs), msgs

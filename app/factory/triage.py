@@ -10,8 +10,8 @@ WAITING_HUMAN（人兜底）。
 沙箱、基线保护不因分诊结论改变。
 
 任务管道：TaskManager.create_task → Dispatcher → 引擎适配器（与开发任务
-同一运行时，不造新派发路径）；有界等待（超时按低置信），结果 JSON 严格
-校验（缺字段/类型错/置信度越界 → None = 低置信）。
+同一运行时，不造新派发路径）；有界等待（超时按设施不可用 TriageUnavailable，
+#99），结果 JSON 严格校验（缺字段/类型错/置信度越界 → None = 低置信）。
 """
 from __future__ import annotations
 
@@ -41,6 +41,16 @@ TRIAGE_ACTIONS = frozenset({"retry", "terminate", "escalate"})
 #: 分诊默认超时（秒）与轮询间隔
 DEFAULT_TRIAGE_TIMEOUT_S = 180.0
 DEFAULT_TRIAGE_POLL_S = 1.0
+
+
+class TriageUnavailable(Exception):
+    """分诊设施不可用：任务创建失败 / 任务非成功终态 / 有界等待超时（#99）。
+
+    与「解析失败低置信」（AI 有产出但解析/校验失败或置信不足 → classify
+    返回 None）显式区分：本异常表示分诊任务根本没有交付结论，调用方应
+    审计显式标记 triage-unavailable（处置行为不变——fail-closed 仍升级
+    人工）。其余未预期异常仍按低置信 None 处理（fail-closed 纪律不变）。
+    """
 
 #: 结果中 JSON 对象提取（围栏/裸文本兜底；取第一个平衡花括号块）
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -139,8 +149,9 @@ class EngineTriage:
     """引擎分诊客户端：一次性只读任务 + 有界等待 + 严格解析。
 
     注入 TaskManager（与工厂开发任务同一运行面）；engine 缺省跟随
-    LD_FACTORY_ENGINE（与调度器同源解析）。任何异常/超时/解析失败 →
-    None（低置信，调用方升级人工——fail-closed）。
+    LD_FACTORY_ENGINE（与调度器同源解析）。任务创建失败 / 任务非成功
+    终态 / 超时 → TriageUnavailable（#99：调用方审计标记 triage-unavailable）；
+    其余异常 / 解析失败 → None（低置信，调用方升级人工——fail-closed）。
     """
 
     def __init__(self, task_manager: Any, *, engine: str | None = None,
@@ -156,12 +167,20 @@ class EngineTriage:
                        error_text: str | None = None,
                        workspace: str | None = None,
                        context: str = "") -> TriageVerdict | None:
-        """执行一次 AI 分诊；返回校验后的结论或 None（低置信）。"""
+        """执行一次 AI 分诊；返回校验后的结论或 None（低置信）。
+
+        #99：分诊设施不可用（任务创建失败 / 任务非成功终态 / 超时）上抛
+        TriageUnavailable——调用方审计显式标记 triage-unavailable（与解析
+        失败低置信区分）；其余未预期异常仍按低置信 None（fail-closed，
+        调用方升级人工）。
+        """
         try:
             return await self._classify_locked(
                 repo_id=repo_id, gh_issue_number=gh_issue_number,
                 entry_kind=entry_kind, cause=cause,
                 error_text=error_text, workspace=workspace, context=context)
+        except TriageUnavailable:
+            raise
         except Exception:
             logger.exception("AI 分诊失败（按低置信处理）: issue=#%s",
                              gh_issue_number)
@@ -176,15 +195,22 @@ class EngineTriage:
             repo_id=repo_id, gh_issue_number=gh_issue_number,
             entry_kind=entry_kind, cause=cause, error_text=error_text,
             context=context)
-        task = await self._tm.create_task(
-            instruction=instruction, engine=self._engine,
-            workspace=workspace, writes_authorized=False)
+        try:
+            task = await self._tm.create_task(
+                instruction=instruction, engine=self._engine,
+                workspace=workspace, writes_authorized=False)
+        except Exception as exc:
+            # #99：引擎任务创建失败 = 分诊设施不可用（显式区别于解析失败低置信；
+            # 消息只含异常摘要，脱敏在调用方审计边界执行）
+            raise TriageUnavailable(f"task-create-failed: {exc}") from exc
         task_id = task["task_id"]
         status = await self._await_terminal(task_id)
         if status not in _TRIAGE_SUCCESS:
             logger.warning("AI 分诊任务未成功完成: task=%s status=%s",
                            task_id, status)
-            return None
+            # #99：非成功终态（failed/cancelled/rejected/missing）与超时
+            # （timeout）同为设施不可用——AI 未交付结论，不是「判低置信」
+            raise TriageUnavailable(f"task-not-success: {status}")
         task = await self._tm.get_task(task_id)
         return parse_verdict((task or {}).get("result"))
 

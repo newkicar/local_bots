@@ -319,6 +319,10 @@ function _makeEl(id) {
     scrollTo() {},
     focus() {},
     remove() {},
+    // #99：原生 <dialog> 最小桩（factoryDialog 用；确认框 driver 不点按钮，
+    // 仅需 showModal/close 不抛）
+    showModal() {},
+    close() {},
     appendChild(c) { el.children.push(c); return c; },
   };
   el.classList = {
@@ -364,6 +368,8 @@ function _lookup(id) {
 }
 globalThis.document = {
   hidden: false,
+  // #99：factoryDialog 经 document.body.appendChild 挂载 <dialog>（最小桩）
+  body: _makeEl("body"),
   getElementById: _lookup,
   createElement: (tag) => { const e = _makeEl(null); e.tagName = tag; _createdEls.push(e); return e; },
   querySelectorAll: () => [],
@@ -953,3 +959,142 @@ def test_agent_catalog_panel_four_operations():
     assert rep["newoneOps"], "agent card must carry approve/reject/disable actions: " + out
     assert rep["workerToggle"], "disabled agent toggle must offer enable: " + out
     assert rep["opsOk"], "four operations must hit their endpoints: " + out
+
+
+# ---------- #99 档位可见性（DOM 桩 driver）：行级徽章数据流 + 开启确认框档位提示 ----------
+# 徽章数据流：refreshFactory 并行读既有 GET /api/factory/repo/autonomy（不加新后端）
+# → factoryRow 渲染徽章；切换档位后刷新即更新；表外码如实回退；读取失败不渲染。
+# driver 内将 refreshFactoryDashboard / refreshFactoryCampaigns 置 no-op：两者属
+# 兄弟子系统（监控台/战役区，目标元素不在最小 DOM 桩内），与徽章数据流无关，
+# 隔离掉以免最小桩下的无关 unhandled rejection 掩盖本用例断言。
+_TIER_BADGE_DRIVER_JS = r"""(async () => {
+  refreshFactoryDashboard = async () => {};
+  refreshFactoryCampaigns = async () => {};
+  const TIERS = { tier: "ai-first", fail: false };
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/status") === 0) {
+      return { ok: true, status: 200, json: async () => ({
+        projects: [{ repo_id: "owner/repo", base_ref: "master", enabled: true,
+                     issue_counts: { BLOCKED: 1 }, blocked_issues: [] }],
+      }) };
+    }
+    if (p.indexOf("/api/factory/repo/autonomy") === 0) {
+      if (TIERS.fail) return { ok: false, status: 500, text: async () => "boom" };
+      return { ok: true, status: 200, json: async () => ({
+        repo_id: "owner/repo",
+        config: { tier: TIERS.tier, tier_explicit: true, max_parallel: null },
+      }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const rowHtml = async () => {
+    await refreshFactory();
+    const box = document.getElementById("factory-list");
+    return box.children.length ? box.children[0].innerHTML : "";
+  };
+  const h1 = await rowHtml();
+  const badgeAi = h1.indexOf("factory-tier-badge") >= 0
+    && h1.indexOf("AI 先判（ai-first）") >= 0;
+  TIERS.tier = "human";                       // 切换档位
+  const h2 = await rowHtml();                 // 刷新即更新
+  const badgeHuman = h2.indexOf("人决策（human）") >= 0
+    && h2.indexOf("AI 先判") < 0;
+  TIERS.tier = "weird-tier";                  // 表外码：如实显示原码不造假标签
+  const h3 = await rowHtml();
+  const badgeRaw = h3.indexOf("factory-tier-badge") >= 0
+    && h3.indexOf("weird-tier") >= 0;
+  TIERS.fail = true;                          // 读取失败：不渲染徽章（fail-soft）
+  const h4 = await rowHtml();
+  const badgeOmitted = h4.indexOf("factory-tier-badge") < 0;
+  const ok = badgeAi && badgeHuman && badgeRaw && badgeOmitted;
+  process.stdout.write(JSON.stringify({ badgeAi, badgeHuman, badgeRaw, badgeOmitted }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e)); process.exit(2); });"""
+
+
+def test_factory_tier_badge_data_flow():
+    """#99：档位徽章数据流——读既有 autonomy 端点渲染行级徽章；切换档位后
+    刷新即更新；表外码如实回退（#92 纪律）；读取失败不渲染（fail-soft）。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    d = os.path.join(BASE, "dom-tier-badge")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _TIER_BADGE_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    assert rep["badgeAi"], "initial tier badge missing/wrong: " + out
+    assert rep["badgeHuman"], "badge not updated after tier switch + refresh: " + out
+    assert rep["badgeRaw"], "unknown tier code must render raw (no fabricated label): " + out
+    assert rep["badgeOmitted"], "autonomy read failure must omit badge (fail-soft): " + out
+
+
+# 开启确认框档位提示：full 档明确告知「失败 issue 将自主终止」（共识 2）；
+# 各档带标签+描述；表外码如实；读取失败降级如实提示、不阻断开启。
+_TIER_CONFIRM_DRIVER_JS = r"""(async () => {
+  const cases = [
+    { tier: "full", want: ["全托管（full）", "失败 issue 将自主终止", "零人工决策点"] },
+    { tier: "ai-first", want: ["AI 先判（ai-first）", "高置信自动处置", "低置信升级人工"] },
+    { tier: "human", want: ["人决策（human）", "一切升级人工"] },
+    { tier: "weird-tier", want: ["weird-tier"] },
+    { tier: null, fail: true, want: ["自治档位读取失败"] },
+  ];
+  let allOk = true;
+  const report = [];
+  for (const c of cases) {
+    globalThis.fetch = async (path) => {
+      _fetchCalls.push(String(path));
+      const p = String(path);
+      if (p.indexOf("/api/factory/repo/issues") === 0) {
+        return { ok: true, status: 200, json: async () => ({ issues: [] }) };
+      }
+      if (p.indexOf("/api/factory/repo/autonomy") === 0) {
+        if (c.fail) return { ok: false, status: 500, text: async () => "boom" };
+        return { ok: true, status: 200, json: async () => ({
+          repo_id: "owner/repo",
+          config: { tier: c.tier, tier_explicit: true, max_parallel: null },
+        }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    const before = _createdEls.length;
+    factoryConfirmStart("owner/repo");  // 等待确认按钮点击，不 await（driver 不点）
+    await new Promise((r) => setTimeout(r, 50));
+    const dlg = _createdEls.slice(before)
+      .filter((e) => e.tagName === "dialog").pop();
+    const html = dlg ? dlg.innerHTML : "";
+    const missing = c.want.filter((w) => html.indexOf(w) < 0);
+    report.push({ tier: String(c.tier), ok: missing.length === 0, missing });
+    if (missing.length) allOk = false;
+  }
+  process.stdout.write(JSON.stringify({ allOk, report }));
+  process.exit(allOk ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e)); process.exit(2); });"""
+
+
+def test_factory_confirm_start_shows_tier_notice():
+    """#99：开启工厂确认框带档位信息——full 档明确告知「失败 issue 将自主
+    终止」；表外码如实回退；autonomy 读取失败降级如实提示。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    d = os.path.join(BASE, "dom-tier-confirm")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _TIER_CONFIRM_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    assert rep["allOk"], "confirm-start dialog must carry tier notice: " + out
