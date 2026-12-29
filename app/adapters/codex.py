@@ -39,20 +39,23 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from app.adapters._runtime import (
+    SpawnFn,
+    _kill_tree,
+    _PopenBridge,
+    drain_stdin,
+    pump_lines,
+    read_stderr,
+    write_stdin_sync,
+)
 from app.adapters.base import EngineAdapter, EngineError, RunHooks
 from app.adapters.codex_mcp import McpTiering, filter_mcp_startup_lines
 
 logger = logging.getLogger(__name__)
-
-# 鸭子类型 spawn：spawn(cmd: list[str], cwd: str, env: dict[str, str] | None) -> async proc
-# （proc：stdout.read(n) 分块读（自组行缓冲，行长限制免疫） / stderr.read() /
-#  stdin.write()+drain()+close() / wait() / kill() / pid）
-SpawnFn = Callable[[list[str], str, dict[str, str] | None], Awaitable[Any]]
 
 
 # T18：Windows 非提权沙箱 split-writable-roots 判定对 -C 路径的盘上大小写敏感：
@@ -136,73 +139,47 @@ def _consume_cancelled_task(task: asyncio.Task) -> None:
         task.result()
 
 
-class _PopenPipe:
-    """单根 Popen 管道：阻塞 read 经线程池执行。
+class _CodexEventSink:
+    """--json 事件流解析状态机：thread.started → thread_bound；item.completed 的
+    agent_message 为最终回复（最后一条胜出），其他 item 类型入 Side-Effect Ledger；
+    turn.failed/error → turn_fail。
 
-    os.read 有数据即返回（短读，至多 n 字节），与 asyncio StreamReader 分块语义
-    一致；read(-1) 读到 EOF 为止。
+    与进程生命周期解耦（纯解析，引擎方言留在本 adapter）：execute 只管喂行与收尾判定。
     """
 
-    def __init__(self, raw: Any) -> None:
-        self._fd = raw.fileno()
+    def __init__(self, hooks: RunHooks) -> None:
+        self._hooks = hooks
+        self.final_text: str | None = None
+        self.turn_fail: str | None = None
 
-    async def read(self, n: int = -1) -> bytes:
-        return await asyncio.get_running_loop().run_in_executor(None, self._read_sync, n)
-
-    def _read_sync(self, n: int) -> bytes:
-        if n < 0:
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(self._fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        return os.read(self._fd, n)
-
-
-class _PopenStdin:
-    """Popen stdin：write 同步阻塞、drain 空操作、close 同步（适配器兼容两种 close）。"""
-
-    def __init__(self, raw: Any) -> None:
-        self._raw = raw
-
-    def write(self, data: bytes) -> None:
-        self._raw.write(data)
-
-    async def drain(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self._raw.close()
-
-
-class _PopenBridge:
-    """同步 subprocess.Popen 的异步进程面（CodexAdapter.execute() 使用）。
-
-    背景：Python 3.14 Windows proactor 下 asyncio.create_subprocess_exec 报
-    WinError 5（git/gh 实测），改线程池 + 同步 Popen。只覆盖适配器实际用到的
-    接口：stdout 分块 read、stderr read、wait、kill、pid、stdin write/drain/close；
-    注入的 spawner（测试）不走本桥。
-    """
-
-    def __init__(self, proc: subprocess.Popen) -> None:
-        self._proc = proc
-        self.stdin = _PopenStdin(proc.stdin) if proc.stdin is not None else None
-        self.stdout = _PopenPipe(proc.stdout) if proc.stdout is not None else None
-        self.stderr = _PopenPipe(proc.stderr) if proc.stderr is not None else None
-        self.pid = proc.pid
-
-    @property
-    def returncode(self) -> int | None:
-        return self._proc.returncode
-
-    def kill(self) -> None:
-        self._proc.kill()
-
-    async def wait(self) -> int:
-        rc = await asyncio.get_running_loop().run_in_executor(None, self._proc.wait)
-        return rc if rc is not None else 0
+    async def feed(self, raw: bytes) -> None:
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            return
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            return  # 非 JSON 行（诊断输出）跳过
+        etype = event.get("type")
+        if etype == "thread.started":
+            tid = event.get("thread_id") or event.get("id")
+            if tid:
+                await self._hooks.thread_bound(str(tid))
+        elif etype == "item.completed":
+            item = event.get("item") or {}
+            itype = item.get("type")
+            if itype == "agent_message":
+                self.final_text = item.get("text") or ""
+            elif itype in ("reasoning", "error", "function_call_output"):
+                return
+            else:
+                await self._hooks.side_effect(
+                    itype or "unknown",
+                    json.dumps(item, ensure_ascii=False)[:500],
+                    item.get("path") or item.get("file_path"),
+                )
+        elif etype in ("turn.failed", "error"):
+            self.turn_fail = str(event.get("error") or event.get("message") or text[:300])
 
 
 class CodexAdapter(EngineAdapter):
@@ -268,26 +245,13 @@ class CodexAdapter(EngineAdapter):
         见 _prepare_thread_home）：dispatcher drain 队列不拉长，不触发取消竞态。"""
         return task.get("engine_thread_id")
 
-    async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,  # noqa: C901  引擎调用+resume 分支管道，#79 正抽该管道，拆分归该单
+    async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,
                       hooks: RunHooks, *, resume_note: str | None = None) -> str:
         self._check_profile(task)
-        ws = task.get("workspace")
-        if not ws or not os.path.isdir(ws):
-            raise EngineError(f"workspace 缺席或不是目录：{ws!r}")
-            # -C must be an absolute path: the child cwd is the task workspace itself, and a
-            # relative -C would be re-resolved against that cwd (workspace\<id>\workspace\<id>)
-            # and codex would fail with "The system cannot find the specified path" (os error 3).
-        ws = os.path.abspath(ws)
-        # T18：台账可能落小写（casefold 台账 key）；-C 入沙箱前恢复盘上真实大小写
-        ws = canonical_case_path(ws)
-        # T18：任务级单一可写根（覆盖共享 .git + worktree），-C 优先用它
-        sb_root = task.get("sandbox_root")
-        if sb_root:
-            sb_root = canonical_case_path(os.path.abspath(sb_root))
-        cmd = self._build_cmd(thread, ws, task, run, sandbox_root=sb_root)
+        ws, cmd = self._prepare_exec(task, thread, run)
         # #17 STAGE-1：线程存储按任务隔离——新任务与同任务 resume 落在同一 CODEX_HOME，
         # resume 由此读回已持久化线程；配置面物化在本方法 spawn 前同步段
-        #（零 await，无取消竞态；与 _write_stdin_sync 同步先例一致）
+        #（零 await，无取消竞态；与 write_stdin_sync 同步先例一致）
         home = self._thread_home(task)
         self._prepare_thread_home(home)
         env = {**os.environ, "CODEX_HOME": str(home)}
@@ -303,8 +267,8 @@ class CodexAdapter(EngineAdapter):
                 "codex_thread_storage",
                 "按任务 CODEX_HOME 线程存储位置（新任务与 resume 同址；resume 从此读持久线程）",
                 str(home))
-            self._write_stdin_sync(proc, prompt)
-            await self._drain_stdin(proc)
+            write_stdin_sync(proc, prompt)
+            await drain_stdin(proc)
             if self._mcp_tiering is not None:
                 # #20：MCP 依赖观测（并发 drain stderr；required 不可用 → 观测侧终止进程树）
                 observer = self._mcp_tiering.new_observer(
@@ -313,78 +277,19 @@ class CodexAdapter(EngineAdapter):
                     self._observe_stderr(proc, observer,
                                          injected=self._spawn is not None),
                     name="codex-stderr-observe")
-            final_text: str | None = None
-            turn_fail: str | None = None
-
-            async def consume(raw: bytes) -> None:
-                nonlocal final_text, turn_fail
-                text = raw.decode("utf-8", errors="replace").strip()
-                if not text:
-                    return
-                try:
-                    event = json.loads(text)
-                except json.JSONDecodeError:
-                    return  # 非 JSON 行（诊断输出）跳过
-                etype = event.get("type")
-                if etype == "thread.started":
-                    tid = event.get("thread_id") or event.get("id")
-                    if tid:
-                        await hooks.thread_bound(str(tid))
-                elif etype == "item.completed":
-                    item = event.get("item") or {}
-                    itype = item.get("type")
-                    if itype == "agent_message":
-                        final_text = item.get("text") or ""
-                    elif itype in ("reasoning", "error", "function_call_output"):
-                        return
-                    else:
-                        await hooks.side_effect(
-                            itype or "unknown",
-                            json.dumps(item, ensure_ascii=False)[:500],
-                            item.get("path") or item.get("file_path"),
-                        )
-                elif etype in ("turn.failed", "error"):
-                    turn_fail = str(event.get("error") or event.get("message") or text[:300])
-
-            # 分块 read + 自组行缓冲：免疫 StreamReader 默认 64 KiB 行长限制（票 11）：
-            # 单个事件行超限（如大段 agent_message）时 readline() 会抛
-            # "Separator is not found, and chunk exceed the limit"
-            linebuf = b""
-            while True:
-                chunk = await proc.stdout.read(65536)
-                if not chunk:
-                    break
-                linebuf += chunk
-                while b"\n" in linebuf:
-                    raw_line, linebuf = linebuf.split(b"\n", 1)
-                    await consume(raw_line)
-            if linebuf:
-                await consume(linebuf)  # EOF 后残留行可能不以换行结尾
-            rc = await proc.wait()
-            if observer is not None:
-                # #20：stderr 已由观测任务 drain；尾部过滤 MCP 噪声，required 失败 fast-fail
-                err_tail = filter_mcp_startup_lines(
-                    await stderr_task)[-500:].strip()
-                if observer.required_failed is not None:
-                    raise EngineError(observer.failure_message)
-            else:
-                err_tail = (await self._read_stderr(proc))[-500:].strip()
-            if turn_fail:
-                raise EngineError(
-                    f"codex 轮次失败：{turn_fail}"
-                    + (f"（stderr 尾部 {err_tail}）" if err_tail else "")
-                )
-            if rc != 0:
-                raise EngineError(f"codex 退出码 {rc}（{err_tail or '无 stderr'}）")
-            return final_text if final_text else "（codex 未产出最终回复）"
+            sink = _CodexEventSink(hooks)
+            # 分块 read + 自组行缓冲（_runtime.pump_lines）：免疫 StreamReader 默认
+            # 64 KiB 行长限制（票 11）；JSON 事件方言解析在 sink（本 adapter）
+            await pump_lines(proc.stdout, sink.feed)
+            return await self._finalize(proc, observer, stderr_task, sink)
         except asyncio.CancelledError:
             # 取消/关停：终止子进程树后原样抛出（Dispatcher 落 cancelled/interrupted）
-            self._kill_tree(proc, injected=self._spawn is not None)
+            _kill_tree(proc, injected=self._spawn is not None)
             self._discard_stderr_task(stderr_task)  # #20：收尾未完成的 stderr 观测任务
             raise
         except BaseException:
             # 其他崩溃路径（EngineError / 解析异常等）：同样终止子进程树，防孤儿 CLI 残留
-            self._kill_tree(proc, injected=self._spawn is not None)
+            _kill_tree(proc, injected=self._spawn is not None)
             self._discard_stderr_task(stderr_task)  # #20：收尾未完成的 stderr 观测任务
             raise
 
@@ -435,6 +340,27 @@ class CodexAdapter(EngineAdapter):
                     shutil.copytree(src, dst)
                 except OSError:
                     logger.warning("任务 CODEX_HOME 物化 %s/ 目录失败：%s", name, src)
+
+    def _prepare_exec(self, task: dict[str, Any], thread: str | None,
+                      run: dict[str, Any]) -> tuple[str, list[str]]:
+        """spawn 前准备：workspace 校验/绝对化/T18 大小写恢复 + sandbox_root → (ws, cmd)。
+
+        引擎命令构造留在本 adapter（#79 硬边界）；本 helper 只做启动参数准备。"""
+        ws = task.get("workspace")
+        if not ws or not os.path.isdir(ws):
+            raise EngineError(f"workspace 缺席或不是目录：{ws!r}")
+            # -C must be an absolute path: the child cwd is the task workspace itself, and a
+            # relative -C would be re-resolved against that cwd (workspace\<id>\workspace\<id>)
+            # and codex would fail with "The system cannot find the specified path" (os error 3).
+        ws = os.path.abspath(ws)
+        # T18：台账可能落小写（casefold 台账 key）；-C 入沙箱前恢复盘上真实大小写
+        ws = canonical_case_path(ws)
+        # T18：任务级单一可写根（覆盖共享 .git + worktree），-C 优先用它
+        sb_root = task.get("sandbox_root")
+        if sb_root:
+            sb_root = canonical_case_path(os.path.abspath(sb_root))
+        cmd = self._build_cmd(thread, ws, task, run, sandbox_root=sb_root)
+        return ws, cmd
 
     def _build_cmd(
         self,
@@ -492,26 +418,28 @@ class CodexAdapter(EngineAdapter):
 
         return await asyncio.to_thread(_spawn)
 
-    @staticmethod
-    def _write_stdin_sync(proc: Any, prompt: str) -> None:
-        if proc.stdin is not None:
-            proc.stdin.write(prompt.encode("utf-8"))
-
-    @staticmethod
-    async def _drain_stdin(proc: Any) -> None:
-        if proc.stdin is None:
-            return
-        await proc.stdin.drain()
-        closed = proc.stdin.close()  # 真实 asyncio 管道 close() 同步；fake 可能 async——两者兼容
-        if asyncio.iscoroutine(closed):
-            await closed
-
-    @staticmethod
-    async def _read_stderr(proc: Any) -> str:
-        if proc.stderr is None:
-            return ""
-        raw = await proc.stderr.read()
-        return raw.decode("utf-8", errors="replace") if raw else ""
+    async def _finalize(self, proc: Any, observer: Any,
+                        stderr_task: asyncio.Task | None,
+                        sink: _CodexEventSink) -> str:
+        """收尾判定：stderr 尾部（观测路径先滤 MCP 噪声，required 失败 fast-fail）→
+        轮次失败 / 非零退出 → EngineError；否则最终回复（最后一条 agent_message 胜出）。"""
+        rc = await proc.wait()
+        if observer is not None:
+            # #20：stderr 已由观测任务 drain；尾部过滤 MCP 噪声，required 失败 fast-fail
+            err_tail = filter_mcp_startup_lines(
+                await stderr_task)[-500:].strip()
+            if observer.required_failed is not None:
+                raise EngineError(observer.failure_message)
+        else:
+            err_tail = (await read_stderr(proc))[-500:].strip()
+        if sink.turn_fail:
+            raise EngineError(
+                f"codex 轮次失败：{sink.turn_fail}"
+                + (f"（stderr 尾部 {err_tail}）" if err_tail else "")
+            )
+        if rc != 0:
+            raise EngineError(f"codex 退出码 {rc}（{err_tail or '无 stderr'}）")
+        return sink.final_text if sink.final_text else "（codex 未产出最终回复）"
 
     async def _observe_stderr(self, proc: Any, observer: Any, *,
                               injected: bool) -> str:
@@ -530,7 +458,7 @@ class CodexAdapter(EngineAdapter):
                 line, buf = buf.split(b"\n", 1)
                 await observer.feed_line(line.decode("utf-8", errors="replace"))
             if observer.required_failed is not None:
-                self._kill_tree(proc, injected=injected)
+                _kill_tree(proc, injected=injected)
                 break
         if buf:
             await observer.feed_line(buf.decode("utf-8", errors="replace"))
@@ -543,21 +471,3 @@ class CodexAdapter(EngineAdapter):
             return
         task.cancel()
         task.add_done_callback(_consume_cancelled_task)
-
-    @staticmethod
-    def _kill_tree(proc: Any, *, injected: bool) -> None:
-        if proc is None:
-            return
-        with suppress(ProcessLookupError):
-            proc.kill()
-        if injected:
-            return  # 测试注入的 fake proc 无真实 PID，不 taskkill
-        pid = getattr(proc, "pid", None)
-        if not pid:
-            return
-        kw: dict[str, Any] = {"capture_output": True, "timeout": 5}
-        cfn = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if cfn:
-            kw["creationflags"] = cfn
-        with suppress(Exception):
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False, **kw)

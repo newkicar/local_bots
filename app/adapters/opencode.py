@@ -30,9 +30,9 @@ CLI 契约（本机实测 v2.6.7：opencode --help / opencode run --help，
 线程存储：opencode 会话数据由后台服务按项目目录持久化；本适配器不管理其存储，
 只上报/复用 session id（与 codex 的任务级 CODEX_HOME 物化不同，无需物化）。
 
-_PopenBridge/_PopenPipe/_PopenStdin/_kill_tree 与 codex.py 同构（Windows proactor
-下 asyncio.create_subprocess_exec 报 WinError 5 的线程池 + 同步 Popen 规避）；
-保持本模块自包含（并行开发隔离），共享模块抽取留待后续重构。
+进程门面（_PopenBridge/_PopenPipe/_PopenStdin）、_kill_tree 与分块 pump 统一在
+app/adapters/_runtime.py（#79 抽取，与 codex/cline 同源；Windows proactor 下
+asyncio.create_subprocess_exec 报 WinError 5 的线程池 + 同步 Popen 规避见该模块）。
 """
 from __future__ import annotations
 
@@ -41,16 +41,18 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from typing import Any
 
+from app.adapters._runtime import (
+    SpawnFn,
+    _kill_tree,
+    _PopenBridge,
+    drain_stdin,
+    pump_lines,
+    read_stderr,
+    write_stdin_sync,
+)
 from app.adapters.base import EngineAdapter, EngineError, RunHooks
-
-# 鸭子类型 spawn（同 codex.py SpawnFn 形态）：spawn(cmd, cwd, env) -> async proc
-# （proc：stdout.read(n) 分块读 / stderr.read() / stdin.write()+drain()+close() /
-#  wait() / kill() / pid）；测试注入 fake，不碰真进程
-SpawnFn = Callable[[list[str], str, dict[str, str] | None], Awaitable[Any]]
 
 
 def _tool_path(tool_input: Any) -> str | None:
@@ -62,75 +64,6 @@ def _tool_path(tool_input: Any) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
-
-
-class _PopenPipe:
-    """单根 Popen 管道：阻塞 read 经线程池执行（同 codex.py）。
-
-    os.read 有数据即返回（短读，至多 n 字节），与 asyncio StreamReader 分块语义
-    一致；read(-1) 读到 EOF 为止。
-    """
-
-    def __init__(self, raw: Any) -> None:
-        self._fd = raw.fileno()
-
-    async def read(self, n: int = -1) -> bytes:
-        return await asyncio.get_running_loop().run_in_executor(None, self._read_sync, n)
-
-    def _read_sync(self, n: int) -> bytes:
-        if n < 0:
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(self._fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        return os.read(self._fd, n)
-
-
-class _PopenStdin:
-    """Popen stdin：write 同步阻塞、drain 空操作、close 同步（同 codex.py）。"""
-
-    def __init__(self, raw: Any) -> None:
-        self._raw = raw
-
-    def write(self, data: bytes) -> None:
-        self._raw.write(data)
-
-    async def drain(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self._raw.close()
-
-
-class _PopenBridge:
-    """同步 subprocess.Popen 的异步进程面（OpenCodeAdapter.execute() 使用）。
-
-    背景同 codex.py：Python 3.14 Windows proactor 下
-    asyncio.create_subprocess_exec 报 WinError 5，改线程池 + 同步 Popen。
-    只覆盖适配器实际用到的接口：stdout 分块 read、stderr read、wait、kill、pid、
-    stdin write/drain/close；注入的 spawner（测试）不走本桥。
-    """
-
-    def __init__(self, proc: subprocess.Popen) -> None:
-        self._proc = proc
-        self.stdin = _PopenStdin(proc.stdin) if proc.stdin is not None else None
-        self.stdout = _PopenPipe(proc.stdout) if proc.stdout is not None else None
-        self.stderr = _PopenPipe(proc.stderr) if proc.stderr is not None else None
-        self.pid = proc.pid
-
-    @property
-    def returncode(self) -> int | None:
-        return self._proc.returncode
-
-    def kill(self) -> None:
-        self._proc.kill()
-
-    async def wait(self) -> int:
-        rc = await asyncio.get_running_loop().run_in_executor(None, self._proc.wait)
-        return rc if rc is not None else 0
 
 
 class _EventCollector:
@@ -259,20 +192,22 @@ class OpenCodeAdapter(EngineAdapter):
         proc = None
         try:
             proc = await self._start(cmd, ws)
-            self._write_stdin_sync(proc, prompt)
-            await self._drain_stdin(proc)
+            write_stdin_sync(proc, prompt)
+            await drain_stdin(proc)
             collector = _EventCollector(hooks)
-            await self._pump_stdout(proc, collector)
+            # 分块 read + 自组行缓冲（_runtime.pump_lines）：免疫 64 KiB 行长限制
+            #（票 11：单个事件行超限——如大段工具输出——readline() 会抛）
+            await pump_lines(proc.stdout, collector.feed)
             rc = await proc.wait()
-            err_tail = (await self._read_stderr(proc))[-500:].strip()
+            err_tail = (await read_stderr(proc))[-500:].strip()
             return self._final_result(collector, rc, err_tail)
         except asyncio.CancelledError:
             # 取消/关停：终止子进程树后原样抛出（Dispatcher 落 cancelled/interrupted）
-            self._kill_tree(proc, injected=self._spawn is not None)
+            _kill_tree(proc, injected=self._spawn is not None)
             raise
         except BaseException:
             # 其他崩溃路径（EngineError / 解析异常等）：同样终止子进程树，防孤儿 CLI 残留
-            self._kill_tree(proc, injected=self._spawn is not None)
+            _kill_tree(proc, injected=self._spawn is not None)
             raise
 
     async def reconcile_running(self, task: dict[str, Any], run: dict[str, Any],
@@ -299,21 +234,6 @@ class OpenCodeAdapter(EngineAdapter):
         if resume_note:
             prompt = f"{prompt}\n[恢复备注] {resume_note}" if prompt else f"[恢复备注] {resume_note}"
         return prompt
-
-    async def _pump_stdout(self, proc: Any, collector: _EventCollector) -> None:
-        """分块 read + 自组行缓冲：免疫 StreamReader 默认 64 KiB 行长限制
-        （同 codex 票 11：单个事件行超限——如大段工具输出——readline() 会抛）。"""
-        linebuf = b""
-        while True:
-            chunk = await proc.stdout.read(65536)
-            if not chunk:
-                break
-            linebuf += chunk
-            while b"\n" in linebuf:
-                raw_line, linebuf = linebuf.split(b"\n", 1)
-                await collector.feed(raw_line)
-        if linebuf:
-            await collector.feed(linebuf)  # EOF 后残留行可能不以换行结尾
 
     @staticmethod
     def _final_result(collector: _EventCollector, rc: int, err_tail: str) -> str:
@@ -373,42 +293,3 @@ class OpenCodeAdapter(EngineAdapter):
             return _PopenBridge(subprocess.Popen(argv, **kwargs))
 
         return await asyncio.to_thread(_spawn)
-
-    @staticmethod
-    def _write_stdin_sync(proc: Any, prompt: str) -> None:
-        if proc.stdin is not None:
-            proc.stdin.write(prompt.encode("utf-8"))
-
-    @staticmethod
-    async def _drain_stdin(proc: Any) -> None:
-        if proc.stdin is None:
-            return
-        await proc.stdin.drain()
-        closed = proc.stdin.close()  # 真实 asyncio 管道 close() 同步；fake 可能 async——两者兼容
-        if asyncio.iscoroutine(closed):
-            await closed
-
-    @staticmethod
-    async def _read_stderr(proc: Any) -> str:
-        if proc.stderr is None:
-            return ""
-        raw = await proc.stderr.read()
-        return raw.decode("utf-8", errors="replace") if raw else ""
-
-    @staticmethod
-    def _kill_tree(proc: Any, *, injected: bool) -> None:
-        if proc is None:
-            return
-        with suppress(ProcessLookupError):
-            proc.kill()
-        if injected:
-            return  # 测试注入的 fake proc 无真实 PID，不 taskkill
-        pid = getattr(proc, "pid", None)
-        if not pid:
-            return
-        kw: dict[str, Any] = {"capture_output": True, "timeout": 5}
-        cfn = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if cfn:
-            kw["creationflags"] = cfn
-        with suppress(Exception):
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False, **kw)
