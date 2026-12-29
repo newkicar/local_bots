@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import vocabulary
+from app.agents.catalog import AGENT_STATUSES
 from app.factory.dashboard import _suggested_action
 from app.factory.store import _ISSUE_TRANSITIONS
 from app.main import create_app
@@ -759,6 +760,19 @@ def test_vocabulary_endpoint_publishes_backend_tables():
     # 漂移护栏：_suggested_action 的全部输出都有标签（新枚举词未登记 → 红）
     for st in ("WAITING_HUMAN", "RECOVERING", "RECOVERY_VERIFYING", None, "SOMETHING_NEW"):
         assert _suggested_action(st) in action_labels, st
+    # #112：agent 状态标签经清单发布（登记处 = 本模块 AGENT_STATUS_LABELS；
+    # 前端 agentStatusLabel 零改动消费。键集与 catalog 单一来源的一致性由专测锁定）
+    assert v["agent_status_labels"] == vocabulary.AGENT_STATUS_LABELS
+    assert set(v["agent_status_labels"]) == set(AGENT_STATUSES)
+
+
+def test_agent_status_labels_keyset_matches_catalog():
+    """#112 护栏：AGENT_STATUS_LABELS 键集 == catalog.AGENT_STATUSES（单一来源）。
+
+    新增 agent 状态未登记标签 → 红（强制同步登记处，防手抄漂移）；反向同理：
+    登记了 catalog 没有的状态 → 红。文案建议值见 issue #112（改文案须 PR 说明）。
+    """
+    assert frozenset(vocabulary.AGENT_STATUS_LABELS) == frozenset(AGENT_STATUSES)
 
 
 def test_app_js_has_no_manual_mirror_sets():
@@ -858,7 +872,7 @@ _AGENT_PANEL_DRIVER_JS = r"""(async () => {
     }
     return realFetch(p, o);
   };
-  await loadVocabulary();  // manifest 注入：含 agent_status_labels（模拟后端登记）+ 故意缺码
+  await loadVocabulary();  // 真后端清单注入：#112 已发布 agent_status_labels 七态（不再模拟）
   switchPanel("agents");   // tab 路径：面板切换 → refreshAgents 全量渲染
   await new Promise((r) => setTimeout(r, 30));
   const box = document.getElementById("agent-list");
@@ -868,8 +882,10 @@ _AGENT_PANEL_DRIVER_JS = r"""(async () => {
   const grouped = heads.length === 3 && cards.length === 3;  // 三状态 → 三组头 + 三卡
   const h0 = heads.length ? heads[0].innerHTML : "";
   const h2 = heads.length === 3 ? heads[2].innerHTML : "";
-  const vocabLabel = h0.indexOf("待审批") >= 0;             // 标签来自词表清单字段
-  const fallbackRaw = h2.indexOf(">disabled</span>") >= 0;   // 未登记码如实回退原状态码
+  const vocabLabel = h0.indexOf("待审批") >= 0;             // 登记码 → 中文（真清单，#112 后端发布）
+  const disabledLabel = h2.indexOf("已停用") >= 0;          // #112：disabled 由回退原码转为登记中文
+  // 表外码如实回退原状态码，不造假标签（同 #92 srcLabel 对照纪律）
+  const fallbackRaw = agentStatusLabel("never_registered_code") === "never_registered_code";
   const cardOf = (aid) => cards.find((c) => c.innerHTML.indexOf(aid) >= 0);
   const cNew = cardOf("codex:newone"), cWork = cardOf("codex:worker");
   const newoneOps = !!cNew && cNew.innerHTML.indexOf('data-act="approve"') >= 0
@@ -886,8 +902,8 @@ _AGENT_PANEL_DRIVER_JS = r"""(async () => {
   const want = ["/api/agents/codex%3Anewone/approve", "/api/agents/codex%3Anewone/reject",
     "/api/agents/codex%3Aworker/disable", "/api/agents/jarvis%3Adefault/enable"];
   const opsOk = want.every((w) => posts.indexOf(w) >= 0);
-  process.stdout.write(JSON.stringify({ grouped, vocabLabel, fallbackRaw, newoneOps, workerToggle, opsOk, posts }));
-  process.exit(grouped && vocabLabel && fallbackRaw && newoneOps && workerToggle && opsOk ? 0 : 1);
+  process.stdout.write(JSON.stringify({ grouped, vocabLabel, disabledLabel, fallbackRaw, newoneOps, workerToggle, opsOk, posts }));
+  process.exit(grouped && vocabLabel && disabledLabel && fallbackRaw && newoneOps && workerToggle && opsOk ? 0 : 1);
 })().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e)); process.exit(2); });"""
 
 _AGENT_FIXTURE_JS = r"""const AGENTS_FIXTURE = [
@@ -909,16 +925,16 @@ _AGENT_FIXTURE_JS = r"""const AGENTS_FIXTURE = [
 
 def test_agent_catalog_panel_four_operations():
     """#93（DOM 桩 driver）：列表按状态分组渲染 + 审批/拒绝/启停四操作各打各的
-    /api/agents 端点；状态标签消费词表清单 agent_status_labels（模拟后端登记即
-    自动生效——字段缺口已 PR 标注），未登记码如实回退原状态码（不造假标签）。"""
+    /api/agents 端点；状态标签消费词表清单 agent_status_labels——#112 后端已真实
+    发布七态，本测用真清单端到端验证「登记 → 发布 → 前端零改动渲染中文」；
+    表外码如实回退原状态码（不造假标签）。"""
     node = shutil.which("node")
     if not node:
         pytest.skip("node unavailable; cannot run DOM-stub regression")
     src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
     manifest = _vocabulary_manifest("web93drv")
-    # 清单暂不发布 agent 状态标签（字段缺口，后端另单）：此处模拟「后端已登记」
-    # 验证前端消费机制（#92 纪律：登记 → 发布 → 前端零改动自动生效）；disabled 故意缺码
-    manifest["agent_status_labels"] = {"pending_review": "待审批", "available": "可用"}
+    # #112 前此处模拟注入 agent_status_labels（字段缺口，后端另单）；现已收口——
+    # 真清单直用，disabled 等七态均渲染后端中文标签；回退对照改用表外码（driver 内）
     d = os.path.join(BASE, "dom-agents")
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
@@ -931,7 +947,8 @@ def test_agent_catalog_panel_four_operations():
     assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
     rep = json.loads(out)
     assert rep["grouped"], "list must render grouped by status (3 groups + 3 cards): " + out
-    assert rep["vocabLabel"], "status label must come from the vocabulary manifest: " + out
+    assert rep["vocabLabel"], "registered status label must come from the real vocabulary manifest: " + out
+    assert rep["disabledLabel"], "newly registered status (disabled) must render its Chinese label: " + out
     assert rep["fallbackRaw"], "unregistered status code must fall back to raw code: " + out
     assert rep["newoneOps"], "agent card must carry approve/reject/disable actions: " + out
     assert rep["workerToggle"], "disabled agent toggle must offer enable: " + out
