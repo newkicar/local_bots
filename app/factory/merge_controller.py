@@ -345,6 +345,7 @@ class MergeController:
         repo = issue["repo_id"]
         merge = await self._store.record_merge(
             repo, base_ref, pr_number, head,
+            issue_id=issue_id,
             idem_key=f"merge-recorded:{issue_id}:{head}")
         # 两段迁移：状态机禁止 WAITING_CI→MERGING 直连（先 MERGE_READY 再 MERGING）
         await self._store.transition_issue(
@@ -402,14 +403,18 @@ class MergeController:
             await self._store.append_event(
                 "merge_uncertain", issue_id, "MERGING", "BLOCKED",
                 idem_key=f"merge-uncertain-event:{issue_id}:{head}",
-                result=f"pr={pr_number};head={head}")
+                result=f"pr={pr_number};head={head}",
+                pr_number=pr_number, head_sha=head)
             # 票 22：终态 BLOCKED 回推（fail 隔离，见 reporting.py）
             if self._reporter is not None:
                 await self._reporter.report_issue(issue_id)
             return {"merged": False, "reason": "merge-uncertain"}
+        # #75 Q8：merged_sha（合并提交 sha）落合并台账（merge 结果唯一
+        # owner）；merged 事件本身保持纯迁移证据（不带类型化列）。
         await self._store.set_merge_state(
             merge["merge_id"], "merged",
-            idem_key=f"merge-merged:{issue_id}:{head}")
+            idem_key=f"merge-merged:{issue_id}:{head}",
+            merged_sha=merged_sha)
         await self._store.transition_issue(
             issue_id, "VERIFYING_BASE",
             idem_key=f"verifying-base:{issue_id}:{head}")

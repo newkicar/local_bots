@@ -759,7 +759,8 @@ class FactoryScheduler:
             "task_created", issue_id, "CLAIMED", "DEVELOPING",
             idem_key=f"task-created:{issue_id}",
             result=(f"task_id={task_id};run_id={run_id};"
-                    f"branch={branch};worktree={rec['path']}"))
+                    f"branch={branch};worktree={rec['path']}"),
+            task_id=task_id, run_id=run_id)
         await self._store.transition_issue(
             issue_id, "DEVELOPING", idem_key=f"dispatch-developing:{issue_id}")
         self._task_issue[task_id] = issue_id
@@ -1167,7 +1168,8 @@ class FactoryScheduler:
         await self._store.append_event(
             "pr_open", issue_id, "PR_OPEN", "PR_OPEN",
             idem_key=f"pr-opened:{issue_id}:{token}",
-            result=f"pr={pr['url']};number={pr['number']}")
+            result=f"pr={pr['url']};number={pr['number']}",
+            pr_number=pr["number"])
         # T11：PR head 稳定后自动派发独立评审任务
         try:
             review = await self._dispatch_review(issue_id, task_id, pr["number"])
@@ -1261,7 +1263,8 @@ class FactoryScheduler:
             "review_task_created", issue_id, from_state, "REVIEWING",
             idem_key=f"review-created:{issue_id}:{review_task_id}",
             result=(f"review_task_id={review_task_id};pr_number={pr_number};"
-                    f"head_sha={head_sha}"))
+                    f"head_sha={head_sha}"),
+            pr_number=pr_number, head_sha=head_sha)
         return {"review_task_id": review_task_id}
 
     async def finish_review_task(self, review_task_id: str) -> dict[str, Any] | None:
@@ -1336,7 +1339,8 @@ class FactoryScheduler:
             "review_passed" if to_state == "WAITING_CI" else "review_failed",
             issue_id, from_state, to_state,
             idem_key=idem,
-            result=result)
+            result=result,
+            pr_number=ctx["pr_number"], head_sha=current_head)
         return {"finished": True, "issue_id": issue_id,
                 "task_id": review_task_id, "to_state": to_state}
 
@@ -1987,7 +1991,9 @@ class FactoryScheduler:
             result=(f"task_id={new_task['task_id']};retry={retries};"
                     f"prev_error={redact_secrets(str(task.get('error') or 'unknown'))[:80]};"
                     f"path={path};snapshot={snapshot_status(snapshot)}"
-                    f"{extra}"))
+                    f"{extra}"),
+            task_id=new_task["task_id"],
+            run_id=new_task["runs"][-1]["run_id"])
         return f"retry-{retries}"
 
     async def _reconcile_review_side(self, row: dict[str, Any]) -> str:

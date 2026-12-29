@@ -165,7 +165,10 @@ class TestRetrySnapshotScheduler:
         assert res.split(";")[0].removeprefix("task_id=") == dev, "resume 复用同 task"
         assert ";path=resume;" in res
         assert ";snapshot=ok" in res
+        # #75：retry 事件写类型化 Fact 列（task_id/run_id）
+        assert evs[0]["task_id"] == dev
         got = await tm.get_task(dev)
+        assert evs[0]["run_id"] == got["runs"][-1]["run_id"]
         assert got["status"] == "queued"
         assert got["runs"][-1]["origin"] == "followup"
         assert "进度快照" in got["instruction"]

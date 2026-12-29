@@ -6,8 +6,11 @@
 - factory_issue    issue 状态机；每次迁移写事件流水
 - factory_issue_dependency 显式依赖边（T09 DAG 校验；(repo, issue, depends_on) 唯一）
 - factory_worktree worktree 台账（path 唯一）
-- factory_merge    合并台账（(repo, pr_number, head_sha) 唯一）
-- factory_event    事件流水（幂等键 + ts + 前后状态 + 结果/重试时间，可回放可审计）
+- factory_merge    合并台账（(repo, pr_number, head_sha) 唯一；#75 Q8：
+                   issue_id / merged_sha 列，merge 结果唯一 owner）
+- factory_event    事件流水（幂等键 + ts + 前后状态 + 结果/重试时间，可回放可审计；
+                   #75：task_id / run_id / pr_number / head_sha 类型化 Fact 列，
+                   result prose 保留为人读证据、解析行为退役）
 - factory_lease    资源租约（仅持租者可释放/续期；超时可抢）
 - factory_testing_config #70 每仓库测试战役配置（JSON；缺省合并后热生效）
 - factory_campaign #70 测试战役（目标 SHA 钉死；trigger_source 记录触发来源）
@@ -34,8 +37,10 @@ DONE → CLEANUP_ELIGIBLE → CLEANED
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -303,10 +308,15 @@ CREATE TABLE IF NOT EXISTS factory_merge(
     pr_number INTEGER NOT NULL,
     head_sha TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'created',
+    issue_id TEXT,
+    merged_sha TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(repo_id, pr_number, head_sha)
 );
+-- 注意：idx_factory_merge_issue 不在此处建——旧库 factory_merge 尚无
+-- issue_id 列（ALTER 迁移在 executescript 之后），索引创建随
+-- _migrate_typed_fact_columns 在补列后进行（新库亦经该助手补齐）。
 CREATE TABLE IF NOT EXISTS factory_event(
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -316,7 +326,11 @@ CREATE TABLE IF NOT EXISTS factory_event(
     result TEXT,
     retry_at TEXT,
     idem_key TEXT,
-    ts TEXT NOT NULL
+    ts TEXT NOT NULL,
+    task_id TEXT,
+    run_id TEXT,
+    pr_number INTEGER,
+    head_sha TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_event_idem
     ON factory_event(kind, object_id, idem_key);
@@ -389,6 +403,86 @@ CREATE INDEX IF NOT EXISTS idx_factory_defect_repo
     ON factory_defect(repo_id, dedup_key);
 """
 
+# ---------- #75 Event Ledger 类型化 Fact ----------
+
+#: Fact 词表：facts_for 返回的固定键集（代码化，非开放字典；ADR-0009）。
+#: 四族事实——任务（task_id/run_id/retry_count）、PR（pr_number）、
+#: 评审（review_head）、合并（merge_id/merge_state/merged_sha/merge_head_sha，
+#: 经 factory_merge 连接读取——存储归属仍是台账，读路径统一经 store）。
+FACT_KEYS: tuple[str, ...] = (
+    "task_id", "run_id", "retry_count",
+    "pr_number", "review_head",
+    "merge_id", "merge_state", "merged_sha", "merge_head_sha",
+)
+
+# 回填 shim 专用：旧正则的最后一次使用（私有副本，与各消费方正则同构；
+# PR ② reader 全量切换后，随 PR ③ #77 整体删除——reader 不再解析 result prose）。
+_BACKFILL_TASK_ID_RE = re.compile(r"task_id=(T[0-9a-f]{12})")
+_BACKFILL_RUN_ID_RE = re.compile(r"run_id=([^;]+)")
+_BACKFILL_PR_OPEN_RE = re.compile(r"number=(\d+)")
+_BACKFILL_PR_NUM_RE = re.compile(r"pr_number=(\d+)")
+_BACKFILL_HEAD_SHA_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
+_BACKFILL_INTEG_RE = re.compile(r"pr=(\d+|None);sha=([^;\s]+)")
+_BACKFILL_UNCERTAIN_RE = re.compile(r"pr=(\d+);head=([^;\s]+)")
+_BACKFILL_MERGED_RE = re.compile(r"sha=([^;\s]+);pr=(\d+)")
+
+
+def _bf_task_id(result: str, _idem: str | None) -> str | None:
+    m = _BACKFILL_TASK_ID_RE.search(result)
+    return m.group(1) if m else None
+
+
+def _bf_run_id(result: str, _idem: str | None) -> str | None:
+    m = _BACKFILL_RUN_ID_RE.search(result)
+    return m.group(1) if m else None
+
+
+def _bf_pr_open(result: str, _idem: str | None) -> int | None:
+    m = _BACKFILL_PR_OPEN_RE.search(result)
+    return int(m.group(1)) if m else None
+
+
+def _bf_review_pr(result: str, _idem: str | None) -> int | None:
+    m = _BACKFILL_PR_NUM_RE.search(result)
+    return int(m.group(1)) if m else None
+
+
+def _bf_head_sha(result: str, _idem: str | None) -> str | None:
+    m = _BACKFILL_HEAD_SHA_RE.search(result)
+    return m.group(1) if m else None
+
+
+def _bf_integ(result: str) -> tuple[Any, Any]:
+    """integration_failed prose → (pr_number | None, head_sha)；pr=None 合法。"""
+    m = _BACKFILL_INTEG_RE.search(result)
+    if m is None:
+        return None, None
+    pr = None if m.group(1) == "None" else int(m.group(1))
+    return pr, m.group(2)
+
+
+def _bf_integ_pr(result: str, _idem: str | None) -> int | None:
+    return _bf_integ(result)[0]
+
+
+def _bf_integ_head(result: str, _idem: str | None) -> str | None:
+    return _bf_integ(result)[1]
+
+
+def _bf_uncertain(result: str) -> tuple[Any, Any]:
+    m = _BACKFILL_UNCERTAIN_RE.search(result)
+    if m is None:
+        return None, None
+    return int(m.group(1)), m.group(2)
+
+
+def _bf_uncertain_pr(result: str, _idem: str | None) -> int | None:
+    return _bf_uncertain(result)[0]
+
+
+def _bf_uncertain_head(result: str, _idem: str | None) -> str | None:
+    return _bf_uncertain(result)[1]
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
@@ -444,6 +538,35 @@ class FactoryStore:
                 await self._db.execute(
                     f"ALTER TABLE factory_issue ADD COLUMN {col} {col_type}")
                 await self._db.commit()
+        # #75 Event Ledger 类型化 Fact：旧库补齐 Fact 列 + 索引（幂等）
+        await self._migrate_typed_fact_columns()
+
+    async def _migrate_typed_fact_columns(self) -> None:
+        """#75：旧库补齐 factory_event Fact 列 / factory_merge 归属列 + 索引。
+
+        沿用 init() 既有 PRAGMA table_info + ALTER TABLE ADD COLUMN 幂等
+        模式；新库由 _SCHEMA 直接建全列，此处守卫不触发（ADR-0009 Q4）。
+        """
+        async with self._db.execute("PRAGMA table_info(factory_event)") as cur:
+            ev_cols = {r[1] for r in await cur.fetchall()}
+        for col, col_type in (("task_id", "TEXT"), ("run_id", "TEXT"),
+                               ("pr_number", "INTEGER"), ("head_sha", "TEXT")):
+            if col not in ev_cols:
+                await self._db.execute(
+                    f"ALTER TABLE factory_event ADD COLUMN {col} {col_type}")
+                await self._db.commit()
+        # #75 Q8：merge 结果唯一 owner（issue_id 归属 + 合并提交 sha）
+        async with self._db.execute("PRAGMA table_info(factory_merge)") as cur:
+            merge_cols = {r[1] for r in await cur.fetchall()}
+        for col in ("issue_id", "merged_sha"):
+            if col not in merge_cols:
+                await self._db.execute(
+                    f"ALTER TABLE factory_merge ADD COLUMN {col} TEXT")
+                await self._db.commit()
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_factory_merge_issue "
+            "ON factory_merge(issue_id)")
+        await self._db.commit()
 
     async def close(self) -> None:
         if self._db is not None:
@@ -1092,11 +1215,20 @@ class FactoryStore:
     _MERGE_COLS = (
         "merge_id", "repo_id", "base_ref", "pr_number", "head_sha",
         "state", "created_at", "updated_at",
+        # #75 Q8：merge 结果唯一 owner（issue_id 归属 + 合并提交 sha）
+        "issue_id", "merged_sha",
     )
 
     async def record_merge(self, repo_id: str, base_ref: str, pr_number: int,
-                           head_sha: str, *, idem_key: str | None = None) -> dict[str, Any]:
-        """登记合并（repo+pr+head_sha 唯一去重）；首次登记写 created 事件。"""
+                           head_sha: str, *, issue_id: str | None = None,
+                           idem_key: str | None = None) -> dict[str, Any]:
+        """登记合并（repo+pr+head_sha 唯一去重）；首次登记写 created 事件。
+
+        #75 Q8：issue_id 随台账行落库（merge 结果唯一 owner）；
+        merged_sha（合并提交 sha）在合并确认时经 set_merge_state 写入。
+        head_sha 是合并时锁定的 PR head——与 merged_sha 严格区分，
+        两 SHA 不得交叉比对（janitor merged-verified 纪律）。
+        """
         async with self.db.execute(
             "SELECT merge_id FROM factory_merge "
             "WHERE repo_id=? AND pr_number=? AND head_sha=?",
@@ -1112,9 +1244,11 @@ class FactoryStore:
             ts = _now()
             await self.db.execute(
                 "INSERT INTO factory_merge("
-                "merge_id, repo_id, base_ref, pr_number, head_sha, state, created_at, updated_at) "
-                "VALUES(?,?,?,?,?, 'created', ?, ?)",
-                (merge_id, repo_id, base_ref, pr_number, head_sha, ts, ts),
+                "merge_id, repo_id, base_ref, pr_number, head_sha, issue_id, "
+                "state, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?, 'created', ?, ?)",
+                (merge_id, repo_id, base_ref, pr_number, head_sha, issue_id,
+                 ts, ts),
             )
             await self._insert_event("merge", merge_id, None, "created", idem_key)
             await self.db.commit()
@@ -1158,17 +1292,27 @@ class FactoryStore:
         return [dict(zip(self._MERGE_COLS, r)) for r in rows]
 
     async def set_merge_state(self, merge_id: str, state: str, *,
-                              idem_key: str | None = None) -> dict[str, Any]:
-        """更新合并状态；写事件流水（同幂等键重放不重复）。"""
+                              idem_key: str | None = None,
+                              merged_sha: str | None = None) -> dict[str, Any]:
+        """更新合并状态；写事件流水（同幂等键重放不重复）。
+
+        #75 Q8：merged_sha（合并提交 sha）在合并确认时随本方法写入台账
+        （与 head_sha 严格区分，两 SHA 不得交叉比对）；CAS 语义不变。
+        """
         got = await self.get_merge(merge_id)
         if got is None:
             raise KeyError(f"merge not found: {merge_id}")
         if idem_key is not None and await self._event_exists("merge", merge_id, idem_key):
             return got
+        merged_part = ""
+        merged_params: tuple[Any, ...] = ()
+        if merged_sha is not None:
+            merged_part = ", merged_sha=?"
+            merged_params = (merged_sha,)
         cur = await self.db.execute(
-            "UPDATE factory_merge SET state=?, updated_at=? "
+            "UPDATE factory_merge SET state=?, updated_at=?" + merged_part + " "
             "WHERE merge_id=? AND state=?",
-            (state, _now(), merge_id, got["state"]),
+            (state, _now(), *merged_params, merge_id, got["state"]),
         )
         if (cur.rowcount or 0) != 1:
             raise ConcurrentModificationError(
@@ -1443,9 +1587,12 @@ class FactoryStore:
         return got2
 
     # ---------- 事件流水 ----------
+    # #75：类型化 Fact 列随事件读出（加法变更——reader 按键取值不受影响；
+    # result prose 仍是证据，列是事实，无双真值来源，ADR-0009 Q2/Q7）。
     _EVENT_COLS = (
         "event_id", "kind", "object_id", "from_state", "to_state", "idem_key",
         "result", "retry_at", "ts",
+        "task_id", "run_id", "pr_number", "head_sha",
     )
 
     async def _event_exists(self, kind: str, object_id: str, idem_key: str) -> bool:
@@ -1460,29 +1607,44 @@ class FactoryStore:
                             from_state: str | None, to_state: str,
                             idem_key: str | None, *,
                             result: str | None = None,
-                            retry_at: str | None = None) -> None:
+                            retry_at: str | None = None,
+                            task_id: str | None = None,
+                            run_id: str | None = None,
+                            pr_number: int | None = None,
+                            head_sha: str | None = None) -> None:
         await self.db.execute(
             "INSERT INTO factory_event(kind, object_id, from_state, to_state, "
-            "idem_key, result, retry_at, ts) "
-            "VALUES(?,?,?,?,?,?,?,?)",
+            "idem_key, result, retry_at, ts, task_id, run_id, pr_number, "
+            "head_sha) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (kind, object_id, from_state, to_state, idem_key,
-             result, retry_at, _now()),
+             result, retry_at, _now(), task_id, run_id, pr_number, head_sha),
         )
 
     async def append_event(self, kind: str, object_id: str,
                            from_state: str | None, to_state: str, *,
                            idem_key: str | None = None,
                            result: str | None = None,
-                           retry_at: str | None = None) -> bool:
+                           retry_at: str | None = None,
+                           task_id: str | None = None,
+                           run_id: str | None = None,
+                           pr_number: int | None = None,
+                           head_sha: str | None = None) -> bool:
         """写事件流水；同幂等键已存在则不重写，返回 False。
 
         result=结果标记（不存密钥）；retry_at=下次重试时间（ISO 字符串，
         由调度器工单消费）。
+
+        #75：task_id / run_id / pr_number / head_sha 为类型化 Fact 列
+        （ADR-0009 固定词表，代码化而非解析 result prose）；result prose
+        照常写入、字节不变（双写过渡期），旧 reader 不受影响。
         """
         if idem_key is not None and await self._event_exists(kind, object_id, idem_key):
             return False
         await self._insert_event(kind, object_id, from_state, to_state, idem_key,
-                                 result=result, retry_at=retry_at)
+                                 result=result, retry_at=retry_at,
+                                 task_id=task_id, run_id=run_id,
+                                 pr_number=pr_number, head_sha=head_sha)
         await self.db.commit()
         return True
 
@@ -1552,6 +1714,171 @@ class FactoryStore:
         async with self.db.execute(sql, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [dict(zip(cols, r)) for r in rows]
+
+    # ---------- #75 Fact 读路径（ADR-0009） ----------
+
+    async def facts_for(self, issue_id: str) -> dict[str, Any]:
+        """issue 级事实快照：固定键集 FACT_KEYS（代码化词表，非开放字典）。
+
+        四族事实——任务（task_id/run_id：最新任务事件 latest-wins；
+        retry_count：task_retry 事件数）、PR（pr_number：最新 pr_open）、
+        评审（review_head：最新带 head 的评审事件）、合并（merge_id /
+        merge_state / merged_sha / merge_head_sha：factory_merge 连接读取，
+        存储归属仍是台账，读路径统一经 store）。
+
+        全部经类型化列读取，不解析 result prose（阶段② #76 reader 切换
+        的目标接缝）；缺失事实 → 值 None，键始终齐全。
+        """
+        facts: dict[str, Any] = {key: None for key in FACT_KEYS}
+        async with self.db.execute(
+            "SELECT task_id, run_id FROM factory_event "
+            "WHERE object_id=? AND kind IN ('task_created','task_retry') "
+            "AND task_id IS NOT NULL ORDER BY event_id DESC LIMIT 1",
+            (issue_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            facts["task_id"], facts["run_id"] = row[0], row[1]
+        async with self.db.execute(
+            "SELECT COUNT(*) FROM factory_event "
+            "WHERE object_id=? AND kind='task_retry'", (issue_id,),
+        ) as cur:
+            facts["retry_count"] = (await cur.fetchone())[0]
+        async with self.db.execute(
+            "SELECT pr_number FROM factory_event "
+            "WHERE object_id=? AND kind='pr_open' AND pr_number IS NOT NULL "
+            "ORDER BY event_id DESC LIMIT 1",
+            (issue_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            facts["pr_number"] = row[0]
+        async with self.db.execute(
+            "SELECT head_sha FROM factory_event "
+            "WHERE object_id=? AND kind IN ('review_task_created',"
+            "'review_passed','review_failed') AND head_sha IS NOT NULL "
+            "ORDER BY event_id DESC LIMIT 1",
+            (issue_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            facts["review_head"] = row[0]
+        async with self.db.execute(
+            "SELECT merge_id, state, merged_sha, head_sha FROM factory_merge "
+            "WHERE issue_id=? ORDER BY updated_at DESC, merge_id DESC LIMIT 1",
+            (issue_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            (facts["merge_id"], facts["merge_state"],
+             facts["merged_sha"], facts["merge_head_sha"]) = row
+        return facts
+
+    async def task_map(self) -> dict[str, str]:
+        """task_id → issue_id 全量映射（task_created / task_retry 类型化列）。
+
+        取代对 result prose 的正则扫描（阶段② #76 切换目标：
+        scheduler._rebuild_issue_task_map / repo_config._last_task_id）。
+        按 event_id 升序构建；幂等键保证 task_id 唯一，防御性后写覆盖。
+        """
+        async with self.db.execute(
+            "SELECT task_id, object_id FROM factory_event "
+            "WHERE task_id IS NOT NULL ORDER BY event_id"
+        ) as cur:
+            rows = await cur.fetchall()
+        return {task_id: object_id for task_id, object_id in rows}
+
+    async def backfill_typed_facts(self) -> dict[str, int]:
+        """#75 一次性回填：历史事件 result prose → 类型化 Fact 列（幂等）。
+
+        旧正则的最后一次使用（_BACKFILL_* 私有副本 + _bf_* 解析器，与各
+        消费方正则同构）；阶段② reader 全量切换后，随 PR ③（#77）整体
+        删除本组方法与解析器。幂等：只回填目标列为 NULL 的行，重复运行
+        零副作用；merged 事件按 (repo, pr, head) 匹配既有台账行写
+        merged_sha/issue_id（Q8：合并结果唯一 owner 是 factory_merge）。
+        解析失败 / 无匹配 → 跳过不报错（fail-soft，回填是尽力而为的迁移
+        辅助，不是正确性来源）。返回各族回填行数（部署观测用）。
+        """
+        counts = {"task_id": 0, "run_id": 0, "pr_number": 0,
+                  "head_sha": 0, "merge_rows": 0}
+        await self._backfill_column(("task_created", "task_retry"),
+                                    "task_id", counts, _bf_task_id)
+        await self._backfill_column(("task_created",), "run_id", counts,
+                                    _bf_run_id)
+        await self._backfill_column(("pr_open",), "pr_number", counts,
+                                    _bf_pr_open)
+        await self._backfill_column(("review_task_created",), "pr_number",
+                                    counts, _bf_review_pr)
+        await self._backfill_column(
+            ("review_task_created", "review_passed", "review_failed"),
+            "head_sha", counts, _bf_head_sha)
+        await self._backfill_column(("integration_failed",), "pr_number",
+                                    counts, _bf_integ_pr)
+        await self._backfill_column(("integration_failed",), "head_sha",
+                                    counts, _bf_integ_head)
+        await self._backfill_column(("merge_uncertain",), "pr_number",
+                                    counts, _bf_uncertain_pr)
+        await self._backfill_column(("merge_uncertain",), "head_sha",
+                                    counts, _bf_uncertain_head)
+        counts["merge_rows"] = await self._backfill_merge_ledger()
+        return counts
+
+    async def _backfill_column(self, kinds: tuple[str, ...], column: str,
+                               counts: dict[str, int],
+                               parse: Callable[[str, str | None], Any]) -> None:
+        """按 kind 集合回填单列（WHERE column IS NULL 守卫 = 幂等）。"""
+        placeholders = ",".join("?" for _ in kinds)
+        sql = (f"SELECT event_id, result, idem_key FROM factory_event "
+               f"WHERE kind IN ({placeholders}) AND {column} IS NULL")
+        async with self.db.execute(sql, kinds) as cur:
+            rows = await cur.fetchall()
+        for event_id, result, idem in rows:
+            value = parse(result or "", idem)
+            if value is None:
+                continue
+            await self.db.execute(
+                f"UPDATE factory_event SET {column}=? WHERE event_id=?",
+                (value, event_id))
+            counts[column] += 1
+        await self.db.commit()
+
+    async def _backfill_merge_ledger(self) -> int:
+        """merged 事件 → factory_merge.merged_sha/issue_id（Q8）。
+
+        台账是合并结果唯一 owner；head 取自幂等键 merged:{issue_id}:{head}，
+        repo 经 issue 行定位；两 SHA 纪律——merged_sha 是合并提交 sha，
+        与台账 head_sha（PR head）不同值，不得交叉比对。
+        """
+        n = 0
+        async with self.db.execute(
+            "SELECT object_id, result, idem_key FROM factory_event "
+            "WHERE kind='merged'"
+        ) as cur:
+            rows = await cur.fetchall()
+        for object_id, result, idem in rows:
+            n += await self._backfill_one_merge_row(object_id, result, idem)
+        await self.db.commit()
+        return n
+
+    async def _backfill_one_merge_row(self, object_id: str, result: str,
+                                      idem: str | None) -> int:
+        m = _BACKFILL_MERGED_RE.search(result or "")
+        if m is None:
+            return 0
+        parts = (idem or "").split(":")
+        if len(parts) != 3 or parts[0] != "merged":
+            return 0  # 幂等键形态异常：fail-soft 跳过
+        issue = await self.get_issue(object_id)
+        if issue is None:
+            return 0
+        cur = await self.db.execute(
+            "UPDATE factory_merge SET merged_sha=?, "
+            "issue_id=COALESCE(issue_id,?) "
+            "WHERE repo_id=? AND pr_number=? AND head_sha=? "
+            "AND merged_sha IS NULL",
+            (m.group(1), object_id, issue["repo_id"], int(m.group(2)),
+             parts[2]))
+        return 1 if (cur.rowcount or 0) == 1 else 0
 
     async def list_all_worktrees(self) -> list[dict[str, Any]]:
         """全量 worktree 台账行（ORDER BY worktree_id；监控台消费）。"""

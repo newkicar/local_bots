@@ -181,6 +181,9 @@ class TestBreakerEvents:
         assert "pr=42" in evs[0]["result"]
         assert f"sha={MERGED_SHA}" in evs[0]["result"]
         assert "failure=1" in evs[0]["result"]
+        # #75：producer 写类型化 Fact 列（prose 证据不变）
+        assert evs[0]["pr_number"] == 42
+        assert evs[0]["head_sha"] == MERGED_SHA
         assert len(await store.events("integration_breaker_set", REPO)) >= 1
         assert len(await store.events("integration_failed", i1)) == 1
 
