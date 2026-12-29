@@ -768,6 +768,46 @@ async def test_task_failed_marks_run_failed(env):
     assert got["state"] == "failed" and got["verdict"] == "failed"
 
 
+async def test_reported_state_routes_as_success(env, monkeypatch):
+    """fix：reported（completed 的下游迁移，GET /api/tasks/{id} 读取触发）
+    必须同 completed 一样走成功收集，否则 view-first 读取后对账漏跑。"""
+    e = env
+    monkeypatch.setattr(campaign_mod, "_run_argv", await _ok_argv(0))
+    res = await e["orch"].start_campaign(REPO, SHA)
+    cid = res["campaign"]["campaign_id"]
+    runs = await e["store"].list_campaign_runs(cid)
+    r0 = next(r for r in runs if r["state"] == "running")
+    dim = r0["dimension"]
+    e["git"].diff_files = [f"tests/test_{dim}.py",
+                           f".swarm-test/report-{dim}.json"]
+    _write_report(r0)
+    await e["orch"].on_task_state(
+        {"type": "task_state", "task_id": r0["task_id"], "to": "reported"})
+    got = await e["store"].get_campaign_run(r0["run_id"])
+    assert got["state"] == "reported" and got["verdict"] == "valid"
+
+
+async def test_recover_on_startup_handles_reported(env, monkeypatch):
+    """fix：重启对账时任务已被下游迁移为 reported → 同样收集收尾。"""
+    e = env
+    monkeypatch.setattr(campaign_mod, "_run_argv", await _ok_argv(0))
+    res = await e["orch"].start_campaign(REPO, SHA)
+    cid = res["campaign"]["campaign_id"]
+    runs = await e["store"].list_campaign_runs(cid)
+    r0 = next(r for r in runs if r["state"] == "running")
+    dim = r0["dimension"]
+    e["git"].diff_files = [f"tests/test_{dim}.py",
+                           f".swarm-test/report-{dim}.json"]
+    _write_report(r0)
+    e["tm"].tasks[r0["task_id"]]["status"] = "reported"
+    orch2 = CampaignOrchestrator(
+        e["store"], GitHubGateway(runner=e["gh"]), e["wtm"], e["tm"],
+        git_runner=e["git"])
+    await orch2.recover_on_startup()
+    got = await e["store"].get_campaign_run(r0["run_id"])
+    assert got["state"] == "reported"
+
+
 # ============================================================
 # F. janitor 战役清理
 # ============================================================

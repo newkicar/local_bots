@@ -55,9 +55,11 @@ from app.factory.worktrees import GitRunner, SubprocessGitRunner, WorktreeError
 
 logger = logging.getLogger(__name__)
 
-#: 任务终态（run 终态路由；cancelled/rejected 同样计入，共识：终态即推进）
+#: 任务终态（run 终态路由；cancelled/rejected 同样计入，共识：终态即推进；
+#: reported = completed 的下游迁移（GET /api/tasks/{id} 读取触发 / followup），
+#: 对账与事件路由必须同收，否则 view-first 读取后重启对账漏跑）
 TERMINAL_TASK_STATES = frozenset(
-    {"completed", "failed", "cancelled", "rejected"})
+    {"completed", "reported", "failed", "cancelled", "rejected"})
 
 #: 战役/ run 终态（run 已终态则重复回调幂等忽略）
 _RUN_TERMINAL = frozenset({"reported", "invalid", "failed"})
@@ -259,7 +261,7 @@ class CampaignOrchestrator:
         if campaign is None or campaign["state"] not in ("running",
                                                           "summarizing"):
             return
-        if to == "completed":
+        if to in ("completed", "reported"):
             await self._collect_run(campaign, run)
         else:
             await self._fail_run(campaign, run, f"task-{to}")
@@ -268,7 +270,7 @@ class CampaignOrchestrator:
 
     async def _collect_run(self, campaign: dict[str, Any],
                            run: dict[str, Any]) -> None:
-        """任务 completed：diff 范围门禁 → 报告解析 → 证据复跑 → 缺陷落账。"""
+        """任务 completed/reported：diff 范围门禁 → 报告解析 → 证据复跑 → 缺陷落账。"""
         run_id = run["run_id"]
         dim = run["dimension"]
         repo_id = campaign["repo_id"]
