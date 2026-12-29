@@ -18,8 +18,8 @@ from app.agents.codex_discovery import CodexUserDiscoveryProvider
 from app.agents.discovery import (
     DISCOVERY_OK,
     DISCOVERY_UNSUPPORTED,
-    AgentDiscoveryService,
 )
+from app.agents.sync import AgentSyncOrchestrator
 
 BASE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tmp_workspace"
@@ -129,20 +129,17 @@ def test_default_home_respects_codex_env(monkeypatch):
     assert prov._agents_dir().as_posix() == "C:/fake_cx/agents"
 
 
-# ---------- 结果 → catalog 写入（AgentDiscoveryService 链路） ----------
+# ---------- 结果 → catalog 写入（run_sync 链路，#91：唯一循环） ----------
 async def test_discovered_agent_pending_review_by_default():
     db = _db("cx_default")
     home = _home("cat_default")
     _write(_agents_dir(home), "research.toml", _VALID)
     cat = AgentCatalog(db)  # auto_enable_user_profiles 默认 False
     await cat.open()
-    svc = AgentDiscoveryService(cat)
-    svc.register_provider(CodexUserDiscoveryProvider(codex_home=home))
-    report = await svc.discover("user")
-    assert report["upserted"] == 1 and report["errors"] == [] and report["unsupported"] == []
-    assert report["engines"] == [
-        {"engine": "codex", "status": "ok", "count": 1, "file_errors": 0}
-    ]
+    report = await AgentSyncOrchestrator(
+        cat, providers=[CodexUserDiscoveryProvider(codex_home=home)]
+    ).run_sync("user")
+    assert report["discovered"] == 1 and report["errors"] == [] and report["unsupported"] == []
     a = await cat.get_agent("codex:research")
     assert a["discovery_status"] == "pending_review"
     await cat.close()
@@ -154,9 +151,9 @@ async def test_auto_enable_user_profiles_initially_available():
     _write(_agents_dir(home), "research.toml", _VALID)
     cat = AgentCatalog(db, auto_enable_user_profiles=True)
     await cat.open()
-    svc = AgentDiscoveryService(cat)
-    svc.register_provider(CodexUserDiscoveryProvider(codex_home=home))
-    await svc.discover("user")
+    await AgentSyncOrchestrator(
+        cat, providers=[CodexUserDiscoveryProvider(codex_home=home)]
+    ).run_sync("user")
     assert (await cat.get_agent("codex:research"))["discovery_status"] == "available"
     await cat.close()
 
@@ -168,12 +165,11 @@ async def test_behavior_change_pulls_back_to_pending_review():
     _write(adir, "research.toml", _VALID)
     cat = AgentCatalog(db)
     await cat.open()
-    svc = AgentDiscoveryService(cat)
-    svc.register_provider(CodexUserDiscoveryProvider(codex_home=home))
-    await svc.discover("user")
+    prov = CodexUserDiscoveryProvider(codex_home=home)
+    await AgentSyncOrchestrator(cat, providers=[prov]).run_sync("user")
     assert (await cat.get_agent("codex:research"))["discovery_status"] == "pending_review"
     await cat.transition_agent("codex:research", "available")  # 审批通过
     _write(adir, "research.toml", _VALID + "\n# instructions tweaked\n")  # hash 变
-    await svc.discover("user")  # change_kind=behavior + hash 变化 → 拉回
+    await AgentSyncOrchestrator(cat, providers=[prov]).run_sync("user")  # change_kind=behavior + hash 变化 → 拉回
     assert (await cat.get_agent("codex:research"))["discovery_status"] == "pending_review"
     await cat.close()

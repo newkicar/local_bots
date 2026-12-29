@@ -4,7 +4,8 @@
 覆盖：
 - user 基本 + 幂等；非法 scope；行为 hash 变化回 pending_review；
 - 缺源降级 stale 不删行；项目撤销降级豁免 missing；override 永不被 sync 覆盖；
-- provider 失败隔离（同 engine 放弃 missing 断言）；build_full_discovery 形状；
+- provider 失败隔离（同 engine 放弃 missing 断言）；build_full_discovery 形状
+  （#91：唯一装配入口）+ 唯一循环 run_sync（旧 discover() 已退役）；
 - 启动钩子 + POST /api/agents/sync + CLI sync + 开关关闭。
 """
 from __future__ import annotations
@@ -21,7 +22,6 @@ from fastapi.testclient import TestClient
 
 from app.agents.catalog import AgentCatalog
 from app.agents.codex_discovery import CodexUserDiscoveryProvider
-from app.agents.discovery import DISCOVERY_UNSUPPORTED
 from app.agents.project_trust import ProjectTrustService
 from app.agents.sync import AgentSyncOrchestrator, build_full_discovery
 from app.main import create_app
@@ -241,31 +241,26 @@ async def test_build_full_discovery_shape():
     try:
         svc = build_full_discovery(cat, codex_home=home)
         # engine 名升序 + engine 内注册顺序：cline → codex(user, project) → jarvis → opencode
-        # （#51：opencode / cline provider 接入 full 集）
+        # （#51：opencode / cline provider 接入 full 集；#91：jarvis/opencode/cline
+        #   为数据行驱动的通用 UnsupportedDiscoveryProvider）
         assert [p.engine for p in svc.providers()] == [
             "cline", "codex", "codex", "jarvis", "opencode",
         ]
 
-        rep = await svc.discover("user")
-        assert rep["upserted"] == 1
-        codex_reports = [e for e in rep["engines"] if e["engine"] == "codex"]
-        assert sum(1 for e in codex_reports if e["status"] == "ok") == 1
-        assert sum(1 for e in codex_reports if e["status"] == DISCOVERY_UNSUPPORTED) == 1
-        jarvis_reports = [e for e in rep["engines"] if e["engine"] == "jarvis"]
-        assert len(jarvis_reports) == 1
-        assert jarvis_reports[0]["status"] == DISCOVERY_UNSUPPORTED
-        # #51：opencode / cline 各一条 unsupported 报告（无公开清单 API，如实上报）
-        for name in ("opencode", "cline"):
-            rows = [e for e in rep["engines"] if e["engine"] == name]
-            assert len(rows) == 1 and rows[0]["status"] == DISCOVERY_UNSUPPORTED, name
-            assert rows[0]["detail"]  # API 诉求文本非空
+        # 执行路径 = 唯一循环 run_sync（#91：旧 svc.discover() 已退役）
+        rep = await AgentSyncOrchestrator(cat, providers=svc.providers()).run_sync("user")
+        assert rep["discovered"] == 1 and rep["errors"] == []
+        # user scope：codex project reader 报 unsupported（既有行为）；
+        # jarvis/opencode/cline 数据行各报一条 unsupported（无公开清单 API，如实上报）
         assert {u["engine"] for u in rep["unsupported"]} == {
             "jarvis", "opencode", "cline",
             "codex",  # project reader 对 user scope unsupported（既有行为）
         }
+        assert all(u["detail"] for u in rep["unsupported"])  # API 诉求文本非空
 
-        rep2 = await svc.discover("project")
-        assert rep2["upserted"] == 0  # 无受信任项目 → project reader 空结果（非错误）
+        rep2 = await AgentSyncOrchestrator(cat, providers=svc.providers()).run_sync("project")
+        assert rep2["discovered"] == 0  # 无受信任项目 → project reader 空结果（非错误）
+        assert rep2["errors"] == []
     finally:
         await cat.close()
 

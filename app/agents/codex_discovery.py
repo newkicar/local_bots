@@ -203,15 +203,3 @@ class CodexProjectDiscoveryProvider:
         return DiscoveryResult(
             self.engine, DISCOVERY_OK, agents, detail, errors=errors, change_kind="behavior"
         )
-
-
-def build_codex_discovery(catalog: AgentCatalog):
-    """Codex provider 集合（票 04 user + 票 06 project）。
-
-    完整 provider 集合（jarvis + codex）由票 07 sync orchestrator 组装。
-    """
-    from app.agents.discovery import AgentDiscoveryService
-    svc = AgentDiscoveryService(catalog)
-    svc.register_provider(CodexUserDiscoveryProvider())
-    svc.register_provider(CodexProjectDiscoveryProvider(catalog))
-    return svc
