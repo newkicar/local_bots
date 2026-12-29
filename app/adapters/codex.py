@@ -226,11 +226,14 @@ class CodexAdapter(EngineAdapter):
         - default profile = direct（CLI 顶层启动）；worker/explorer/自定义 =
           delegated_only（只能在会话内经 agent 委派调用；CLI 没有 --agent 旗标，
           本适配器也不读 ~/.codex/config.toml 发明调用路径）；
-        - delegated_only agent 被当顶层执行 → 显式 EngineError，绝不静默回退 default。
+        - delegated_only agent 被当顶层执行 → 显式 EngineError，绝不静默回退 default；
+        - thread_resume=True（#50）：codex exec resume <session> 复用持久会话
+          （engine_thread_id 即 session id，followup 沿同一会话续行）。
         """
         return {
             "agent_discovery": True,
             "direct_profile_invocation": "default_only",
+            "thread_resume": True,
             "invocation_modes": {
                 "default": "direct",
                 "worker": "delegated_only",

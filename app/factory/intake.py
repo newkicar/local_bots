@@ -2,7 +2,8 @@
 
 纪律（票 20 验收 / 用户约束）：
 - Secretary 与 /api/factory/intake 共用同一 IntakeService（工厂面板只监控/控制）；
-- planner 为只读 codex 任务（codex:planner）：按复杂度选用 skills，
+- planner 为只读工厂引擎任务（#50：引擎跟随 LD_FACTORY_ENGINE，缺省 codex）：
+  按复杂度选用 skills，
   产出结构化 plan JSON；schema 不合法 → plan_failed（fail-closed）；
 - 批量 Issue 创建带账本（issues_created JSON）：校验、去重、中途失败可恢复；
 - 不新增运行时/消息中间件：复用 TaskManager 终态事件、store CAS/幂等键、
@@ -19,7 +20,11 @@ from typing import Any
 
 from app.dispatcher import Dispatcher
 from app.factory.github import GhError, GitHubGateway, redact_secrets
-from app.factory.scheduler import PLANNER_AGENT_ID, planner_instruction
+from app.factory.scheduler import (
+    planner_agent_id,
+    planner_instruction,
+    resolve_factory_engine,
+)
 from app.factory.store import FactoryStore
 from app.task_manager import TASK_TERMINAL_STATES, InvalidTransition, TaskManager
 
@@ -131,11 +136,14 @@ class IntakeService:
     """T20：intake 请求 → planner 任务 → 批量建 issue（统一入口服务）。"""
 
     def __init__(self, *, store: FactoryStore, gateway: GitHubGateway,
-                 task_manager: TaskManager, dispatcher: Dispatcher) -> None:
+                 task_manager: TaskManager, dispatcher: Dispatcher,
+                 engine: str | None = None) -> None:
         self._store = store
         self._gateway = gateway
         self._tm = task_manager
         self._dispatcher = dispatcher
+        # #50：planner 引擎跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）
+        self._engine = resolve_factory_engine(engine)
         self._lock = asyncio.Lock()       # submit 挂接段串行
         self._create_lock = asyncio.Lock()  # 事件路径/周期补建不并发建同批 issue
 
@@ -215,11 +223,11 @@ class IntakeService:
                         description=desc,
                         clone_path=proj["local_clone_path"],
                         existing_issues=open_issues),
-                    engine="codex",
+                    engine=self._engine,
                     workspace=proj["local_clone_path"],
                     sandbox_root=proj["local_clone_path"],
                     writes_authorized=False,
-                    agent_id=PLANNER_AGENT_ID,
+                    agent_id=planner_agent_id(self._engine),
                 )
                 tid = task["task_id"]
                 if not await self._store.attach_planner(row["request_id"], tid):
