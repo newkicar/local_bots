@@ -94,6 +94,13 @@ class Janitor:
         for issue in issues:
             for rec in await self._store.list_worktrees(issue["issue_id"]):
                 known_paths.add(rec["path"])
+        # #70 战役台账（run / verify / tests-pr worktree）同属已知路径，
+        # 否则会被 no-external 门误报为游离 worktree
+        for run in await self._store.list_campaign_runs(repo_id=repo_id):
+            for key in (run["run_id"], f"verify-{run['run_id']}",
+                        f"pr-{run['campaign_id']}"):
+                for rec in await self._store.list_worktrees(key):
+                    known_paths.add(rec["path"])
 
         live: list[tuple[dict[str, Any], dict[str, Any]]] = []
         already: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -154,6 +161,108 @@ class Janitor:
             **counts,
         }
 
+    async def _clean_campaign_worktrees(self, campaign: dict[str, Any],
+                                        clone: str, *, confirm: bool,
+                                        report: dict[str, Any]) -> set[str]:
+        """单个 done 战役的台账 worktree 清理（dry-run 只计数）。"""
+        cid = campaign["campaign_id"]
+        runs = await self._store.list_campaign_runs(cid)
+        keys = [f"pr-{cid}"]
+        branches: set[str] = set()
+        for run in runs:
+            keys.append(run["run_id"])
+            keys.append(f"verify-{run['run_id']}")
+            if run.get("branch"):
+                branches.add(run["branch"])
+        for key in keys:
+            for rec in await self._store.list_worktrees(key):
+                if rec["state"] in TERMINAL_RECORD_STATES:
+                    continue
+                if rec.get("branch"):
+                    branches.add(rec["branch"])
+                if not confirm:
+                    report["would_remove"] += 1
+                    report["kept"].append(
+                        {"issue_id": key, "path": rec["path"],
+                         "branch": rec.get("branch"),
+                         "verdict": "campaign-done"})
+                    continue
+                try:
+                    await self._wm.remove(key, rec["path"], clone)
+                except (WorktreeBusyError, WorktreeError) as exc:
+                    report["kept"].append(
+                        {"issue_id": key, "path": rec["path"],
+                         "branch": rec.get("branch"),
+                         "verdict": f"remove-failed:{str(exc)[-80:]}"})
+                    continue
+                report["worktrees_removed"] += 1
+                await self._store.append_event(
+                    "janitor-campaign-cleaned", key, rec["state"],
+                    "removed",
+                    idem_key=(f"janitor-campaign-removed:"
+                              f"{key}:{rec['path']}"),
+                    result=f"campaign={cid};branch={rec.get('branch')}")
+        return branches
+
+    async def _delete_campaign_branches(self, campaign: dict[str, Any],
+                                        clone: str, branches: set[str], *,
+                                        confirm: bool,
+                                        delete_branches: bool,
+                                        report: dict[str, Any]) -> None:
+        """campaign-done 门下的中间分支删除（仅限战役前缀）。"""
+        cid = campaign["campaign_id"]
+        short = cid.removeprefix("CAM-")
+        if not (confirm and delete_branches):
+            return
+        for branch in sorted(branches):
+            if not (branch.startswith(f"factory/test/{short}-")
+                    or branch == f"factory/test-pr/{cid}"):
+                continue  # 前缀不符一律不删（防御性，理论不可达）
+            bd = await self._runner.run(
+                ["-C", clone, "branch", "-D", branch])
+            if bd.ok:
+                report["branches_deleted"] += 1
+                await self._store.append_event(
+                    "janitor-campaign-branch-deleted", cid, None,
+                    "deleted",
+                    idem_key=f"janitor-campaign-branch:{cid}:{branch}",
+                    result=branch)
+            else:
+                report["kept"].append(
+                    {"issue_id": cid, "path": None, "branch": branch,
+                     "verdict": "branch-delete-failed"})
+
+    async def clean_campaigns(self, repo_id: str, *,
+                              confirm: bool = False,
+                              delete_branches: bool = False) -> dict[str, Any]:
+        """#70 战役清理：campaign=done 后扫终态 run 的 worktree 与中间分支。
+
+        campaign-done 门 = 测试内容已提取进 tests-only PR（或判定无测试代码），
+        故豁免通用 no-local-only 门（中间分支按设计永不 push）；worktree 删除
+        仍非 force（wm.remove，失败保留现场）；分支删除仅在显式 flag 且分支名
+        命中战役前缀（factory/test/<短id>-* / factory/test-pr/<campaign_id>）
+        时执行。dry-run（confirm=False）零写库、零 git 写命令。
+        """
+        project = await self._store.get_project(repo_id)
+        if project is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        clone = project["local_clone_path"]
+        report: dict[str, Any] = {
+            "repo_id": repo_id, "dry_run": not confirm,
+            "campaigns": 0, "worktrees_removed": 0, "would_remove": 0,
+            "branches_deleted": 0, "kept": [],
+        }
+        done = await self._store.list_campaigns(repo_id, state="done",
+                                                limit=200)
+        for campaign in done:
+            report["campaigns"] += 1
+            branches = await self._clean_campaign_worktrees(
+                campaign, clone, confirm=confirm, report=report)
+            await self._runner.run(["-C", clone, "worktree", "prune"])
+            await self._delete_campaign_branches(
+                campaign, clone, branches, confirm=confirm,
+                delete_branches=delete_branches, report=report)
+        return report
 
     async def _clean_one(self, repo_id: str, issue: dict[str, Any],
                          rec: dict[str, Any], clone: str, root_cp: str,

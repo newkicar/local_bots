@@ -247,15 +247,22 @@ class GitHubGateway:
             return None
         raise self._gh_error(["api", f"repos/{repo}/pulls/{number}"], r)
 
-    async def create_issue(self, repo: str, title: str, body: str) -> str:
+    async def create_issue(self, repo: str, title: str, body: str, *,
+                           labels: list[str] | None = None) -> str:
         """建 issue，返回其 URL。
 
         gh issue create 成功时 stdout 即 issue URL（gh 2.106.0 无 --json
         旗标，T17 实跑发现）；URL 缺失 fail-closed。
+        #70：labels 可选（蜂群缺陷严重度标签）；标签不存在等 gh 失败
+        照常抛 GhError，由调用方决定降级重试（严重度已入标题，信息不丢）。
         """
         await self.ensure_ready()
         args = ["issue", "create", "--repo", repo,
                 "--title", title, "--body", body]
+        for label in labels or []:
+            label = str(label).strip()
+            if label:
+                args += ["--label", label]
         r = await self._runner.run(args)
         logger.debug("gh issue create rc=%d", r.exit_code)
         if not r.ok:

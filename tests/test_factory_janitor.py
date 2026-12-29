@@ -496,7 +496,7 @@ async def test_store_auto_clean_default_off_and_roundtrip(store):
 
 
 class _RecJanitor:
-    """记录 scan/clean 调用形态（janitor_cycle 接线验收，不触碰真实 Janitor）。"""
+    """记录 scan/clean/clean_campaigns 调用形态（janitor_cycle 接线验收）。"""
 
     def __init__(self) -> None:
         self.calls: list[tuple] = []
@@ -510,13 +510,21 @@ class _RecJanitor:
         self.calls.append(("clean", repo_id, confirm, delete_branches))
         return {"cleaned": 0, "kept": 0, "external": [], "candidates": []}
 
+    async def clean_campaigns(self, repo_id: str, *, confirm: bool = False,
+                              delete_branches: bool = False) -> dict:
+        # #70：战役清理同周期跟进（接线验收）
+        self.calls.append(("clean_campaigns", repo_id, confirm,
+                           delete_branches))
+        return {"campaigns": 0}
+
 
 async def test_janitor_cycle_dry_run_when_flag_off(store):
     from app.main import janitor_cycle
     j = _RecJanitor()
     report = await janitor_cycle(j, store, REPO)
     assert report["mode"] == "dry-run"
-    assert j.calls == [("scan", REPO)]
+    assert j.calls == [("scan", REPO),
+                       ("clean_campaigns", REPO, False, False)]
 
 
 async def test_janitor_cycle_auto_clean_when_flag_on(store):
@@ -528,7 +536,8 @@ async def test_janitor_cycle_auto_clean_when_flag_on(store):
     j = _RecJanitor()
     report = await janitor_cycle(j, store, REPO)
     assert report["mode"] == "auto-clean"
-    assert j.calls == [("clean", REPO, True, True)]
+    assert j.calls == [("clean", REPO, True, True),
+                       ("clean_campaigns", REPO, True, True)]
 
 
 def _matrix_queues(with_43: bool = True) -> FakeGitRunner:
