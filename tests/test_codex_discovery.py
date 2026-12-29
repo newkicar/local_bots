@@ -20,6 +20,7 @@ from app.agents.discovery import (
     DISCOVERY_UNSUPPORTED,
 )
 from app.agents.sync import AgentSyncOrchestrator
+from app.codex_home import resolve_codex_home
 
 BASE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tmp_workspace"
@@ -124,9 +125,16 @@ async def test_project_scope_reported_unsupported():
 
 
 def test_default_home_respects_codex_env(monkeypatch):
+    # #95：env 形态经 resolve_codex_home 规范化（expanduser+resolve）——断言
+    # 改经 resolver 对照，不再硬编码平台路径字面量（原 C:/ 字面量在 ubuntu
+    # runner 被 resolve 为 /home/runner/C:/fake_cx，测试从未跨平台成立）。
+    # 用户级解析的跨平台正确性由 test_codex_home_resolver 的假主目录套件锁定。
     monkeypatch.setenv("CODEX_HOME", "C:/fake_cx")
     prov = CodexUserDiscoveryProvider()  # 未注入 → 走 env
-    assert prov._agents_dir().as_posix() == "C:/fake_cx/agents"
+    assert prov._agents_dir() == resolve_codex_home() / "agents"
+    # env 确实被消费（防「provider 无视 env 恒走缺省」的假绿）：
+    # 解析结果尾段必含 fake_cx/agents（两平台 resolve 后形态不同，尾段相同）
+    assert prov._agents_dir().as_posix().endswith("fake_cx/agents")
 
 
 # ---------- 结果 → catalog 写入（run_sync 链路，#91：唯一循环） ----------
