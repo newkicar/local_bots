@@ -1,8 +1,10 @@
 """TaskManager 状态机与持久化单元测试（异步，直接驱动 TM）。"""
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import sqlite3
 
 from app.task_manager import InvalidTransition, TaskManager
 
@@ -110,12 +112,158 @@ async def test_suspend_and_resume_merge_approved_paths():
                           approved_paths=["C:\\a"])
     run = await tm.get_run(rid)
     assert run["state"] == "waiting-approval"
-    assert run["pending_op"]["approved_paths"] == ["C:\\a"]
+    # #84：扁平两列——pending_op 回归真实操作，approved_paths 独立列
+    assert run["pending_op"] == {"kind": "write", "path": "C:\\a"}
+    assert run["approved_paths"] == ["C:\\a"]
     await tm.resume_wait_for_approved_path(rid, ["C:\\b", "C:\\a"])
     run = await tm.get_run(rid)
-    assert sorted(run["pending_op"]["approved_paths"]) == ["C:\\a", "C:\\b"]
-    assert set(run["pending_op"].keys()) >= {"pending_op", "approved_paths"}
+    assert sorted(run["approved_paths"]) == ["C:\\a", "C:\\b"]
+    assert run["pending_op"] == {"kind": "write", "path": "C:\\a"}  # 合并不触碰操作列
     await tm.close()
+
+
+async def test_suspend_null_op_writes_flat_columns():
+    """#84 写侧：无真实操作 → pending_op 列 NULL，approved_paths 列独立存 '[]'。"""
+    tm = await _tm("suspend-null")
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+    await tm.transition_task(tid, "running")
+    await tm.transition_run(rid, "running")
+    await tm.suspend_run(rid, wait_reason="x", pending_op=None, approved_paths=[])
+    run = await tm.get_run(rid)
+    assert run["pending_op"] is None
+    assert run["approved_paths"] == []
+    await tm.close()
+
+
+# ---------- #84 信封压平：旧库升级（ALTER + 一次性回填） ----------
+
+_LEGACY_TASKS_SCHEMA = """
+CREATE TABLE tasks(
+    task_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL UNIQUE,
+    engine TEXT NOT NULL DEFAULT 'jarvis',
+    engine_thread_id TEXT,
+    workspace TEXT,
+    writes_authorized INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    parent_task_id TEXT,
+    instruction TEXT,
+    result TEXT,
+    error TEXT,
+    reject_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+#: #84 前形态：runs 表无 approved_paths 列，pending_op 列存信封
+_LEGACY_RUNS_SCHEMA = """
+CREATE TABLE runs(
+    run_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'submitted',
+    queue_position INTEGER,
+    started_at TEXT,
+    finished_at TEXT,
+    result TEXT,
+    error TEXT,
+    side_effects TEXT NOT NULL DEFAULT '[]',
+    pending_op TEXT,
+    wait_reason TEXT,
+    wait_requested_at TEXT,
+    decision TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+"""
+
+
+def _seed_legacy_runs_db(db: str) -> None:
+    """手工造旧库（#84 前形态）：无 approved_paths 列 + 5 种历史行形态。"""
+    conn = sqlite3.connect(db)
+    conn.executescript(_LEGACY_TASKS_SCHEMA + _LEGACY_RUNS_SCHEMA)
+    conn.execute(
+        r"INSERT INTO tasks(task_id, seq, engine, workspace, status, instruction,"
+        r" created_at, updated_at) VALUES('T-legacy', 1, 'jarvis', 'C:\ws',"
+        r" 'waiting-approval', 'legacy', 't', 't')")
+    envelope = json.dumps({"pending_op": {"kind": "write", "path": "C:\\a"},
+                           "approved_paths": ["C:\\a"]}, ensure_ascii=False)
+    envelope_null_op = json.dumps({"pending_op": None,
+                                   "approved_paths": ["C:\\b"]})
+    flat_op = json.dumps({"kind": "restart_check", "path": "C:\\ws"})
+    rows = [
+        # 旧信封（标准形态）：拆两列
+        ("R-env", "waiting-approval", envelope),
+        # 旧信封内层操作为 null：pending_op 落 NULL，路径保留
+        ("R-env-null", "waiting-approval", envelope_null_op),
+        # 已扁平（信封前历史形态）：pending_op 即真实操作，只补 approved_paths
+        ("R-flat", "waiting-approval", flat_op),
+        # 从未挂起：pending_op NULL → 回填不触碰
+        ("R-null", "queued", None),
+        # 坏 JSON → fail-soft 跳过，原样保留
+        ("R-bad", "waiting-approval", "{not json"),
+    ]
+    conn.executemany(
+        "INSERT INTO runs(run_id, task_id, attempt, state, side_effects, pending_op,"
+        " created_at) VALUES(?, 'T-legacy', 1, ?, '[]', ?, 't')", rows)
+    conn.commit()
+    conn.close()
+
+
+async def test_backfill_pending_op_envelope_and_idempotent():
+    """#84：旧库升级 → ALTER approved_paths + 信封拆两列；重复 open 幂等。
+
+    旧信封与已扁平两种形态都覆盖；NULL / 坏 JSON fail-soft 不触碰
+    （手造旧库范式照 #96 test_agent_catalog._seed_old_db / #75 回填 shim）。
+    """
+    db = os.path.join(_dir("backfill-envelope"), "legacy.db")
+    _seed_legacy_runs_db(db)
+    tm = TaskManager(db)
+    await tm.open()
+    try:
+        # 旧信封 → 拆两列（pending_op 回归真实操作）
+        env = await tm.get_run("R-env")
+        assert env["pending_op"] == {"kind": "write", "path": "C:\\a"}
+        assert env["approved_paths"] == ["C:\\a"]
+        # 旧信封内层 null → pending_op NULL，路径保留
+        env_null = await tm.get_run("R-env-null")
+        assert env_null["pending_op"] is None
+        assert env_null["approved_paths"] == ["C:\\b"]
+        # 已扁平 → pending_op 不动，只补 approved_paths='[]'
+        flat = await tm.get_run("R-flat")
+        assert flat["pending_op"] == {"kind": "restart_check", "path": "C:\\ws"}
+        assert flat["approved_paths"] == []
+        # 从未挂起 → 回填不触碰（读侧默认 []）
+        never = await tm.get_run("R-null")
+        assert never["pending_op"] is None
+        assert never["approved_paths"] == []
+        # 坏 JSON fail-soft：原样保留、approved_paths 仍 NULL
+        #（读侧对坏 JSON 无防御属既有暴露，不属本单）
+        async with tm.db.execute(
+                "SELECT pending_op, approved_paths FROM runs WHERE run_id='R-bad'") as cur:
+            po_raw, ap_raw = await cur.fetchone()
+        assert po_raw == "{not json" and ap_raw is None
+    finally:
+        await tm.close()
+
+    tm2 = TaskManager(db)
+    await tm2.open()  # 重复 open：ALTER 跳过、回填无 NULL 信封可填（幂等）
+    try:
+        env = await tm2.get_run("R-env")
+        assert env["pending_op"] == {"kind": "write", "path": "C:\\a"}
+        assert env["approved_paths"] == ["C:\\a"]
+        flat = await tm2.get_run("R-flat")
+        assert flat["pending_op"] == {"kind": "restart_check", "path": "C:\\ws"}
+        assert flat["approved_paths"] == []
+        async with tm2.db.execute(
+                "SELECT pending_op, approved_paths FROM runs WHERE run_id='R-bad'") as cur:
+            po_raw, ap_raw = await cur.fetchone()
+        assert po_raw == "{not json" and ap_raw is None  # fail-soft 行重复回填仍不触碰
+    finally:
+        await tm2.close()
 
 
 async def test_incomplete_tasks_lists_active_states():

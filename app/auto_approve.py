@@ -80,11 +80,12 @@ def is_readonly_command(command: str) -> bool:
 
 
 def extract_actions(pending_op: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """从 run.pending_op 提取结构化动作列表（jarvis_interrupt 由适配器写入 actions）。
+    """从 run.pending_op 提取结构化动作列表（#84 压平后 pending_op 即真实操作，
+    无信封；jarvis_interrupt 由适配器写入 actions）。
 
     返回 [] 表示不可解析（旧数据 / 非结构化挂起）——调用方应保守交人工。
     """
-    po = (pending_op or {}).get("pending_op") or {}
+    po = pending_op or {}
     actions = po.get("actions")
     if not isinstance(actions, list):
         return []

@@ -105,7 +105,7 @@ def test_restart_reconcile_unsafe_waits_verification_then_rejects():
         run1 = t1r["runs"][0]
         assert run1["state"] == "waiting-approval"
         assert run1["wait_reason"] == "restart_reconciliation"  # 重启核对来源标记
-        assert (run1["pending_op"] or {})["pending_op"]["kind"] == "restart_check"
+        assert (run1["pending_op"] or {})["kind"] == "restart_check"  # #84：扁平列
         assert eng.executed == []  # 决策前绝不重跑
         pending = c.get("/api/approvals", headers=_headers()).json()
         assert len(pending) == 1 and pending[0]["run_id"] == run1["run_id"]

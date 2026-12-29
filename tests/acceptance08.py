@@ -313,7 +313,7 @@ def check5b_restart(proc1: subprocess.Popen) -> tuple[dict, subprocess.Popen]:
         time.sleep(0.5)
         t = get_task(tid)
     run = t["runs"][-1]
-    inner = (run.get("pending_op") or {}).get("pending_op") or {}
+    inner = run.get("pending_op") or {}  # #84：扁平列，pending_op 即真实操作
     ok = (t["status"] == "waiting-approval"
           and run.get("wait_reason") == "restart_reconciliation"
           and inner.get("kind") == "restart_check")

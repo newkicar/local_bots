@@ -91,7 +91,7 @@ class Blacklist:
 def coarse_task_policy(bl: Blacklist) -> PolicyFn:
     """Dispatcher 提交时策略：workspace 命中黑名单 → 挂起等待人工审批。
 
-    已被批准路径（pending_op.approved_paths 的 ancestor-or-self 覆盖）豁免；
+    已被批准路径（runs.approved_paths 列的 ancestor-or-self 覆盖）豁免；
     票 03 的审批恢复会写入 approved_paths，恢复执行时不再二次挂起。
     """
 
@@ -99,8 +99,8 @@ def coarse_task_policy(bl: Blacklist) -> PolicyFn:
         ws = task.get("workspace")
         if not ws or not bl.matches(ws):
             return None
-        po = run.get("pending_op") or {}
-        approved = po.get("approved_paths") or []
+        # #84：approved_paths 独立扁平列（_run_row 已解为 list）
+        approved = run.get("approved_paths") or []
         if any(boundary_match(ws, a) for a in approved):
             return None
         return RunSuspended(

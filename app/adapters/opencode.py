@@ -262,10 +262,14 @@ class OpenCodeAdapter(EngineAdapter):
 
     @staticmethod
     def _writes_allowed(task: dict[str, Any], run: dict[str, Any]) -> bool:
-        """与 codex _sandbox 同语义：任务写授权或已批准的挂起操作 → 放开。"""
+        """与 codex _sandbox 同语义：任务写授权或已批准的挂起操作 → 放开。
+
+        #84：扁平列真值门——已批准且 pending_op / approved_paths 任一即放开。
+        """
         if task.get("writes_authorized"):
             return True
-        return run.get("decision") == "approved" and bool(run.get("pending_op"))
+        return run.get("decision") == "approved" and bool(
+            run.get("pending_op") or run.get("approved_paths"))
 
     async def _start(self, cmd: list[str], ws: str) -> Any:
         if self._spawn is not None:

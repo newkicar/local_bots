@@ -85,8 +85,8 @@ class ApprovalGate:
         out: list[dict[str, Any]] = []
         for run in await self._tm.waiting_runs():
             task = await self._tm.get_task(run["task_id"])
-            wrapper = run["pending_op"] or {}
-            po = wrapper.get("pending_op") or {}
+            # #84：扁平列——pending_op 即真实操作，approved_paths 独立列
+            po = run["pending_op"] or {}
             timeout_at: str | None = None
             if run["wait_requested_at"]:
                 timeout_at = (
@@ -105,7 +105,7 @@ class ApprovalGate:
                 "timeout_at": timeout_at,
                 "instruction": task.get("instruction") if task else None,
                 "workspace": task.get("workspace") if task else None,
-                "approved_paths": wrapper.get("approved_paths") or [],
+                "approved_paths": run["approved_paths"] or [],
                 "pending_op": run["pending_op"],
                 "side_effects": run["side_effects"],
             })
@@ -118,7 +118,7 @@ class ApprovalGate:
             raise KeyError(run_id)
         if run["state"] != "waiting-approval":
             raise InvalidTransition(f"Run {run_id} 状态 {run['state']}，不可批准")
-        po = (run["pending_op"] or {}).get("pending_op") or {}
+        po = run["pending_op"] or {}  # #84：扁平列，pending_op 即真实操作
         op_path = po.get("path")
         await self._tm.resume_wait_for_approved_path(
             run_id, [op_path] if op_path else []
