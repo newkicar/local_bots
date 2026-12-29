@@ -14,18 +14,12 @@ from app.agents.catalog import (
 from app.agents.codex_discovery import (
     CodexProjectDiscoveryProvider,
     CodexUserDiscoveryProvider,
-    build_codex_discovery,
 )
 from app.agents.discovery import (
-    CLINE_MINIMAL_API_ASK,
-    JARVIS_MINIMAL_API_ASK,
-    OPENCODE_MINIMAL_API_ASK,
+    UNSUPPORTED_ENGINE_ASKS,
     AgentDiscoveryService,
-    ClineDiscoveryProvider,
     DiscoveryResult,
-    JarvisDiscoveryProvider,
-    OpenCodeDiscoveryProvider,
-    build_default_discovery,
+    UnsupportedDiscoveryProvider,
 )
 from app.agents.project_trust import (
     ProjectTrustError,
@@ -35,23 +29,16 @@ from app.agents.project_trust import (
 __all__ = [
     "AGENT_STATUSES",
     "AGENT_STATUS_TRANSITIONS",
-    "CLINE_MINIMAL_API_ASK",
     "INVOCATION_MODES",
-    "JARVIS_MINIMAL_API_ASK",
-    "OPENCODE_MINIMAL_API_ASK",
     "PROJECT_TRUST_STATES",
+    "UNSUPPORTED_ENGINE_ASKS",
     "AgentCatalog",
     "AgentDiscoveryService",
-    "ClineDiscoveryProvider",
     "CodexProjectDiscoveryProvider",
     "CodexUserDiscoveryProvider",
     "DiscoveryResult",
     "InvalidAgentTransition",
-    "JarvisDiscoveryProvider",
-    "OpenCodeDiscoveryProvider",
     "ProjectTrustError",
     "ProjectTrustService",
-    "build_codex_discovery",
-    "build_default_discovery",
+    "UnsupportedDiscoveryProvider",
 ]
-

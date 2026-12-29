@@ -22,9 +22,9 @@ from app.agents.codex_discovery import (
 from app.agents.discovery import (
     DISCOVERY_OK,
     DISCOVERY_UNSUPPORTED,
-    AgentDiscoveryService,
 )
 from app.agents.project_trust import ProjectTrustService
+from app.agents.sync import AgentSyncOrchestrator
 
 BASE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tmp_workspace"
@@ -93,10 +93,11 @@ async def test_project_agent_descriptor_shape_and_pending_review():
     _write(_agent_dir(root), "alpha.toml", _VALID)
     p = await svc.register_project("shapeproj", root)
     await svc.trust_project(p["project_id"])
-    svc2 = AgentDiscoveryService(cat)
-    svc2.register_provider(CodexProjectDiscoveryProvider(cat))
-    rep = await svc2.discover("project")
-    assert rep["upserted"] == 1 and rep["errors"] == []
+    # 执行路径 = 唯一循环 run_sync（#91：旧 AgentDiscoveryService.discover() 已退役）
+    rep = await AgentSyncOrchestrator(
+        cat, providers=[CodexProjectDiscoveryProvider(cat)]
+    ).run_sync("project")
+    assert rep["discovered"] == 1 and rep["errors"] == []
     a = await cat.get_agent(f"codex:project:{p["project_id"]}:alpha")
     assert a["discovery_status"] == "pending_review"  # 项目级一律先审
     assert a["source_scope"] == "project"
@@ -119,7 +120,7 @@ async def test_revoked_project_agents_demoted_to_stale_rows_kept():
     await svc.trust_project(pid)
     prov = CodexProjectDiscoveryProvider(cat)
     res = await prov.discover("project")
-    # upsert 是 AgentDiscoveryService 的职责：provider 直调结果需先写入 catalog
+    # upsert 是发现循环的职责（#91：现居 run_sync）：provider 直调结果需先写入 catalog
     for d in res.agents:
         await cat.upsert_agent(d, change_kind=res.change_kind)
     aid = res.agents[0]["agent_id"]
