@@ -440,3 +440,7 @@ button.warn { background: transparent; border: 1px solid var(--warn); color: var
 .factory-diag-attempts { margin-top: 4px; padding-left: 8px; color: var(--muted); font-size: 12px; }
 .fdash-recovery { border-left: 3px solid var(--warn); padding-left: 6px; }
 .fdash-lane { color: var(--warn); font-size: 11px; font-weight: 600; }
+
+/* ---------- #93：Agent 目录面板（卡片/状态徽标/按钮复用 .card/.status/.actions 既有语言） ---------- */
+.agent-group-head { display: flex; align-items: center; gap: 8px; margin: 16px 0 8px; }
+.agent-group-head:first-child { margin-top: 0; }

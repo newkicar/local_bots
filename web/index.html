@@ -70,6 +70,16 @@
     <div id="result-list"></div>
   </section>
 
+  <!-- Agent 目录面板（#93）：列表（按状态分组）/ 审批 / 拒绝 / 启停；
+       数据面 = GET /api/agents（票 02 后端），状态标签消费 /api/vocabulary 词表（#92 纪律） -->
+  <section id="panel-agents" class="panel hidden">
+    <div class="panel-head">
+      <h2 class="panel-title">Agent 目录</h2>
+      <button id="btn-refresh-agents" class="ghost" type="button">刷新</button>
+    </div>
+    <div id="agent-list"></div>
+  </section>
+
   <!-- 工厂面板：登记仓库 / 熔断状态 -->
   <section id="panel-factory" class="panel hidden">
     <div class="panel-head">
@@ -105,6 +115,7 @@
   <button class="tab" data-panel="tasks" type="button"><span class="lbl">任务</span><span class="badge hidden" id="badge-tasks"></span></button>
   <button class="tab" data-panel="approvals" type="button"><span class="lbl">审批</span><span class="badge hidden" id="badge-approvals"></span></button>
   <button class="tab" data-panel="results" type="button"><span class="lbl">结果</span><span class="badge hidden" id="badge-results"></span></button>
+  <button class="tab" data-panel="agents" type="button"><span class="lbl">Agent</span></button>
   <button class="tab" data-panel="factory" type="button"><span class="lbl">工厂</span></button>
 </nav><!-- 悬浮回顶/回底控件：四个面板共享，跟随 .wrap 滚动容器；不可滚动时自动隐藏 -->
 <div class="scroll-arrows" id="scroll-arrows">

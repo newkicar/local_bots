@@ -352,6 +352,7 @@ const _STATIC_IDS = new Set([
   "to-top", "to-bottom", "login", "login-form", "login-token", "login-err",
   "btn-conv-toggle", "conv-sidebar", "btn-new-conv", "conv-list", "conv-backdrop",
   "panel-factory", "btn-refresh-factory", "factory-list", "engine-strip",
+  "panel-agents", "btn-refresh-agents", "agent-list",
 ]);
 const _createdEls = [];
 const _staticEls = {};
@@ -824,3 +825,114 @@ def test_wait_reason_new_code_end_to_end_gets_label():
     assert rep["legacy"] == "黑名单拦截", "existing code label must not regress: " + out
     assert rep["fallback"] == "来源：never_registered_code", \
         "unregistered code must fall back honestly: " + out
+
+
+# ---------- #93：Agent 目录面板（消费票 02 端点 + #92 词表清单，零新后端） ----------
+
+def test_frontend_agent_catalog_markers():
+    """#93：Agent 目录面板——入口 tab + 面板容器（index.html）+ app.js 对 /api/agents
+    有真实消费（列表/审批/拒绝/启停，grep 可证）+ 状态标签消费词表清单字段；
+    静态 marker 守门。"""
+    with TestClient(create_app(_settings("web93agents"))) as c:
+        html = c.get("/").text
+        for marker in ('data-panel="agents"', 'id="panel-agents"', 'id="agent-list"',
+                       'id="btn-refresh-agents"'):
+            assert marker in html, marker
+        js = c.get("/app.js").text
+        for marker in ('api("/api/agents")', "refreshAgents", "renderAgents", "agentCard",
+                       "agentAction", "agentStatusLabel", "agentStatusLabels",
+                       'data-act="approve"', 'data-act="reject"',
+                       'data-act="enable"', 'data-act="disable"'):
+            assert marker in js, marker
+        css = c.get("/style.css").text
+        assert ".agent-group-head" in css
+
+
+_AGENT_PANEL_DRIVER_JS = r"""(async () => {
+  const realFetch = globalThis.fetch;
+  const posts = [];
+  globalThis.fetch = async (p, o) => {
+    if (o && o.method) { posts.push(String(p)); return { ok: true, status: 200, json: async () => ({}) }; }
+    if (String(p) === "/api/agents") {
+      return { ok: true, status: 200, json: async () => ({ agents: AGENTS_FIXTURE }) };
+    }
+    return realFetch(p, o);
+  };
+  await loadVocabulary();  // manifest 注入：含 agent_status_labels（模拟后端登记）+ 故意缺码
+  switchPanel("agents");   // tab 路径：面板切换 → refreshAgents 全量渲染
+  await new Promise((r) => setTimeout(r, 30));
+  const box = document.getElementById("agent-list");
+  const kids = box.children || [];
+  const heads = kids.filter((k) => k.className.indexOf("agent-group-head") >= 0);
+  const cards = kids.filter((k) => k.className.indexOf("agent-card") >= 0);
+  const grouped = heads.length === 3 && cards.length === 3;  // 三状态 → 三组头 + 三卡
+  const h0 = heads.length ? heads[0].innerHTML : "";
+  const h2 = heads.length === 3 ? heads[2].innerHTML : "";
+  const vocabLabel = h0.indexOf("待审批") >= 0;             // 标签来自词表清单字段
+  const fallbackRaw = h2.indexOf(">disabled</span>") >= 0;   // 未登记码如实回退原状态码
+  const cardOf = (aid) => cards.find((c) => c.innerHTML.indexOf(aid) >= 0);
+  const cNew = cardOf("codex:newone"), cWork = cardOf("codex:worker");
+  const newoneOps = !!cNew && cNew.innerHTML.indexOf('data-act="approve"') >= 0
+    && cNew.innerHTML.indexOf('data-act="reject"') >= 0
+    && cNew.innerHTML.indexOf('data-act="disable"') >= 0
+    && cNew.innerHTML.indexOf('data-act="enable"') < 0;
+  const workerToggle = !!cWork && cWork.innerHTML.indexOf('data-act="enable"') >= 0
+    && cWork.innerHTML.indexOf('data-act="disable"') < 0;   // 已停用 → 开关位显「启用」
+  // 四操作各打各的端点（agent_id 经 encodeURIComponent，冒号 → %3A，同 tasks/approvals 纪律）
+  await agentAction("codex:newone", "approve");
+  await agentAction("codex:newone", "reject");
+  await agentAction("codex:worker", "disable");
+  await agentAction("jarvis:default", "enable");
+  const want = ["/api/agents/codex%3Anewone/approve", "/api/agents/codex%3Anewone/reject",
+    "/api/agents/codex%3Aworker/disable", "/api/agents/jarvis%3Adefault/enable"];
+  const opsOk = want.every((w) => posts.indexOf(w) >= 0);
+  process.stdout.write(JSON.stringify({ grouped, vocabLabel, fallbackRaw, newoneOps, workerToggle, opsOk, posts }));
+  process.exit(grouped && vocabLabel && fallbackRaw && newoneOps && workerToggle && opsOk ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e)); process.exit(2); });"""
+
+_AGENT_FIXTURE_JS = r"""const AGENTS_FIXTURE = [
+  { agent_id: "codex:newone", engine: "codex", engine_profile_id: "newone", name: "New One",
+    description: "user profile", source_scope: "user", source_id: "newone",
+    invocation_mode: "delegated_only", discovery_status: "pending_review",
+    trust_state: "pending", override: {}, effective_status: "pending_review" },
+  { agent_id: "jarvis:default", engine: "jarvis", engine_profile_id: "default", name: "Jarvis 默认",
+    source_scope: "builtin", source_id: "default", invocation_mode: "direct",
+    discovery_status: "available", trust_state: "trusted", override: {}, effective_status: "available" },
+  { agent_id: "codex:worker", engine: "codex", engine_profile_id: "worker", name: "Codex Worker",
+    source_scope: "builtin", source_id: "worker", invocation_mode: "delegated_only",
+    discovery_status: "available", trust_state: "trusted",
+    override: { enabled: false, alias: null, extra_capabilities: [], routing_priority: 0,
+                auto_route_allowed: false },
+    effective_status: "disabled" },
+];"""
+
+
+def test_agent_catalog_panel_four_operations():
+    """#93（DOM 桩 driver）：列表按状态分组渲染 + 审批/拒绝/启停四操作各打各的
+    /api/agents 端点；状态标签消费词表清单 agent_status_labels（模拟后端登记即
+    自动生效——字段缺口已 PR 标注），未登记码如实回退原状态码（不造假标签）。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web93drv")
+    # 清单暂不发布 agent 状态标签（字段缺口，后端另单）：此处模拟「后端已登记」
+    # 验证前端消费机制（#92 纪律：登记 → 发布 → 前端零改动自动生效）；disabled 故意缺码
+    manifest["agent_status_labels"] = {"pending_review": "待审批", "available": "可用"}
+    d = os.path.join(BASE, "dom-agents")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _AGENT_FIXTURE_JS + "\n" + _AGENT_PANEL_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    assert rep["grouped"], "list must render grouped by status (3 groups + 3 cards): " + out
+    assert rep["vocabLabel"], "status label must come from the vocabulary manifest: " + out
+    assert rep["fallbackRaw"], "unregistered status code must fall back to raw code: " + out
+    assert rep["newoneOps"], "agent card must carry approve/reject/disable actions: " + out
+    assert rep["workerToggle"], "disabled agent toggle must offer enable: " + out
+    assert rep["opsOk"], "four operations must hit their endpoints: " + out

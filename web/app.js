@@ -7,7 +7,7 @@
    有标签；清单未就绪时按空集降级，下次 refreshAll 重试装载。 */
 const VOCAB_EMPTY = {
   settled: new Set(), active: new Set(), factoryStoppable: new Set(),
-  waitReasonLabels: {}, recoveryOutcome: {}, recoveryAction: {},
+  waitReasonLabels: {}, recoveryOutcome: {}, recoveryAction: {}, agentStatusLabels: {},
 };
 async function loadVocabulary() {
   try {
@@ -21,6 +21,9 @@ async function loadVocabulary() {
       waitReasonLabels: v.wait_reason_labels || {},
       recoveryOutcome: r.outcome || {},
       recoveryAction: r.action || {},
+      // #93：Agent 目录状态标签——清单字段 agent_status_labels 由后端登记处发布
+      // （字段缺口已在 PR 标注、后端另单）；未发布前按空表降级，渲染如实回退原状态码
+      agentStatusLabels: v.agent_status_labels || {},
     };
   } catch { /* 401 已弹登录；网络错误保持空集，下次刷新重试 */ }
 }
@@ -221,7 +224,8 @@ function startPolling() {
   if (pollTimer) return;
   pollTimer = setInterval(() => {
     refreshBadges();
-    if (state.panel === "tasks" || state.panel === "results" || state.panel === "approvals") refreshCurrent();
+    if (state.panel === "tasks" || state.panel === "results" || state.panel === "approvals"
+      || state.panel === "agents") refreshCurrent();
   }, POLL_MS);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) catchUp(); });
   window.addEventListener("focus", catchUp);
@@ -275,7 +279,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
 function switchPanel(name, opts) {
   state.panel = name;
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.panel === name));
-  ["chat", "tasks", "approvals", "results", "factory"].forEach((p) =>
+  ["chat", "tasks", "approvals", "results", "factory", "agents"].forEach((p) =>
     H("panel-" + p).classList.toggle("hidden", p !== name)
   );
   const jump = opts && opts.jumpTo;
@@ -284,6 +288,7 @@ function switchPanel(name, opts) {
   // 定位模式：由调用方 await refreshResults(jump) 渲染并定位，此处不重复刷新
   if (name === "results" && !jump) refreshResults();
   if (name === "factory") refreshFactory();
+  if (name === "agents") refreshAgents();
   // 默认滚动位：聊天贴底（最新消息），其余面板置顶；定位模式留给目标项 scrollIntoView，不滚顶
   const w = H("wrap");
   if (w && !jump) w.scrollTo({ top: name === "chat" ? w.scrollHeight : 0, behavior: "smooth" });
@@ -293,12 +298,14 @@ function refreshCurrent() {
   else if (state.panel === "approvals") refreshApprovals();
   else if (state.panel === "results") refreshResults();
   else if (state.panel === "factory") refreshFactory();
+  else if (state.panel === "agents") refreshAgents();
 }
 function refreshAll() {
   ensureVocabulary();  // #92：清单未就绪时随全局刷新重试装载（已装载即 no-op）
   refreshTasks(true); refreshApprovals(); refreshResults(); refreshBadges(); refreshAutoMode();
   refreshFactory(); // T13：工厂熔断状态随全局刷新（内部吞 api 失败，不影响其他面板）
   refreshEngines(); // #51：引擎可见性状态条随全局刷新（同吞错纪律）
+  refreshAgents();  // #93：Agent 目录随全局刷新（同吞错纪律）
 }
 
 /* ---------- #51：引擎可见性（只读状态条：安装/挂载/版本；未安装置灰 + 「未安装」） ---------- */
@@ -805,6 +812,84 @@ function resultCard(t) {
   return card;
 }
 H("btn-refresh-results").addEventListener("click", refreshResults);
+
+/* ---------- Agent 目录面板（#93）：列表按状态分组 + 审批/拒绝 + 启停 ----------
+   数据面 = GET /api/agents（票 02 后端，Bearer 鉴权），操作面 = approve/reject/
+   enable/disable 四端点；本面板只消费既有端点，不加新后端。
+   标签纪律（#92）：状态标签只经 /api/vocabulary 词表清单消费（agentStatusLabels
+   ← 清单字段 agent_status_labels，后端登记处发布后前端零改动自动生效）；清单未
+   发布该字段前如实回退原状态码，不手工镜像标签表（字段缺口见 PR #93，后端另单）。
+   操作按钮恒显：迁移合法性由后端状态机唯一裁决（非法迁移 409 → 提示），前端不
+   复制迁移表。POST /api/agents/sync（发现同步）不在本票四操作清单——同步入口
+   未建，归后续（PR 已注明）。 ---------- */
+async function refreshAgents() {
+  let d;
+  try { d = await api("/api/agents"); } catch { return; } // 401 已弹登录；网络错误保持旧列表
+  renderAgents((d && d.agents) || []);
+}
+function agentStatusLabel(s) {
+  // #92 纪律：标签只来自词表清单；表外码如实回退原状态码，不造假标签（同 srcLabel）
+  return vocab().agentStatusLabels[s] || s;
+}
+function renderAgents(agents) {
+  const box = H("agent-list");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!agents.length) { box.innerHTML = '<div class="empty">暂无 Agent</div>'; return; }
+  // 分组由数据自身派生（不镜像状态集合）；组序 = 状态在列表中的首次出现序
+  const groups = new Map();
+  for (const a of agents) {
+    const s = a.effective_status || a.discovery_status || "unknown";
+    if (!groups.has(s)) groups.set(s, []);
+    groups.get(s).push(a);
+  }
+  for (const [s, list] of groups) {
+    const head = document.createElement("div");
+    head.className = "kv agent-group-head";
+    head.innerHTML =
+      '<span class="status ' + esc(s) + '">' + esc(agentStatusLabel(s)) + "</span> <b>" + list.length + "</b>";
+    box.appendChild(head);
+    for (const a of list) box.appendChild(agentCard(a));
+  }
+}
+function agentCard(a) {
+  const card = document.createElement("div");
+  card.className = "card agent-card";
+  const st = a.effective_status || a.discovery_status || "unknown";
+  const off = st === "disabled";  // 启停为单一开关位：已停用显「启用」，否则显「停用」
+  card.innerHTML =
+    '<div class="kv"><span class="status ' + esc(st) + '">' + esc(agentStatusLabel(st)) + "</span> " +
+    "<b>" + esc(a.name || a.agent_id) + "</b> " +
+    '<span class="muted">' + esc(a.agent_id) + "</span></div>" +
+    '<div class="kv"><b>引擎</b> ' + esc(a.engine || "—") +
+    (a.engine_profile_id ? " · " + esc(a.engine_profile_id) : "") +
+    "　<b>来源</b> " + esc(a.source_scope || "—") +
+    "　<b>调用</b> " + esc(a.invocation_mode || "—") +
+    "　<b>信任</b> " + esc(a.trust_state || "—") + "</div>" +
+    (a.description ? '<div class="kv muted">' + esc(a.description) + "</div>" : "") +
+    '<div class="actions">' +
+    '<button class="primary" data-act="approve">审批通过</button>' +
+    '<button class="warn" data-act="reject">拒绝</button>' +
+    (off
+      ? '<button class="primary agent-toggle" data-act="enable">启用</button>'
+      : '<button class="danger agent-toggle" data-act="disable">停用</button>') +
+    "</div>";
+  card.querySelector('[data-act="approve"]').addEventListener("click", () => agentAction(a.agent_id, "approve"));
+  card.querySelector('[data-act="reject"]').addEventListener("click", () => agentAction(a.agent_id, "reject"));
+  card.querySelector(".agent-toggle").addEventListener("click",
+    () => agentAction(a.agent_id, off ? "enable" : "disable"));
+  return card;
+}
+async function agentAction(agentId, act) {
+  try {
+    await api("/api/agents/" + encodeURIComponent(agentId) + "/" + act, { method: "POST" });
+    refreshAgents();
+  } catch (err) {
+    alert("操作失败：" + err.message);
+    refreshAgents();
+  }
+}
+H("btn-refresh-agents").addEventListener("click", refreshAgents);
 
 /* ---------- 工厂面板 ---------- */
 async function refreshFactory() {
