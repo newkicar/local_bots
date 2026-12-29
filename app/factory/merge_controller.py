@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -28,11 +27,6 @@ from app.factory.rebase import RebaseController
 from app.factory.store import ConcurrentModificationError, IllegalTransition
 
 logger = logging.getLogger(__name__)
-
-# 旧 result prose 镜像解析正则（#76 起无使用方：_pr_number /
-# _last_review_head 已切 facts_for 类型化列）；死代码待 #77 删除。
-_HEAD_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
-_PR_NUM_RE = re.compile(r"number=(\d+)")
 
 
 # #7 Part 2：合并占用租约（跨重启）：单实例部署由本进程独占持租；

@@ -1,5 +1,5 @@
 """#75 Event Ledger 类型化 Fact 测试：init() 迁移幂等 + 列写入 + facts_for 快照 +
-task_map + 一次性回填幂等（ADR-0009；reader 切换属 #76、删除属 #77，均不在本单）。
+task_map（ADR-0009；reader 切换属 #76，回填 shim 删除属 #77）。
 
 接缝：FactoryStore 公共 async API（producer 写列的端到端断言分布在
 test_factory_scheduler / test_factory_merge_controller /
@@ -27,7 +27,6 @@ TASK_C = "T" + "c3" * 6
 RUN_A = "R" + "d4" * 6
 RUN_B = "R" + "e5" * 6
 HEAD_1 = "f0" * 20
-HEAD_2 = "0a" * 20
 MERGED_SHA = "merged-commit-sha-0001"
 PR_NUM = 7
 
@@ -312,115 +311,3 @@ async def test_task_map_maps_task_ids_to_issues(store):
         "review_task_created", i1, "PR_OPEN", "REVIEWING", idem_key="rc1",
         result="x", task_id="T" + "d9" * 6, pr_number=PR_NUM)
     assert await store.task_map() == {TASK_A: i1, TASK_B: i1, TASK_C: i2}
-
-
-# ---------- 一次性回填（幂等 + fail-soft） ----------
-
-async def _seed_legacy_rows(s: FactoryStore, iid: str) -> None:
-    """按历史形态直插事件行（只有 prose，Fact 列为 NULL）+ 台账行。"""
-    rows = [
-        ("task_created",
-         (f"task_id={TASK_A};run_id={RUN_A};"
-          "branch=factory/issue-1;worktree=D:/wt/1"), None),
-        ("task_retry",
-         (f"task_id={TASK_B};retry=1;prev_error=boom;"
-          "path=new-task;snapshot=ok"), None),
-        ("task_created", "garbage-not-a-fact", None),  # fail-soft 行
-        ("pr_open", f"pr=https://github.com/x/y/pull/{PR_NUM};number={PR_NUM}",
-         None),
-        ("review_task_created",
-         f"review_task_id={TASK_B};pr_number={PR_NUM};head_sha={HEAD_1}",
-         # #76：评审 rid 回填按幂等键形态切分（review-created:{iid}:{rid}，
-         # 与生产 producer 同形；无独立 prose 正则副本）
-         f"review-created:{iid}:{TASK_B}"),
-        ("review_passed", f"head_sha={HEAD_1};lgtm", None),
-        ("review_failed", f"head_sha={HEAD_2};fails", None),
-        ("integration_failed", f"pr={PR_NUM};sha={HEAD_2};failure=1;detail",
-         None),
-        ("integration_failed", f"pr=None;sha={HEAD_1};failure=2;detail", None),
-        ("merge_uncertain", f"pr={PR_NUM};head={HEAD_1}", None),
-        ("merged", f"sha={MERGED_SHA};pr={PR_NUM}", f"merged:{iid}:{HEAD_1}"),
-        ("merged", "sha=;pr=", "merged:broken"),  # 解析失败 fail-soft 行
-    ]
-    for kind, result, idem in rows:
-        await s.db.execute(
-            "INSERT INTO factory_event(kind, object_id, to_state, result, "
-            "idem_key, ts) VALUES(?,?,?,?,?,?)",
-            (kind, iid, "X", result, idem, "2026-12-01T00:00:00+00:00"))
-    await s.db.commit()
-    await s.db.execute(
-        "INSERT INTO factory_merge(merge_id, repo_id, base_ref, pr_number, "
-        "head_sha, state, created_at, updated_at) "
-        "VALUES('MG-legacy',?,?,?,?,'merged',"
-        "'2026-12-01T00:00:00+00:00','2026-12-01T00:00:00+00:00')",
-        (REPO, "master", PR_NUM, HEAD_1))
-    await s.db.commit()
-
-
-async def test_backfill_typed_facts_and_idempotent(store):
-    iid = await _issue(store)
-    await _seed_legacy_rows(store, iid)
-
-    counts = await store.backfill_typed_facts()
-    assert counts == {"task_id": 2, "review_task_id": 1, "run_id": 1,
-                      "pr_number": 4, "head_sha": 6, "merge_rows": 1}
-
-    async def rows(kind: str) -> list[dict]:
-        return await store.list_events(kinds=[kind], limit=100)
-
-    created = await rows("task_created")
-    parsed = [r for r in created if r["task_id"] is not None]
-    assert len(parsed) == 1
-    assert parsed[0]["task_id"] == TASK_A
-    assert parsed[0]["run_id"] == RUN_A
-    # fail-soft 行保持 NULL，不报错
-    assert any(r["task_id"] is None for r in created)
-
-    retry = (await rows("task_retry"))[0]
-    assert retry["task_id"] == TASK_B
-    assert retry["run_id"] is None  # 历史 prose 不含 run_id：留 NULL
-
-    pr_open = (await rows("pr_open"))[0]
-    assert pr_open["pr_number"] == PR_NUM
-
-    rc = (await rows("review_task_created"))[0]
-    assert rc["pr_number"] == PR_NUM and rc["head_sha"] == HEAD_1
-    assert rc["task_id"] == TASK_B  # #76：评审 rid 经幂等键切分回填
-    rp = (await rows("review_passed"))[0]
-    assert rp["head_sha"] == HEAD_1
-    rf = (await rows("review_failed"))[0]
-    assert rf["head_sha"] == HEAD_2
-
-    integ = {r["result"]: r for r in await rows("integration_failed")}
-    with_pr = next(r for k, r in integ.items() if f"pr={PR_NUM}" in k)
-    no_pr = next(r for k, r in integ.items() if "pr=None" in k)
-    assert with_pr["pr_number"] == PR_NUM and with_pr["head_sha"] == HEAD_2
-    assert no_pr["pr_number"] is None and no_pr["head_sha"] == HEAD_1
-
-    unc = (await rows("merge_uncertain"))[0]
-    assert unc["pr_number"] == PR_NUM and unc["head_sha"] == HEAD_1
-
-    # merged → 台账行（Q8：合并结果唯一 owner）；issue_id 顺带补齐
-    merges = await store.list_merges(REPO)
-    assert len(merges) == 1
-    assert merges[0]["merged_sha"] == MERGED_SHA
-    assert merges[0]["issue_id"] == iid
-    # merged 事件本身不带类型化列（纯迁移证据）
-    merged_evs = await rows("merged")
-    assert all(e["pr_number"] is None and e["head_sha"] is None
-               for e in merged_evs)
-
-    # facts_for 经回填后的历史行读出完整快照
-    facts = await store.facts_for(iid)
-    assert facts["task_id"] == TASK_B
-    assert facts["retry_count"] == 1
-    assert facts["pr_number"] == PR_NUM
-    assert facts["review_head"] == HEAD_2  # 最新评审事件（review_failed）
-    assert facts["merged_sha"] == MERGED_SHA
-
-    # 幂等：重复运行零副作用、计数归零
-    again = await store.backfill_typed_facts()
-    assert again == {"task_id": 0, "review_task_id": 0, "run_id": 0,
-                     "pr_number": 0, "head_sha": 0, "merge_rows": 0}
-    facts2 = await store.facts_for(iid)
-    assert facts2 == facts

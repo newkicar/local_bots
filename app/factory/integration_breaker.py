@@ -23,16 +23,10 @@
 """
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from app.factory.checks_gate import evaluate_checks, required_app_map
 from app.factory.github import GhError, GitHubGateway
-
-#: T12 merged 事件 result 格式："sha=<sha>;pr=<n>"
-# 旧 merged 事件 prose 正则（#76 起本模块无使用方：_last_merged 已切
-# facts_for 台账；janitor 私有 import 已移除）；死代码待 #77 删除。
-_MERGED_RE = re.compile(r"sha=([^;\s]+);pr=(\d+)")
 
 
 class IntegrationBreaker:

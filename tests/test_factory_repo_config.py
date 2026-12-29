@@ -40,7 +40,7 @@ BASE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "tests", "tmp_workspace")
 REPO = "newkicar/factory-config-test"
-TASK_ID = "Tabcdef012345"  # 与 _TASK_ID_RE（task_id=T[0-9a-f]{12}）同构
+TASK_ID = "Tabcdef012345"  # T + 12 位小写 hex（与 TaskManager 生成格式一致）
 
 
 # ============================================================

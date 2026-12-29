@@ -37,11 +37,6 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
 #: 停止处置：A 只停新；B 停新+暂停在飞 issue（默认）；C = B + 取消在飞任务
 DISPOSITIONS: frozenset[str] = frozenset({"A", "B", "C"})
 
-#: 任务事件流水中 task_id 的承载形态（与调度器 _TASK_CREATED_RESULT 同构）
-# 旧 result prose 正则（#76 起无使用方：_last_task_id 已切 facts_for）；
-# 死代码待 #77 删除。
-_TASK_ID_RE = re.compile(r"task_id=(T[0-9a-f]{12})")
-
 
 class RepoValidationError(ValueError):
     """注册参数非法（仓库名格式 / 处置方式）：端点映 422。"""
@@ -232,8 +227,7 @@ class RepoConfigService:
 
     async def _last_task_id(self, issue_id: str) -> str | None:
         """issue 最新任务 id（#76：facts_for 类型化 task_id，与调度器
-        _last_dev_task 同源；只取 id，不依赖调度器私有态）。旧 result
-        prose 正则退役 → #77。"""
+        _last_dev_task 同源；只取 id，不依赖调度器私有态）。"""
         facts = await self._store.facts_for(issue_id)
         return facts["task_id"]
 
