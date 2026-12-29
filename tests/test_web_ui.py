@@ -18,8 +18,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import vocabulary
+from app.factory.dashboard import _suggested_action
+from app.factory.store import _ISSUE_TRANSITIONS
 from app.main import create_app
 from app.settings import Settings
+from app.task_manager import TASK_ACTIVE_STATES, TASK_TERMINAL_STATES
 from tests.fakes import FakeEngine, make_fake_cli
 
 BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tmp_workspace")
@@ -372,6 +376,11 @@ globalThis.fetch = async (path) => {
   if (String(path) === "/api/engines") {
     return { ok: true, status: 200, json: async () => ENGINES };
   }
+  // #92：词表清单由测试注入真后端 manifest（globalThis.VOCAB_MANIFEST）；
+  // 未注入时返回 {}——app.js 按空集降级，不崩
+  if (String(path) === "/api/vocabulary") {
+    return { ok: true, status: 200, json: async () => (globalThis.VOCAB_MANIFEST || {}) };
+  }
   const m = String(path).match(/^\/api\/tasks\/([^/]+)$/);
   if (m) {
     const t = TASKS.find((x) => x.task_id === m[1]);
@@ -575,6 +584,7 @@ def test_frontend_followup_report_markers():
 
 
 _JUMP_DRIVER_JS = r"""(async () => {
+  await loadVocabulary();  // #92：清单先装载（manifest 由测试注入真后端发布面）
   // T9 sits past the top-30 results window: T2 + 35 newer reported tasks ahead of it
   for (let i = 0; i < 35; i++) TASKS.push({ task_id: "Z" + i, status: "reported", engine: "codex", instruction: "z" + i });
   TASKS.push({ task_id: "T9", status: "completed", engine: "jarvis", instruction: "jump target", result: "jumped" });
@@ -606,13 +616,16 @@ _JUMP_DRIVER_JS = r"""(async () => {
 
 
 def test_frontend_result_jump_markers():
-    """'View Result' jump markers: TERMINAL includes transient 'completed'; jumpTo mode skips top scroll;
-    result cards anchor via data-task-id; out-of-top-30 backfill; res-flash highlight; the results tab still scrolls to top."""
+    """'View Result' jump markers: settled grouping (incl. transient 'completed') comes from the
+    backend vocabulary manifest (#92, GET /api/vocabulary — no JS mirror); jumpTo mode skips top
+    scroll; result cards anchor via data-task-id; out-of-top-30 backfill; res-flash highlight;
+    the results tab still scrolls to top."""
     with TestClient(create_app(_settings("web15jump"))) as c:
         js = c.get("/app.js")
         assert js.status_code == 200
         for marker in (
-            '"completed", "reported", "failed", "rejected", "cancelled"',
+            '"/api/vocabulary"',
+            "loadVocabulary",
             'switchPanel("results", { jumpTo: ev.task_id })',
             "card.dataset.taskId = t.task_id",
             "res-flash",
@@ -626,6 +639,19 @@ def test_frontend_result_jump_markers():
             assert marker in css.text, marker
 
 
+def _vocabulary_manifest(name: str) -> dict:
+    """读真后端词表清单（#92）：DOM 桩 driver 注入它，保证前端消费真实发布面。"""
+    with TestClient(create_app(_settings(name))) as c:
+        r = c.get("/api/vocabulary", headers=_headers())
+        assert r.status_code == 200, r.text
+        return r.json()
+
+
+def _vocab_inject(manifest: dict) -> str:
+    """DOM 桩 manifest 注入行（桩 fetch 的 /api/vocabulary 分支读取该全局量）。"""
+    return "globalThis.VOCAB_MANIFEST = " + json.dumps(manifest, ensure_ascii=False) + ";"
+
+
 def test_results_jump_to_task_item():
     """'View Result' jump behavior (DOM-stub driver): the results tab still scrolls to top; jumpTo mode does not,
     and after rendering, res-T9 (outside the top-30 window) is located by exact task_id and flash-highlighted."""
@@ -633,11 +659,12 @@ def test_results_jump_to_task_item():
     if not node:
         pytest.skip("node unavailable; cannot run DOM-stub regression")
     src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    inject = _vocab_inject(_vocabulary_manifest("web15jumpdrv"))
     d = os.path.join(BASE, "dom-result-jump")
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
     with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
-        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _JUMP_DRIVER_JS)
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + inject + "\n" + _JUMP_DRIVER_JS)
     proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False, capture_output=True, text=True, timeout=30)
     out = (proc.stdout or "").strip()
     assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
@@ -701,3 +728,99 @@ def test_engine_strip_renders_states_with_uninstalled_grayed():
     )
     rep = json.loads(out)
     assert rep["ok"], "engine strip state rendering wrong: " + out
+
+
+# ---------- #92：状态词表清单（后端唯一发布点，JS 只渲染不再手工镜像） ----------
+
+def test_vocabulary_endpoint_publishes_backend_tables():
+    """#92：清单与后端单一来源逐表对齐——终态集/活动集引 task_manager，
+    可暂停集由 _ISSUE_TRANSITIONS 的 PAUSED 迁出推导（与 repo_config 判定同源），
+    settled 分组 = 终态 + 瞬态 completed（展示策略）；挂既有 Bearer 鉴权。"""
+    with TestClient(create_app(_settings("web92vocab"))) as c:
+        assert c.get("/api/vocabulary").status_code == 401  # 不新开无鉴权面
+        r = c.get("/api/vocabulary", headers=_headers())
+        assert r.status_code == 200, r.text
+        v = r.json()
+    assert set(v["task_terminal_states"]) == TASK_TERMINAL_STATES
+    assert set(v["task_display"]["active"]) == TASK_ACTIVE_STATES
+    assert set(v["task_display"]["settled"]) == TASK_TERMINAL_STATES | {"completed"}
+    expected_stoppable = {s for s, t in _ISSUE_TRANSITIONS.items() if "PAUSED" in t}
+    assert set(v["factory_stoppable_states"]) == expected_stoppable
+    # 既有三码标签不变（旧 JS REASON_LABEL 原值）；新码登记处即此表
+    assert vocabulary.WAIT_REASON_LABELS == v["wait_reason_labels"]
+    assert v["wait_reason_labels"]["blacklist"] == "黑名单拦截"
+    assert v["wait_reason_labels"]["restart_reconciliation"] == "重启核对"
+    assert v["wait_reason_labels"]["jarvis_interrupt"] == "Jarvis HITL 审批点"
+    # 恢复标签：键钉住 recovery_view 输出枚举（枚举变化即失败，强制登记标签）
+    assert set(v["recovery_labels"]["outcome"]) == {"in-flight", "released", "escalated"}
+    action_labels = v["recovery_labels"]["action"]
+    assert set(action_labels) == {"none", "machine-working", "human-intervention"}
+    # 漂移护栏：_suggested_action 的全部输出都有标签（新枚举词未登记 → 红）
+    for st in ("WAITING_HUMAN", "RECOVERING", "RECOVERY_VERIFYING", None, "SOMETHING_NEW"):
+        assert _suggested_action(st) in action_labels, st
+
+
+def test_app_js_has_no_manual_mirror_sets():
+    """#92 验收：app.js 零手工镜像集合/标签表——分类表只经 /api/vocabulary 消费；
+    recovery 渲染收成单一渲染器 recoveryDiagHtml。"""
+    with TestClient(create_app(_settings("web92grep"))) as c:
+        js = c.get("/app.js").text
+        for gone in ("TERMINAL = new Set", "ACTIVE = new Set", "FACTORY_STOPPABLE",
+                     "REASON_LABEL", "RECOVERY_OUTCOME_LABELS", "RECOVERY_ACTION_LABELS",
+                     "factoryDiagHtml"):
+            assert gone not in js, gone
+        for marker in ('"/api/vocabulary"', "loadVocabulary", "recoveryDiagHtml",
+                       "ensureVocabulary"):
+            assert marker in js, marker
+
+
+_VOCAB_E2E_DRIVER_JS = r"""(async () => {
+  await loadVocabulary();
+  // 模拟后端新登记的等待原因码：审批卡必须渲染其后端标签，不再「来源：未知」
+  const card = approvalCard({
+    run_id: "R1", task_id: "T1", wait_reason: "codex_hitl",
+    pending_op: { pending_op: { kind: "write", path: "D:\\secret", detail: "d" } },
+  });
+  const html = card.innerHTML;
+  const labeled = html.indexOf("Codex HITL 审批点") >= 0
+    && html.indexOf("来源：codex_hitl") < 0;
+  const noUnknown = html.indexOf("未知") < 0;
+  // 对照 1：既有码经清单仍有原标签（行为不变）；对照 2：表外码如实回退不造假
+  const legacy = srcLabel("blacklist");
+  const fallback = srcLabel("never_registered_code");
+  process.stdout.write(JSON.stringify({ labeled, noUnknown, legacy, fallback }));
+  process.exit(labeled && noUnknown && legacy === "黑名单拦截"
+    && fallback === "来源：never_registered_code" ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e)); process.exit(2); });"""
+
+
+def test_wait_reason_new_code_end_to_end_gets_label():
+    """#92 端到端（本单价值所在）：后端登记新 wait-reason 码 → /api/vocabulary
+    自动发布 → 前端装载清单 → 审批卡渲染新标签（JS 零改动），不再「来源：未知」。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    vocabulary.WAIT_REASON_LABELS["codex_hitl"] = "Codex HITL 审批点"
+    try:
+        manifest = _vocabulary_manifest("web92e2e")
+    finally:
+        vocabulary.WAIT_REASON_LABELS.pop("codex_hitl", None)
+    # 后端半程：新码经端点自动发布（无需改任何前端代码）
+    assert manifest["wait_reason_labels"]["codex_hitl"] == "Codex HITL 审批点"
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    inject = _vocab_inject(manifest)
+    d = os.path.join(BASE, "dom-vocab")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + inject + "\n" + _VOCAB_E2E_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    assert rep["labeled"], "new wait-reason code must render its backend label: " + out
+    assert rep["noUnknown"], "approval card must not render 「来源：未知」: " + out
+    assert rep["legacy"] == "黑名单拦截", "existing code label must not regress: " + out
+    assert rep["fallback"] == "来源：never_registered_code", \
+        "unregistered code must fall back honestly: " + out

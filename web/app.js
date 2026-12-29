@@ -1,18 +1,36 @@
 /* Local Dots 前端逻辑——无框架。一切经 /api，前端不直连引擎。 */
 "use strict";
 
-const TERMINAL = new Set(["completed", "reported", "failed", "rejected", "cancelled"]); // "completed" 为瞬态(→reported/追问queued)，结果面板按已了结项显示，保证“查看结果”定位必达
-const ACTIVE = new Set(["queued", "running", "waiting-approval", "interrupted"]);
-// #68：可被「停止工厂跟进」暂停的 issue 状态（与后端 _ISSUE_TRANSITIONS 的 PAUSED 迁出集合一致；
-// BLOCKED/CANCELLED/INTEGRATION_FAILED/CLEANED/DONE/CLEANUP_ELIGIBLE 不可暂停，确认框不列出）
-const FACTORY_STOPPABLE = new Set(["PLANNING", "WAITING_DEPENDENCY", "READY", "CLAIMED",
-  "DEVELOPING", "PR_OPEN", "REVIEWING", "WAITING_CI", "NEEDS_FIX", "MERGE_READY",
-  "NEEDS_REBASE", "MERGING", "VERIFYING_BASE"]);
-const REASON_LABEL = { blacklist: "黑名单拦截", restart_reconciliation: "重启核对", jarvis_interrupt: "Jarvis HITL 审批点" };
+/* 状态词表清单（#92）：分类表由后端拥有并经 GET /api/vocabulary 发布
+   （任务终态 / 展示分组 settled·active / 工厂可暂停集 / 等待原因标签 /
+   恢复标签），JS 只渲染，不再手工镜像。新增等待原因码在后端登记即自动
+   有标签；清单未就绪时按空集降级，下次 refreshAll 重试装载。 */
+const VOCAB_EMPTY = {
+  settled: new Set(), active: new Set(), factoryStoppable: new Set(),
+  waitReasonLabels: {}, recoveryOutcome: {}, recoveryAction: {},
+};
+async function loadVocabulary() {
+  try {
+    const v = await api("/api/vocabulary");
+    const d = v.task_display || {};
+    const r = v.recovery_labels || {};
+    state.vocab = {
+      settled: new Set(d.settled || []),
+      active: new Set(d.active || []),
+      factoryStoppable: new Set(v.factory_stoppable_states || []),
+      waitReasonLabels: v.wait_reason_labels || {},
+      recoveryOutcome: r.outcome || {},
+      recoveryAction: r.action || {},
+    };
+  } catch { /* 401 已弹登录；网络错误保持空集，下次刷新重试 */ }
+}
+function vocab() { return state.vocab || VOCAB_EMPTY; }
+function ensureVocabulary() { return state.vocab ? Promise.resolve() : loadVocabulary(); }
 const H = (id) => document.getElementById(id);
 
 const state = {
   token: localStorage.getItem("ld_token") || "",
+  vocab: null,             // #92：状态词表清单（登录后从 /api/vocabulary 装载；null=未就绪）
   history: [],
   es: null,
   panel: "chat",
@@ -141,6 +159,7 @@ async function tryLogin(token) {
   await api("/api/health");
   hideLogin();
   connectSSE();
+  await ensureVocabulary();  // #92：先装词表清单，首屏即按清单渲染
   refreshAll();
   startPolling();
   restoreChatUI();
@@ -276,6 +295,7 @@ function refreshCurrent() {
   else if (state.panel === "factory") refreshFactory();
 }
 function refreshAll() {
+  ensureVocabulary();  // #92：清单未就绪时随全局刷新重试装载（已装载即 no-op）
   refreshTasks(true); refreshApprovals(); refreshResults(); refreshBadges(); refreshAutoMode();
   refreshFactory(); // T13：工厂熔断状态随全局刷新（内部吞 api 失败，不影响其他面板）
   refreshEngines(); // #51：引擎可见性状态条随全局刷新（同吞错纪律）
@@ -623,7 +643,7 @@ function detailHtml(t) {
   const notifs = (t.notifications || []).map(
     (n) => '<div class="kv">◆ ' + esc(n.kind) + "：" + esc(JSON.stringify(n.payload == null ? "" : n.payload)) + "</div>"
   ).join("");
-  const followable = !ACTIVE.has(t.status);
+  const followable = !vocab().active.has(t.status);
   return (
     '<div class="kv"><b>引擎</b> ' + esc(t.engine) + "　<b>线程</b> " + esc(t.engine_thread_id || "—") +
     "　<b>可写</b> " + (t.writes_authorized ? "是" : "否") + "</div>" +
@@ -637,7 +657,7 @@ function detailHtml(t) {
       (followable
         ? '<input id="fu-' + t.task_id + '" placeholder="在本任务内追问…"><button class="primary" id="fu-btn-' + t.task_id + '">追问</button>'
         : "<span class='muted'>任务进行中，不可追问（完成后即可在同一 Thread 内追问）</span>") +
-      (ACTIVE.has(t.status) ? '<button class="danger" id="cx-' + t.task_id + '">取消任务</button>' : "") +
+      (vocab().active.has(t.status) ? '<button class="danger" id="cx-' + t.task_id + '">取消任务</button>' : "") +
     "</div>"
   );
 }
@@ -681,7 +701,9 @@ async function refreshApprovals() {
   for (const a of items) box.appendChild(approvalCard(a));
 }
 function srcLabel(reason) {
-  return REASON_LABEL[reason] || "来源：" + (reason || "未知");
+  // #92：标签来自后端词表清单（新码登记即有标签）；表外码如实回退，不造假标签
+  const label = vocab().waitReasonLabels[reason];
+  return label || "来源：" + (reason || "未知");
 }
 function approvalCard(a) {
   const card = document.createElement("div");
@@ -741,7 +763,7 @@ for (const b of document.querySelectorAll(".auto-mode-btn")) {
 async function refreshResults(jumpId) {
   let tasks;
   try { tasks = convFilter(await api("/api/tasks")); } catch { return; }
-  const done = tasks.filter((t) => TERMINAL.has(t.status));
+  const done = tasks.filter((t) => vocab().settled.has(t.status));
   setBadge("results", done.length);
   const box = H("result-list");
   box.innerHTML = "";
@@ -806,24 +828,14 @@ async function refreshFactory() {
   if (!projects.length) { box.innerHTML = '<div class="empty">暂无登记工厂仓库</div>'; return; }
   for (const p of projects) box.appendChild(factoryRow(p));
 }
-/* #38 子单 D：BLOCKED 卡片「机器诊断」区（只读）。
-   数据来源 /api/factory/status blocked_issues[].recovery——全部为规则表
-   枚举词/数字/状态名（后端 recovery_view 已脱敏），此处仅做展示映射。 */
-const RECOVERY_OUTCOME_LABELS = {
-  "in-flight": "进行中",
-  released: "已放行",
-  escalated: "已升级人工",
-};
-const RECOVERY_ACTION_LABELS = {
-  none: "无需动作",
-  "machine-working": "机器恢复中，等待",
-  "human-intervention": "需人工处置",
-};
-
-function factoryDiagHtml(rec) {
+/* #38 子单 D / #92：恢复呈现的单一渲染器——工厂 BLOCKED 卡片与监控台
+   issue 详情共用。数据来源 recovery_view（后端已脱敏：规则表枚举词/数字/
+   状态名），中文标签取自词表清单 recovery_labels，此处不再硬编码映射。 */
+function recoveryDiagHtml(rec) {
   if (!rec || !rec.state) {
     return '<div class="factory-diag muted">机器未介入恢复</div>';
   }
+  const lab = vocab();
   const budget = rec.budget || {};
   const parts = ["子态 " + esc(rec.state)];
   if (budget.attempts_total !== null && budget.attempts_total !== undefined) {
@@ -834,13 +846,13 @@ function factoryDiagHtml(rec) {
   if (budget.last_root_cause) {
     parts.push("根因 " + esc(budget.last_root_cause));
   }
-  parts.push("建议 " + esc(RECOVERY_ACTION_LABELS[rec.suggested_action]
+  parts.push("建议 " + esc(lab.recoveryAction[rec.suggested_action]
     || rec.suggested_action || "未知"));
   let html = '<div class="factory-diag"><b>机器诊断</b> ' + parts.join(" · ") + "</div>";
   const attempts = rec.attempts || [];
   if (attempts.length) {
     const lines = attempts.map((a) => {
-      const outcome = RECOVERY_OUTCOME_LABELS[a.outcome] || a.outcome || "未知";
+      const outcome = lab.recoveryOutcome[a.outcome] || a.outcome || "未知";
       let line = "尝试 " + esc(String(a.n))
         + (a.cause ? " · " + esc(a.cause) : "")
         + " → " + esc(outcome);
@@ -901,7 +913,7 @@ function factoryRow(p) {
     card.innerHTML =
       '<b style="color:var(--bad)">BLOCKED #' + esc(b.gh_issue_number) + "</b> " +
       '<span class="muted">' + esc(b.issue_id) + "</span>" +
-      factoryDiagHtml(b.recovery) +
+      recoveryDiagHtml(b.recovery) +
       '<input class="factory-unblock-reason" type="text" placeholder="解除理由（必填）" /> ' +
       '<label class="muted"><input type="checkbox" class="factory-unblock-redispatch" /> 解除后重新派发</label> ' +
       '<button class="ghost factory-unblock-btn" type="button">解除阻塞</button>';
@@ -1296,7 +1308,7 @@ async function factoryConfirmStop(repoId) {
   let issues;
   try {
     issues = (await factoryRepoIssues(repoId))
-      .filter((i) => i.state !== "PAUSED" && FACTORY_STOPPABLE.has(i.state));
+      .filter((i) => i.state !== "PAUSED" && vocab().factoryStoppable.has(i.state));
   } catch (e) {
     alert("读取 issue 清单失败：" + ((e && e.message) || e));
     return false;
@@ -1432,7 +1444,7 @@ factoryWireRegister();
 async function refreshBadges() {
   let tasks;
   try { tasks = convFilter(await api("/api/tasks")); } catch { return; }
-  setBadge("tasks", tasks.filter((t) => ACTIVE.has(t.status)).length);
+  setBadge("tasks", tasks.filter((t) => vocab().active.has(t.status)).length);
   let ap = 0;
   try {
     const apItems = await api("/api/approvals");
@@ -1546,30 +1558,20 @@ async function fdashIssueDetail(iid) {
   const evs = (d.events || []).slice(-5)
     .map(e => e.kind + " → " + (e.to_state || "-")).join("；");
   rows.push(["最近事件", evs || "无"]);
-  // #38 子单 D：BLOCKED 恢复现场增补机器诊断行（仅恢复子态存在时）
-  const rec = b.recovery || {};
-  if (rec.state) {
-    const budget = rec.budget || {};
-    const used = budget.attempts_used === null || budget.attempts_used === undefined
-      ? 0 : budget.attempts_used;
-    const total = budget.attempts_total === null || budget.attempts_total === undefined
-      ? "?" : budget.attempts_total;
-    const att = (rec.attempts || []).map(a =>
-      "#" + a.n + (a.cause ? " " + a.cause : "")
-      + "→" + (RECOVERY_OUTCOME_LABELS[a.outcome] || a.outcome || "?")
-      + (a.verify ? "（验证 " + a.verify + "）" : "")).join("；");
-    rows.push(["恢复子态", rec.state]);
-    rows.push(["恢复预算", used + "/" + total]);
-    rows.push(["尝试历史", att || "无"]);
-    rows.push(["建议动作", RECOVERY_ACTION_LABELS[rec.suggested_action]
-      || rec.suggested_action || "未知"]);
-  }
   rows.forEach(([k, v]) => {
     const r = document.createElement("div");
     r.className = "kv";
     r.innerHTML = "<b>" + esc(String(k)) + "</b> " + esc(String(v));
     p.appendChild(r);
   });
+  // #38 子单 D / #92：恢复呈现收成一个——与工厂 BLOCKED 卡片共用
+  // recoveryDiagHtml（仅恢复子态存在时渲染，行为同旧「机器诊断行」）
+  const rec = b.recovery || {};
+  if (rec.state) {
+    const diag = document.createElement("div");
+    diag.innerHTML = recoveryDiagHtml(rec);
+    p.appendChild(diag);
+  }
 }
 
 function renderFdashIssues(s, sec) {
