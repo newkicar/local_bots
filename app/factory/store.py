@@ -181,6 +181,13 @@ ISSUE_TERMINAL_STATES: frozenset[str] = frozenset(
     {"BLOCKED", "CANCELLED", "INTEGRATION_FAILED", "CLEANED"}
 )
 
+# 已知 issue 状态词表（状态机键 ∪ 终态）——#89 公共化：跨模块状态校验
+# （blocked-issue 路由的前态回退判定，app/factory/routing.py）读此常量，
+# 不再私入 _ISSUE_TRANSITIONS 迁移表本体。
+KNOWN_ISSUE_STATES: frozenset[str] = frozenset(
+    set(_ISSUE_TRANSITIONS) | ISSUE_TERMINAL_STATES
+)
+
 
 # ---------- 机器恢复子状态（#35，BLOCKED 场内分区，ADR-0008） ----------
 # 子状态只在主态 BLOCKED 场内流转；机器不开 BLOCKED → 主态迁出。
@@ -328,7 +335,9 @@ CREATE TABLE IF NOT EXISTS factory_event(
     task_id TEXT,
     run_id TEXT,
     pr_number INTEGER,
-    head_sha TEXT
+    head_sha TEXT,
+    episode_id INTEGER,
+    attempt_no INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_event_idem
     ON factory_event(kind, object_id, idem_key);
@@ -472,11 +481,19 @@ class FactoryStore:
 
         沿用 init() 既有 PRAGMA table_info + ALTER TABLE ADD COLUMN 幂等
         模式；新库由 _SCHEMA 直接建全列，此处守卫不触发（ADR-0009 Q4）。
+
+        #89：补 episode_id / attempt_no 类型化列（恢复 episode/attempt 语义
+        的事实源，dashboard 读列不解析幂等键），并对历史恢复事件做一次性
+        回填（键面遗留格式 → 列；解析器归 app.factory.routing 所有，函数内
+        惰性 import 避免 store→routing 顶层循环）。回填幂等：仅处理
+        episode_id IS NULL 且键面命中遗留格式的行。
         """
         async with self._db.execute("PRAGMA table_info(factory_event)") as cur:
             ev_cols = {r[1] for r in await cur.fetchall()}
         for col, col_type in (("task_id", "TEXT"), ("run_id", "TEXT"),
-                               ("pr_number", "INTEGER"), ("head_sha", "TEXT")):
+                               ("pr_number", "INTEGER"), ("head_sha", "TEXT"),
+                               ("episode_id", "INTEGER"),
+                               ("attempt_no", "INTEGER")):
             if col not in ev_cols:
                 await self._db.execute(
                     f"ALTER TABLE factory_event ADD COLUMN {col} {col_type}")
@@ -493,6 +510,34 @@ class FactoryStore:
             "CREATE INDEX IF NOT EXISTS idx_factory_merge_issue "
             "ON factory_merge(issue_id)")
         await self._db.commit()
+        await self._backfill_recovery_episode_columns()
+
+    async def _backfill_recovery_episode_columns(self) -> None:
+        """#89：历史恢复事件的 episode_id / attempt_no 一次性回填。
+
+        遗留幂等键格式（recovery-attempt:{iid}:ev{eid}:n{n} 等）曾由
+        dashboard 正则解析承载呈现语义；#89 起读路径一律走类型化列，历史
+        行在此迁移回填（解析语义与原 dashboard 正则字节一致——见
+        routing.parse_legacy_recovery_idem docstring）。键面不含 :ev 段的
+        事件（如调度器核对 restart-recover-verify:{iid}）历史上即按 orphan
+        并入当前 episode，回填后保持 NULL、呈现语义不变。
+        """
+        from app.factory.routing import parse_legacy_recovery_idem
+        async with self.db.execute(
+            "SELECT event_id, idem_key FROM factory_event "
+            "WHERE episode_id IS NULL AND idem_key IS NOT NULL "
+            "AND kind IN ('machine_transition', 'recovery_attempt', "
+            "'machine_release', 'recovery_verify_failed')"
+        ) as cur:
+            rows = await cur.fetchall()
+        for event_id, idem_key in rows:
+            episode, attempt = parse_legacy_recovery_idem(idem_key)
+            if episode is None:
+                continue
+            await self.db.execute(
+                "UPDATE factory_event SET episode_id=?, attempt_no=? "
+                "WHERE event_id=?", (episode, attempt, event_id))
+        await self.db.commit()
 
     async def close(self) -> None:
         if self._db is not None:
@@ -1360,7 +1405,9 @@ class FactoryStore:
     async def machine_transition(self, issue_id: str, *, recovery_state: str,
                                 recovery_fields: dict[str, Any] | None = None,
                                 reason_rule: str,
-                                idem_key: str | None = None) -> dict[str, Any]:
+                                idem_key: str | None = None,
+                                episode_id: int | None = None,
+                                attempt_no: int | None = None) -> dict[str, Any]:
         """机器受控通道（#35 §2）：BLOCKED 场内恢复子态 CAS 迁移。
 
         与 human_transition 同构：CAS + rowcount + 幂等键；
@@ -1369,6 +1416,8 @@ class FactoryStore:
         子态迁移须同时命中 MACHINE_RULES 与 _RECOVERY_TRANSITIONS，
         并发 rowcount 失败抛 IllegalTransition（事件不双写）。
         设计扩展：NULL → WAITING_HUMAN 直接升级（根因 fatal，ADR-0007）。
+        #89：episode_id / attempt_no 经类型化列落账（恢复编排器传入入口
+        事件号 / 尝试序号；呈现与预算计数读列，不解析幂等键键面）。
         """
         got = await self.get_issue(issue_id)
         if got is None:
@@ -1400,7 +1449,8 @@ class FactoryStore:
             "machine_transition", issue_id, from_sub or "BLOCKED",
             recovery_state, idem_key,
             result=(f"actor=machine;rule={reason_rule};"
-                    f"target={recovery_state}"))
+                    f"target={recovery_state}"),
+            episode_id=episode_id, attempt_no=attempt_no)
         await self.db.commit()
         got2 = await self.get_issue(issue_id)
         assert got2 is not None
@@ -1423,7 +1473,9 @@ class FactoryStore:
 
     async def machine_release(self, issue_id: str, *, to_state: str,
                               reason_rule: str,
-                              idem_key: str | None = None) -> dict[str, Any]:
+                              idem_key: str | None = None,
+                              episode_id: int | None = None,
+                              attempt_no: int | None = None) -> dict[str, Any]:
         """BLOCKED 受控放行通道（#37 设计扩展，ADR-0008 修订）。
 
         机器离开 BLOCKED 的唯一受控出口：恢复验证通过，Issue 回到阻塞前
@@ -1431,6 +1483,7 @@ class FactoryStore:
         to_state 须在 RELEASE_RULES[reason_rule] 白名单内；恢复台账 5 列同步
         清空（与人工迁出同语义）。CAS 守本：子态已被并发写改变则抛
         IllegalTransition（事件不双写）；台账独立 kind=machine_release。
+        #89：episode_id / attempt_no 类型化列同范式透传（恢复编排器传入）。
         """
         got = await self.get_issue(issue_id)
         if got is None:
@@ -1463,7 +1516,8 @@ class FactoryStore:
                 f"(recovery_state changed from RECOVERY_VERIFYING)")
         await self._insert_event(
             "machine_release", issue_id, "BLOCKED", to_state, idem_key,
-            result=(f"actor=machine;rule={reason_rule};to={to_state}"))
+            result=(f"actor=machine;rule={reason_rule};to={to_state}"),
+            episode_id=episode_id, attempt_no=attempt_no)
         await self.db.commit()
         got2 = await self.get_issue(issue_id)
         assert got2 is not None
@@ -1515,10 +1569,13 @@ class FactoryStore:
     # ---------- 事件流水 ----------
     # #75：类型化 Fact 列随事件读出（加法变更——reader 按键取值不受影响；
     # result prose 仍是证据，列是事实，无双真值来源，ADR-0009 Q2/Q7）。
+    # #89：episode_id / attempt_no 同范式——恢复 episode/attempt 语义的
+    # 事实列（幂等键键面解析退役，历史行经迁移回填）。
     _EVENT_COLS = (
         "event_id", "kind", "object_id", "from_state", "to_state", "idem_key",
         "result", "retry_at", "ts",
         "task_id", "run_id", "pr_number", "head_sha",
+        "episode_id", "attempt_no",
     )
 
     async def _event_exists(self, kind: str, object_id: str, idem_key: str) -> bool:
@@ -1537,14 +1594,17 @@ class FactoryStore:
                             task_id: str | None = None,
                             run_id: str | None = None,
                             pr_number: int | None = None,
-                            head_sha: str | None = None) -> None:
+                            head_sha: str | None = None,
+                            episode_id: int | None = None,
+                            attempt_no: int | None = None) -> None:
         await self.db.execute(
             "INSERT INTO factory_event(kind, object_id, from_state, to_state, "
             "idem_key, result, retry_at, ts, task_id, run_id, pr_number, "
-            "head_sha) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "head_sha, episode_id, attempt_no) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (kind, object_id, from_state, to_state, idem_key,
-             result, retry_at, now_iso(), task_id, run_id, pr_number, head_sha),
+             result, retry_at, now_iso(), task_id, run_id, pr_number, head_sha,
+             episode_id, attempt_no),
         )
 
     async def append_event(self, kind: str, object_id: str,
@@ -1555,7 +1615,9 @@ class FactoryStore:
                            task_id: str | None = None,
                            run_id: str | None = None,
                            pr_number: int | None = None,
-                           head_sha: str | None = None) -> bool:
+                           head_sha: str | None = None,
+                           episode_id: int | None = None,
+                           attempt_no: int | None = None) -> bool:
         """写事件流水；同幂等键已存在则不重写，返回 False。
 
         result=结果标记（不存密钥）；retry_at=下次重试时间（ISO 字符串，
@@ -1564,13 +1626,16 @@ class FactoryStore:
         #75：task_id / run_id / pr_number / head_sha 为类型化 Fact 列
         （ADR-0009 固定词表，代码化而非解析 result prose）；result prose
         照常写入、字节不变（双写过渡期），旧 reader 不受影响。
+        #89：episode_id / attempt_no 为恢复 episode/attempt 事实列（写入方
+        = recovery 编排器；读方 dashboard/预算计数，键面解析退役）。
         """
         if idem_key is not None and await self._event_exists(kind, object_id, idem_key):
             return False
         await self._insert_event(kind, object_id, from_state, to_state, idem_key,
                                  result=result, retry_at=retry_at,
                                  task_id=task_id, run_id=run_id,
-                                 pr_number=pr_number, head_sha=head_sha)
+                                 pr_number=pr_number, head_sha=head_sha,
+                                 episode_id=episode_id, attempt_no=attempt_no)
         await self.db.commit()
         return True
 

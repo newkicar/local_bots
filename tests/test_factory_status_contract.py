@@ -75,11 +75,13 @@ async def _seed(settings: Settings) -> None:
         recovery_fields={"attempts_used": 1, "attempts_total": 3,
                          "last_attempt_ts": "2026-12-28T00:00:00+00:00",
                          "last_root_cause": "transient-network"},
-        reason_rule="enter-recovering", idem_key="contract:mt:ev1")
+        reason_rule="enter-recovering", idem_key="contract:mt:ev1",
+        episode_id=1)
     await s.append_event(
         "recovery_attempt", i101["issue_id"], "BLOCKED", "BLOCKED",
         idem_key="contract:attempt:ev1:n1",
-        result="cause=transient-network;n=1")
+        result="cause=transient-network;n=1",
+        episode_id=1, attempt_no=1)
     i102 = await s.register_issue(REPO_A, req["request_id"], 102)
     await s.transition_issue(i102["issue_id"], "READY")
     i103 = await s.register_issue(REPO_A, None, 103)  # 发现类：仅全量视图
