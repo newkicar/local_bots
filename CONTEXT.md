@@ -48,6 +48,14 @@ _Avoid_: 白名单, allowlist, 权限列表
 一次 Run 已产生的副作用（文件、命令、应用）的追加式清单；取消或自动拒绝时照常输出——取消/拒绝只停止后续步骤，从不回滚已发生的副作用。
 _Avoid_: 日志, trail, audit
 
+**Event Ledger**:
+工厂侧的追加式台账（`factory_event`）：按 issue 记录生命周期事件与状态迁移，FactoryStore 是唯一拥有者；Fact 经它暴露，读路径唯一。与 Side-Effect Ledger 是两个概念：后者属平台层 Run，前者属工厂层 issue。
+_Avoid_: 事件总线, bus, 消息队列
+
+**Fact**:
+Event Ledger 拥有的一等公民类型化事实：task↔issue 关联（含重试血缘）、PR 身份、评审 head、merge 身份。以 `factory_event` 类型化列存放、经 FactoryStore 事实查询读取；永不从 `result` 文本解析。
+_Avoid_: payload, metadata, 扩展字段
+
 **mimo2codex**:
 Codex 引擎背后已有的本地 LLM 网关（`127.0.0.1:8788/v1`，provider `mimo2codex-agnes`，模型 `agnes-3.0-flash`）；Local Dots 原样复用、永不改其配置（ADR-0002）。
 _Avoid_: proxy, gateway, API
