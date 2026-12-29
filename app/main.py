@@ -30,7 +30,14 @@ from app.adapters.registry import (
     EngineRegistry,
     resolve_default_engine,
 )
-from app.agents.catalog import AgentCatalog, InvalidAgentTransition
+from app.agents.catalog import (
+    AgentCatalog,
+    InvalidAgentTransition,
+    ensure_captain_identity,
+    ensure_planner_identity,
+    ensure_reviewer_identity,
+    resolve_factory_engine,
+)
 from app.agents.discovery import DiscoveryProvider
 from app.agents.project_trust import ProjectTrustService
 from app.agents.router import AgentRouter, RoutingError
@@ -59,10 +66,6 @@ from app.factory.reporting import FactoryReporter
 from app.factory.scheduler import (
     FactoryScheduler,
     SchedulerError,
-    ensure_captain_identity,
-    ensure_planner_identity,
-    ensure_reviewer_identity,
-    resolve_factory_engine,
 )
 from app.factory.store import FactoryStore
 from app.factory.testing.campaign import CampaignError, CampaignOrchestrator

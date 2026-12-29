@@ -8,12 +8,25 @@ isdir 护栏留在 secretary LLM 工具包装层，本模块不做存在性校�
 engine 显式指定时归一（strip + lower）后传 router；省略时不传，由 router 缺省引擎兜底。
 router=None 降级路径（B1 修订 2，恢复旧 secretary 契约）：仅允许纯引擎提交
 （无 agent/project/decision 回填）；显式 agent_id/project_id 抛 TaskSubmissionError。
+
+#86 工厂入口（submit_for_issue）：携带 issue 上下文的提交缝——身份缺省取
+工厂身份配置（resolve_factory_engine → <engine>:captain），writes_authorized
+缺省 True（captain/重试形态；reviewer/planner 显式传 False/agent_id）。
+fail-closed engine-mounted 检查（scheduler 现行政策）移入本接缝：探针未命中
+或抛错 → EngineNotMountedError，绝不建任务，外部调用方不可绕过。
 """
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
+from app.adapters.registry import (
+    DEFAULT_ENGINE_SPECS,
+    EngineContext,
+    EngineRegistry,
+)
+from app.agents.catalog import captain_agent_id, resolve_factory_engine
 from app.agents.router import AgentRouter, freeze_snapshot
 from app.settings import Settings
 from app.task_manager import TaskManager
@@ -27,6 +40,38 @@ class TaskSubmissionError(Exception):
         self.detail = detail
 
 
+class EngineNotMountedError(TaskSubmissionError):
+    """#86 fail-closed：工厂引擎未挂载（探针未命中或探测抛错）。
+
+    继承 TaskSubmissionError——既有按基类捕获的调用方语义不变；
+    工厂调用方（#87 迁移后的 scheduler）按本类型区分「引擎缺席」与
+    「任务创建失败」，分别记账（dispatch_refused / 其他事件）。
+    """
+
+
+def _registry_engine_probe(settings: Settings) -> Callable[[str], bool]:
+    """#86 fail-closed 缺省探针：registry 安装探测（与 scheduler 同政策）。
+
+    未登记引擎名 / 探测抛错 → 视同未挂载（fail-closed，绝不向上抛）。
+    单 SubmissionService 实例共享一个 EngineRegistry（探测结果单启动周期
+    缓存）。#87 调用点迁移后 scheduler 的同形探针收编于此（单一来源）。
+    """
+    registry = EngineRegistry(DEFAULT_ENGINE_SPECS)
+    ctx = EngineContext(
+        codex_cli=settings.ld_codex_cli,
+        checkpoints_db=settings.checkpoints_db_path,
+        codex_home_root=settings.ld_data_dir / "codex-home",
+    )
+
+    def probe(engine: str) -> bool:
+        try:
+            return registry.probe(engine.strip().lower(), ctx)
+        except Exception:  # noqa: BLE001 — KeyError（未登记）等 → 视同未挂载
+            return False
+
+    return probe
+
+
 class SubmissionService:
     """Task 提交唯一接缝：引擎路由 → 快照 → 入库 → 默认 workspace → decision 回填。"""
 
@@ -38,6 +83,7 @@ class SubmissionService:
         *,
         default_engine: str = "jarvis",
         cli_metadata: dict[str, str] | None = None,
+        engine_probe: Callable[[str], bool] | None = None,
     ) -> None:
         self._tm = tm
         self._router = router
@@ -46,6 +92,15 @@ class SubmissionService:
         # #22: CLI 钉选元数据持有者（lifespan 校验通过后由 main 填充; None = 不记录）。
         # 保留调用方传入 dict 的身份，使 lifespan 的填充对后续 submit 可见
         self._cli_metadata = cli_metadata if cli_metadata is not None else {}
+        # #86: 工厂入口 fail-closed 探针缝（可注入；缺省 = registry 安装探测）
+        self._engine_probe = engine_probe or _registry_engine_probe(settings)
+
+    def _engine_mounted(self, eng: str) -> bool:
+        """#86 派发前置检查（scheduler 现行政策移入接缝）：探针未命中/抛错 → False。"""
+        try:
+            return bool(self._engine_probe(eng))
+        except Exception:  # noqa: BLE001 — 探测抛错 fail-closed（宁拒不建，不可派发不存在的引擎）
+            return False
 
     async def submit(
         self,
@@ -75,7 +130,80 @@ class SubmissionService:
             )
         # 显式指定 → 归一后交叉校验；省略 → 不传，router 应用其缺省引擎
         cross_check = eng if engine is not None else None
-        decision = await self._router.resolve(agent_id=agent_id, engine=cross_check, project_id=project_id)
+        return await self._submit_routed(
+            instruction,
+            engine=eng,
+            workspace=workspace,
+            parent_task_id=parent_task_id,
+            writes_authorized=writes_authorized,
+            agent_id=agent_id,
+            project_id=project_id,
+            cross_check_engine=cross_check,
+        )
+
+    async def submit_for_issue(
+        self,
+        *,
+        issue_id: str,
+        instruction: str,
+        workspace: str,
+        sandbox_root: str | None = None,
+        parent_task_id: str | None = None,
+        engine: str | None = None,
+        agent_id: str | None = None,
+        writes_authorized: bool = True,
+    ) -> tuple[dict[str, Any], str]:
+        """#86 工厂入口：携带 issue 上下文的 Task 提交（scheduler 派发/评审/重试共用形态）。
+
+        - 身份缺省取工厂身份配置：engine=resolve_factory_engine(engine)、
+          agent_id=<engine>:captain；writes_authorized 缺省 True（captain/重试
+          形态）——reviewer/planner 调用时显式传 agent_id 与 writes_authorized=False；
+        - fail-closed 政策（不可绕过）：引擎探针未命中/抛错 → EngineNotMountedError，
+          绝不创建任务；调用方按类型记账（如 dispatch_refused）；
+        - 复用既有 submit 序列：router.resolve（引擎交叉校验钉死工厂引擎）→
+          agent 快照 → create_task（含 sandbox_root 透传）→ routing_decision 回填。
+
+        router 未接线时工厂入口不可用（快照与 decision 回填是本入口的存在意义），
+        抛 TaskSubmissionError；RoutingError 原样透传由调用方记账。
+        """
+        if self._router is None:
+            raise TaskSubmissionError(
+                "agent 路由未接线（router 未接线），工厂入口不可用"
+            )
+        eng = resolve_factory_engine(engine)
+        if not self._engine_mounted(eng):
+            raise EngineNotMountedError(
+                f"issue {issue_id}: engine {eng} 未挂载"
+                "（探测未命中或探测抛错，拒绝创建任务）"
+            )
+        return await self._submit_routed(
+            instruction,
+            engine=eng,
+            workspace=workspace,
+            parent_task_id=parent_task_id,
+            writes_authorized=writes_authorized,
+            agent_id=agent_id or captain_agent_id(eng),
+            project_id=None,
+            cross_check_engine=eng,
+            sandbox_root=sandbox_root,
+        )
+
+    async def _submit_routed(
+        self,
+        instruction: str,
+        *,
+        engine: str,
+        workspace: str | None,
+        parent_task_id: str | None,
+        writes_authorized: bool,
+        agent_id: str | None,
+        project_id: str | None,
+        cross_check_engine: str | None,
+        sandbox_root: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """router 已接线的提交序列（submit 与 submit_for_issue 共用）。"""
+        decision = await self._router.resolve(
+            agent_id=agent_id, engine=cross_check_engine, project_id=project_id)
         selected = decision["selected_agent_id"]
         agent_row = await self._router.agent_row(selected) if selected else None
         task_project_id = (
@@ -84,8 +212,9 @@ class SubmissionService:
         try:
             task = await self._tm.create_task(
                 instruction=instruction,
-                engine=decision["engine"] or eng,
+                engine=decision["engine"] or engine,
                 workspace=workspace,
+                sandbox_root=sandbox_root,
                 parent_task_id=parent_task_id,
                 writes_authorized=writes_authorized,
                 agent_id=selected,

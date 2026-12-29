@@ -18,13 +18,10 @@ import re
 from hashlib import sha1
 from typing import Any
 
+from app.agents.catalog import planner_agent_id, resolve_factory_engine
 from app.dispatcher import Dispatcher
 from app.factory.github import GhError, GitHubGateway, redact_secrets
-from app.factory.scheduler import (
-    planner_agent_id,
-    planner_instruction,
-    resolve_factory_engine,
-)
+from app.factory.scheduler import planner_instruction
 from app.factory.store import FactoryStore
 from app.task_manager import TASK_TERMINAL_STATES, InvalidTransition, TaskManager
 

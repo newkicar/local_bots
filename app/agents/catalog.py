@@ -1,5 +1,10 @@
 """Agent Catalog：持久化 + 状态机（复用既有 tasks.db，aiosqlite）。
 
+#86：工厂角色内建身份（captain/reviewer/planner）的播种路径归一到本模块——
+静态 _BUILTIN_AGENTS 与动态工厂角色描述符/ensure_* 同属 builtin 单一来源
+（见文件末尾「工厂角色内建身份」节）；原 app/factory/scheduler.py 的身份层
+已移入本模块，调用方（main/intake/triage/testing 与测试）改从本模块直接 import。
+
 设计基线：docs/agent-organization/02-agent-catalog-design.md（方案 §4/§5）。
 纪律：
 - 幂等 add-only 迁移（先例 TaskManager.open()），旧库/重复 open 安全；
@@ -16,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+
+from app.settings import get_settings
 
 AGENT_STATUSES = (
     "discovered",
@@ -547,3 +554,179 @@ class AgentCatalog:
             rows = await (await self.db.execute(
                 "SELECT * FROM projects ORDER BY created_at")).fetchall()
         return [dict(r) for r in rows]
+
+
+# ---------- 工厂角色内建身份（#86：播种路径归一——builtin 单一来源） ----------
+# captain/reviewer/planner 是工厂开发侧的机器角色（#50 身份泛化：engine 跟随
+# 工厂引擎，身份按引擎动态生成，故不进静态 _BUILTIN_AGENTS，但同属
+# source_scope=builtin 单一播种路径：描述符构造与幂等 upsert 都在本模块）。
+# 引擎解析（resolve_factory_engine）与角色 agent_id 构造一并归本模块——
+# 播种（main.py lifespan）与提交接缝（app/submission.py 工厂入口
+# submit_for_issue）共用同一身份来源；app/factory/scheduler.py 只 import
+# 自用名字（_norm_engine/captain_agent_id/reviewer_agent_id/
+# resolve_factory_engine），身份定义单一来源即本模块。
+# project_id 语义（#96）：工厂角色均 builtin（非 project scope），
+# _descriptor_project_id 恒返回 None，与 agent_catalog.project_id 列无交集。
+
+
+def _norm_engine(value: str | None) -> str:
+    """引擎名规范化：strip + lower；None/空 → ""。"""
+    return (value or "").strip().lower()
+
+
+_ENGINE_DISPLAY: dict[str, str] = {
+    "codex": "Codex",
+    "jarvis": "Jarvis",
+    "opencode": "OpenCode",
+    "cline": "Cline",
+}
+
+
+def _engine_display(engine: str) -> str:
+    """身份显示名前缀（未登记引擎按 capitalize 兜底）。"""
+    return _ENGINE_DISPLAY.get(engine, engine.capitalize())
+
+
+def resolve_factory_engine(configured: str | None = None) -> str:
+    """#50 工厂引擎解析：显式入参 > LD_FACTORY_ENGINE 配置 > "codex"。
+
+    缺省 codex（验收①：缺省行为与现状一致）；配置不可读同样回落 codex
+    （fail-safe，绝不因配置读取失败抛错）。#86 归一：自 scheduler 移入，
+    播种与提交接缝共用（身份定义单一来源即本模块）。
+    """
+    explicit = _norm_engine(configured)
+    if explicit:
+        return explicit
+    try:
+        configured = get_settings().ld_factory_engine
+    except Exception:  # noqa: BLE001 — 配置不可读回落缺省（fail-safe）
+        configured = ""
+    return _norm_engine(configured) or "codex"
+
+
+def _identity_descriptor(engine: str, *, role: str, name: str,
+                         description: str) -> dict[str, Any]:
+    """#50 内建身份描述符（engine 字段跟随工厂引擎；agent_id = <engine>:<role>）。
+
+    除 engine / agent_id / name 外与 #50 前 codex 内建描述符逐字段一致
+    （builtin → trusted+available 语义不变）。
+    """
+    return {
+        "agent_id": f"{engine}:{role}",
+        "engine": engine,
+        "engine_profile_id": "default",
+        "name": name,
+        "description": description,
+        "source_scope": "builtin",
+        "source_id": role,
+        "invocation_mode": "direct",
+        "profile_version": "builtin",
+        "profile_hash": "builtin",
+        "capabilities": {},
+        "metadata": {"role": role},
+        "source_path": None,
+    }
+
+
+CAPTAIN_DESCRIPTION = ("软件工厂 Captain：在 issue worktree 内实现并本地 commit"
+                       "（不 push、不开 PR）")
+
+#: T11 内置 Reviewer 描述（与开发者/Captain 不同身份，合并不信任作者自评）
+REVIEWER_DESCRIPTION = ("软件工厂独立评审：只读评审 PR 分支 diff，"
+                        "不 push / 不合并 / 不修改；产出结构化 verdict"
+                        "（pass/fail + 理由 + head SHA）")
+
+#: T20 内置 Planner 描述（只读规划任务；规划侧永不写文件）
+PLANNER_DESCRIPTION = ("软件工厂 Planner：只读分析 intake 请求，按任务复杂度选用 "
+                       "Matt Pocock skills（to-spec/to-tickets/ask-matt/prototype），"
+                       "产出结构化 issue 规划 JSON；不写文件、不 push、不建 issue")
+
+
+def captain_agent_id(engine: str) -> str:
+    """Captain 身份 ID（#50：<engine>:captain；空值回落 codex）。"""
+    return f"{_norm_engine(engine) or 'codex'}:captain"
+
+
+def reviewer_agent_id(engine: str) -> str:
+    """Reviewer 身份 ID（#50：<engine>:reviewer；空值回落 codex）。"""
+    return f"{_norm_engine(engine) or 'codex'}:reviewer"
+
+
+def planner_agent_id(engine: str) -> str:
+    """Planner 身份 ID（#50：<engine>:planner；空值回落 codex）。"""
+    return f"{_norm_engine(engine) or 'codex'}:planner"
+
+
+def build_captain_descriptor(engine: str) -> dict[str, Any]:
+    """构造 Captain 身份描述符（engine 跟随入参；#50 身份泛化）。"""
+    eng = _norm_engine(engine) or "codex"
+    return _identity_descriptor(eng, role="captain",
+                                name=f"{_engine_display(eng)} Captain",
+                                description=CAPTAIN_DESCRIPTION)
+
+
+def build_reviewer_descriptor(engine: str) -> dict[str, Any]:
+    """构造 Reviewer 身份描述符（engine 跟随入参；#50 身份泛化）。"""
+    eng = _norm_engine(engine) or "codex"
+    return _identity_descriptor(eng, role="reviewer",
+                                name=f"{_engine_display(eng)} Reviewer",
+                                description=REVIEWER_DESCRIPTION)
+
+
+def build_planner_descriptor(engine: str) -> dict[str, Any]:
+    """构造 Planner 身份描述符（engine 跟随入参；#50 身份泛化）。"""
+    eng = _norm_engine(engine) or "codex"
+    return _identity_descriptor(eng, role="planner",
+                                name=f"{_engine_display(eng)} Planner",
+                                description=PLANNER_DESCRIPTION)
+
+
+#: 内置 Captain 身份（source_scope=builtin → 初始 trusted+available，幂等登记；
+#: #50 前缺省 codex:*，保留向后兼容；动态引擎见 captain_agent_id() /
+#: build_captain_descriptor()）
+CAPTAIN_AGENT_ID = "codex:captain"
+CAPTAIN_DESCRIPTOR: dict[str, Any] = build_captain_descriptor("codex")
+
+#: T11 内置 Reviewer 身份（与开发者/ Captain 不同身份，合并不信任作者自评）
+REVIEWER_AGENT_ID = "codex:reviewer"
+REVIEWER_DESCRIPTOR: dict[str, Any] = build_reviewer_descriptor("codex")
+
+#: T20 内置 Planner 身份（只读规划任务；与 captain/reviewer 不同身份，
+#: 规划侧永不写文件——引擎沙箱 read-only）
+PLANNER_AGENT_ID = "codex:planner"
+PLANNER_DESCRIPTOR: dict[str, Any] = build_planner_descriptor("codex")
+
+
+async def ensure_captain_identity(catalog: Any,
+                                  engine: str | None = None) -> dict[str, Any]:
+    """幂等把内置 Captain 登记进 AgentCatalog（builtin → trusted+available）。
+
+    #50：engine 跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）；
+    main.py 既有调用不传参 → 行为不变（缺省 codex:captain）。
+    #86 播种归一：实现自 scheduler 移入（builtin 单一来源）。
+    """
+    return await catalog.upsert_agent(
+        build_captain_descriptor(resolve_factory_engine(engine)),
+        change_kind="metadata")
+
+
+async def ensure_reviewer_identity(catalog: Any,
+                                   engine: str | None = None) -> dict[str, Any]:
+    """T11 幂等把内置 Reviewer 登记进 AgentCatalog（builtin → trusted+available）。
+
+    #50：engine 跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）。
+    """
+    return await catalog.upsert_agent(
+        build_reviewer_descriptor(resolve_factory_engine(engine)),
+        change_kind="metadata")
+
+
+async def ensure_planner_identity(catalog: Any,
+                                  engine: str | None = None) -> dict[str, Any]:
+    """T20 幂等把内置 Planner 登记进 AgentCatalog（builtin → trusted+available）。
+
+    #50：engine 跟随工厂引擎（显式入参 > LD_FACTORY_ENGINE > codex）。
+    """
+    return await catalog.upsert_agent(
+        build_planner_descriptor(resolve_factory_engine(engine)),
+        change_kind="metadata")

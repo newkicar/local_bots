@@ -1,7 +1,7 @@
 """#70 测试战役身份：coordinator / tester（带维度参数），仿 captain/reviewer/planner 模式。
 
-描述符构造与引擎解析复用 scheduler 的 #50 身份泛化设施
-（_identity_descriptor / resolve_factory_engine；工厂包内私有复用）：
+描述符构造与引擎解析复用 app/agents/catalog.py 的 #50 身份泛化设施
+（_identity_descriptor / resolve_factory_engine；#86 起 builtin 单一来源归 catalog）：
 - agent_id 形态：<engine>:coordinator / <engine>:tester:<dimension>
 - builtin → 初始 trusted+available，幂等登记（upsert_agent change_kind=metadata）
 - 启动登记入口：ensure_coordinator_identity / ensure_tester_identities
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.factory.scheduler import (
+from app.agents.catalog import (
     _engine_display,
     _identity_descriptor,
     _norm_engine,
