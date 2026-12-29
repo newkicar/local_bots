@@ -409,6 +409,12 @@ button.warn { background: transparent; border: 1px solid var(--warn); color: var
 .factory-dispo label { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; cursor: pointer; }
 .factory-dispo input { margin-top: 3px; accent-color: var(--accent); }
 .factory-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.factory-input {
+  width: 100%; padding: 8px 10px; margin-top: 4px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-deep); color: var(--text);
+  font-size: 13px; font-family: inherit;
+}
+.factory-audit-list li { margin: 6px 0; }
 @media (max-width: 640px) {
   .factory-switch { margin-left: 0; width: 100%; justify-content: flex-end; }
   .factory-dialog { padding: 14px 12px; }

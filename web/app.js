@@ -864,6 +864,7 @@ function factoryRow(p) {
     factoryStoppedBadge(!p.enabled) +
     factorySwitchHtml(p) +
     '<button class="ghost factory-test-config" type="button">测试配置</button>' +
+    '<button class="ghost factory-autonomy" type="button">自治</button>' +
     (counts ? '<div class="factory-counts">' + esc(counts) + "</div>" : "") +
     (p.integration_breaker ? '<div class="kv" style="color:var(--bad)"><b>熔断</b> ' +
       '<span class="factory-bad-label">激活</span></div>' +
@@ -881,6 +882,9 @@ function factoryRow(p) {
   }
   row.querySelector(".factory-test-config").addEventListener("click", () => {
     factoryTestingConfigDialog(p.repo_id);
+  });
+  row.querySelector(".factory-autonomy").addEventListener("click", () => {
+    factoryAutonomyDialog(p.repo_id);
   });
   if (p.integration_breaker) {
     row.querySelector(".factory-clear").addEventListener("click", async () => {
@@ -1131,6 +1135,118 @@ async function factoryTestingConfigDialog(repoId) {
   } catch (err) {
     alert("保存失败：" + ((err && err.message) || err));
   }
+}
+
+/* ---------- #71 自治档位与审计查看 ---------- */
+
+const FACTORY_AUTONOMY_TIERS = [
+  ["full", "全托管", "失败自主终止（记录 + 终止该 issue），零人工决策点"],
+  ["ai-first", "AI 先判", "AI 分诊：高置信自动处置，低置信升级人工"],
+  ["human", "人决策", "保持现状：一切升级人工"],
+];
+
+async function factoryAutonomyDialog(repoId) {
+  let cfg;
+  try {
+    const data = await api("/api/factory/repo/autonomy?repo_id="
+      + encodeURIComponent(repoId));
+    cfg = (data && data.config) || {};
+  } catch (err) {
+    alert("读取自治配置失败：" + ((err && err.message) || err));
+    return;
+  }
+  const dlg = factoryDialog(
+    "<h3>自治档位 · " + esc(repoId) + "</h3>"
+    + '<p class="muted">档位热生效：每轮重读配置，无需重启。</p>'
+    + "<p><b>档位</b></p>"
+    + '<select id="faut-tier" class="factory-input">'
+    + FACTORY_AUTONOMY_TIERS.map(([k, label]) =>
+        '<option value="' + k + '"' + (cfg.tier === k ? " selected" : "")
+        + ">" + esc(label) + "（" + esc(k) + "）</option>").join("")
+    + "</select>"
+    + '<p id="faut-tier-desc" class="muted"></p>'
+    + "<p><b>并行度</b></p>"
+    + '<label class="muted">每仓库并行上限（1-16，留空 = 继承全局滚动上限）'
+    + '<input id="faut-par" type="number" min="1" max="16" value="'
+    + (cfg.max_parallel === null || cfg.max_parallel === undefined
+        ? "" : esc(String(cfg.max_parallel))) + '"></label>'
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="faut-audit">审计查看</button>'
+    + '<button type="button" class="ghost" id="faut-no">取消</button>'
+    + '<button type="button" class="primary" id="faut-save">保存</button></div>');
+  const sel = dlg.querySelector("#faut-tier");
+  const descEl = dlg.querySelector("#faut-tier-desc");
+  const syncDesc = () => {
+    const t = FACTORY_AUTONOMY_TIERS.find(([k]) => k === sel.value);
+    descEl.textContent = t ? t[2] : "";
+  };
+  sel.addEventListener("change", syncDesc);
+  syncDesc();
+  // 值在关闭前捕获（close 事件会移除对话框节点）
+  let pending = null;
+  const act = await new Promise((resolve) => {
+    dlg.querySelector("#faut-no").addEventListener("click",
+      () => { dlg.close(); resolve("no"); });
+    dlg.querySelector("#faut-audit").addEventListener("click",
+      () => { dlg.close(); resolve("audit"); });
+    dlg.querySelector("#faut-save").addEventListener("click", () => {
+      pending = {
+        tier: dlg.querySelector("#faut-tier").value,
+        par: dlg.querySelector("#faut-par").value.trim(),
+      };
+      dlg.close();
+      resolve("save");
+    });
+  });
+  if (act === "audit") { factoryAuditDialog(repoId); return; }
+  if (act !== "save" || !pending) return;
+  if (!confirm("保存「" + repoId + "」自治档位？即时生效，作用于后续恢复决策。")) {
+    return;
+  }
+  const body = { repo_id: repoId, tier: pending.tier };
+  if (pending.par !== "") body.max_parallel = Number(pending.par);
+  try {
+    await api("/api/factory/repo/autonomy", {
+      method: "POST", body: JSON.stringify(body),
+    });
+    alert("已保存（即时生效）");
+  } catch (err) {
+    alert("保存失败：" + ((err && err.message) || err));
+  }
+}
+
+/* 审计查看（只读，不设操作门）：issue 级事件 + 仓库级事件，最近 50 条。 */
+async function factoryAuditDialog(repoId) {
+  let rows;
+  try {
+    const data = await api("/api/factory/audit?repo_id="
+      + encodeURIComponent(repoId) + "&limit=50");
+    rows = (data && data.events) || [];
+  } catch (err) {
+    alert("读取审计失败：" + ((err && err.message) || err));
+    return;
+  }
+  const dlg = factoryDialog(
+    "<h3>自主处置审计 · " + esc(repoId) + "</h3>"
+    + '<p class="muted">只读查看（最近 50 条；自主处置逐条留存）。</p>'
+    + (rows.length
+      ? '<ul class="factory-issue-list factory-audit-list">' + rows.map((e) => {
+          const head = "<li><code>" + esc(e.kind) + "</code>"
+            + (e.to_state ? " → " + esc(e.to_state) : "")
+            + (e.object_id && e.object_id !== repoId
+                ? ' <span class="muted">' + esc(e.object_id) + "</span>" : "");
+          const detail = e.result
+            ? '<div class="muted">' + esc(String(e.result).slice(0, 160)) + "</div>"
+            : "";
+          const ts = e.ts
+            ? '<div class="muted">' + esc(String(e.ts)) + "</div>"
+            : "";
+          return head + detail + ts + "</li>";
+        }).join("") + "</ul>"
+      : '<p class="muted">（暂无审计事件）</p>')
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="faudit-close">关闭</button></div>');
+  dlg.querySelector("#faudit-close").addEventListener("click", () => dlg.close());
 }
 
 /* ---------- #68 仓库接入与工厂跟进开关 ---------- */
