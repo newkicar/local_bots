@@ -17,6 +17,7 @@ from app.adapters.base import EngineAdapter, EngineError, RunHooks, RunSuspended
 from app.task_manager import (
     TASK_TERMINAL_STATES,
     InvalidTransition,
+    ResultApplier,
     TaskManager,
     _now,
 )
@@ -37,6 +38,7 @@ class Dispatcher:
         policy: PolicyFn | None = None,
     ) -> None:
         self._tm = tm
+        self._applier = ResultApplier(tm)
         self._engines = dict(engines)
         self._max = max(1, int(max_concurrent))
         self._policy = policy
@@ -145,7 +147,7 @@ class Dispatcher:
         except asyncio.CancelledError:
             await self._on_cancel(run, task)
 
-    async def _do_execute(  # noqa: C901  #83 正改 dispatcher，拆分归该单
+    async def _do_execute(  # noqa: C901  #83 收拢三件套后仍 13>10（引擎多路异常处置聚合）；拆分归后续单
         self, run: dict[str, Any], task: dict[str, Any], resume_note: str | None
     ) -> None:
         engine = self._engines.get(task["engine"])
@@ -191,60 +193,39 @@ class Dispatcher:
             return
         await self._finish(run, task, result)
 
-    # ---------- 终局处理 ----------
+    # ---------- 终局处理（#83：三件套处置收拢至 ResultApplier，本处只余编排） ----------
     async def _finish(
         self, run: dict[str, Any], task: dict[str, Any], result: str
     ) -> None:
-        await self._tm.transition_run(
-            run["run_id"], "completed", result=result, finished_at=_now()
-        )
-        if await self._tm.transition_task(task["task_id"], "completed", result=result):
-            await self._tm.add_notification(
-                task["task_id"],
-                "task_completed",
-                {"run_id": run["run_id"], "result": result},
-            )
+        await self._applier.apply_completed(run["run_id"], task["task_id"], result)
 
     async def _fail(
         self, run: dict[str, Any], task: dict[str, Any], error: str
     ) -> None:
         logger.warning("run %s failed: %s", run["run_id"], error)
-        if await self._tm.transition_run(run["run_id"], "failed", error=error, finished_at=_now()) \
-                and await self._tm.transition_task(task["task_id"], "failed", error=error):
-            await self._tm.add_notification(
-                task["task_id"], "task_failed", {"run_id": run["run_id"], "error": error}
-            )
+        await self._applier.apply_failed(run["run_id"], task["task_id"], error)
 
     async def _suspend(
         self, run: dict[str, Any], task: dict[str, Any], s: RunSuspended
     ) -> None:
-        await self._tm.suspend_run(
+        await self._applier.apply_suspended(
             run["run_id"],
+            task["task_id"],
             wait_reason=s.wait_reason,
             pending_op=s.pending_op,
             approved_paths=s.approved_paths,
         )
-        await self._tm.transition_task(task["task_id"], "waiting-approval")
-        await self._tm.add_notification(
-            task["task_id"],
-            "approval_requested",
-            {
-                "run_id": run["run_id"],
-                "wait_reason": s.wait_reason,
-                "pending_op": s.pending_op,
-                "approved_paths": s.approved_paths,
-            },
-        )
 
     async def _on_cancel(self, run: dict[str, Any], task: dict[str, Any]) -> None:
-        user_cancel = run["run_id"] in self._cancel_flags
-        if user_cancel:
+        if run["run_id"] in self._cancel_flags:
             self._cancel_flags.discard(run["run_id"])
-            target, detail = "cancelled", "cancelled by user"
+            await self._applier.apply_cancelled(
+                run["run_id"], task["task_id"], error="cancelled by user"
+            )
         else:
-            target, detail = "interrupted", "service stopped"
-        await self._tm.transition_run(run["run_id"], target, error=detail, finished_at=_now())
-        await self._tm.transition_task(task["task_id"], target)
+            await self._applier.apply_interrupted(
+                run["run_id"], task["task_id"], error="service stopped"
+            )
 
     # ---------- 用户 API（被 main.py 路由调用） ----------
     async def cancel_task(self, task_id: str) -> list[dict[str, Any]]:
@@ -264,8 +245,10 @@ class Dispatcher:
                     with suppress(Exception, asyncio.CancelledError):
                         await drive
             elif run["state"] in ("queued", "waiting-approval"):
-                await self._tm.transition_run(
-                    rid, "cancelled", error="cancelled by user", finished_at=_now()
+                # #83：未执行 Run 的取消终局同走应用器（task 迁移随之落地；
+                # 末尾 transition_task 仅作全 interrupted 等边角的安全网）
+                await self._applier.apply_cancelled(
+                    rid, task_id, error="cancelled by user"
                 )
         with suppress(InvalidTransition):
             await self._tm.transition_task(task_id, "cancelled")

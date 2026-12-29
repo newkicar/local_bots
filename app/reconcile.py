@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from app.task_manager import TaskManager, _now
+from app.task_manager import ResultApplier, TaskManager
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,7 @@ async def reconcile_on_startup(
     tm: TaskManager, engines: dict[str, Any], dispatcher: Any
 ) -> list[dict[str, Any]]:
     """lifespan 启动时调用（tm.open() 后、dispatcher.start() 前）。返回处理报告。"""
+    applier = ResultApplier(tm)
     report: list[dict[str, Any]] = []
     for task in await tm.incomplete_tasks():
         if task["status"] in ("queued", "waiting-approval"):
@@ -39,10 +40,8 @@ async def reconcile_on_startup(
             verdict = await engine.reconcile_running(task, run, thread)
         rid, tid = run["run_id"], task["task_id"]
         if verdict.get("result") is not None:
-            # 已知结果（完成但未汇报）：直接落 completed，不重跑
-            await tm.transition_run(rid, "completed", result=verdict["result"], finished_at=_now())
-            if await tm.transition_task(tid, "completed", result=verdict["result"]):
-                await tm.add_notification(tid, "task_completed", {"run_id": rid, "result": verdict["result"]})
+            # 已知结果（完成但未汇报）：直接落 completed，不重跑（#83：三件套归应用器）
+            await applier.apply_completed(rid, tid, verdict["result"])
             action = "completed"
         elif verdict.get("safe"):
             await dispatcher.redrive(
@@ -54,13 +53,10 @@ async def reconcile_on_startup(
             ws = task.get("workspace") or ""
             pending_op = {"kind": "restart_check", "path": ws or None,
                          "detail": verdict.get("detail") or "无法确认副作用"}
-            await tm.suspend_run(rid, wait_reason="restart_reconciliation",
-                                 pending_op=pending_op, approved_paths=[])
-            if await tm.transition_task(tid, "waiting-approval"):
-                await tm.add_notification(tid, "approval_requested", {
-                    "run_id": rid, "wait_reason": "restart_reconciliation",
-                    "pending_op": pending_op, "approved_paths": [],
-                })
+            await applier.apply_suspended(
+                rid, tid, wait_reason="restart_reconciliation",
+                pending_op=pending_op, approved_paths=[],
+            )
             action = "waiting-verification"
         logger.info("重启核对 task=%s run=%s → %s", tid, rid, action)
         report.append({"task_id": tid, "run_id": rid, "action": action,

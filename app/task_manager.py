@@ -11,6 +11,10 @@ Task: queued -> running -> completed -> reported
 waiting-approval 进入来源：命中 Blacklist、重启核对无法确认副作用。
 
 终态任务可经 followup（新 Run）重新进入 queued；旧 Run 行永久保留。
+
+结果应用器（ResultApplier，#83）：「Run 到达终态/挂起」处置的单一 owner——
+run 迁移 + task 迁移 + 带台账通知三件套收拢为一个类（原手搓在 dispatcher/
+reconcile/approval 五处）；状态机守卫仍在 TaskManager，应用器只编排不绕守卫。
 """
 from __future__ import annotations
 
@@ -509,3 +513,119 @@ class TaskManager:
         ) as cur:
             rows = await cur.fetchall()
         return {r[0] for r in rows}
+
+
+class ResultApplier:
+    """结果应用器（#83）：「Run 到达终态/挂起」处置的单一 owner。
+
+    收拢原手搓在五处的 run 迁移 + task 迁移 + 带台账通知三件套
+    （dispatcher `_finish`/`_fail`/`_suspend`/`_on_cancel`、reconcile 两分支、
+    approval 拒绝路径）；状态机守卫仍在 TaskManager（本类只编排，不绕守卫）。
+
+    统一语义（表驱动测试见 tests/test_result_applier.py）：
+    - run 迁移先行；task 迁移与通知仅在 run 迁移落地时发生（防并发决策下
+      run 未动而 task 被误迁/通知重发）；
+    - `apply_rejected` 例外：run 迁移失败上抛 InvalidTransition（审批流映 409），
+      返回值表示 task 迁移是否落地；
+    - 挂起处置复用 `TaskManager.suspend_run`（无条件写；pending_op 信封结构
+      压平归 #84，本类不触碰）。
+    """
+
+    def __init__(self, tm: TaskManager, *, clock: Callable[[], str] | None = None) -> None:
+        self._tm = tm
+        self._clock = clock or _now
+
+    async def apply_completed(self, run_id: str, task_id: str, result: str) -> bool:
+        """Run/Task → completed + task_completed 通知；返回 task 迁移是否落地。"""
+        if not await self._tm.transition_run(
+            run_id, "completed", result=result, finished_at=self._clock()
+        ):
+            return False
+        if not await self._tm.transition_task(task_id, "completed", result=result):
+            return False
+        await self._tm.add_notification(
+            task_id, "task_completed", {"run_id": run_id, "result": result}
+        )
+        return True
+
+    async def apply_failed(self, run_id: str, task_id: str, error: str) -> bool:
+        """Run/Task → failed + task_failed 通知；返回 task 迁移是否落地。"""
+        if not await self._tm.transition_run(
+            run_id, "failed", error=error, finished_at=self._clock()
+        ):
+            return False
+        if not await self._tm.transition_task(task_id, "failed", error=error):
+            return False
+        await self._tm.add_notification(
+            task_id, "task_failed", {"run_id": run_id, "error": error}
+        )
+        return True
+
+    async def apply_rejected(self, run_id: str, task_id: str, *, reason: str,
+                             wait_reason: str | None = None,
+                             side_effects: list[dict[str, Any]] | None = None) -> bool:
+        """Run/Task → rejected + task_rejected 通知（payload 带 Side-Effect Ledger）。
+
+        run 迁移失败（并发批准/取消已胜出）上抛 InvalidTransition，由审批流
+        映射 409 / 清扫循环跳过；返回 task 迁移是否落地（通知随之）。
+        """
+        if not await self._tm.transition_run(
+            run_id, "rejected", error=f"已拒绝：{reason}", finished_at=self._clock()
+        ):
+            raise InvalidTransition(f"Run {run_id} 已不处于 waiting-approval（并发决策胜出）")
+        if not await self._tm.transition_task(task_id, "rejected", reject_reason=reason):
+            return False
+        await self._tm.add_notification(task_id, "task_rejected", {
+            "run_id": run_id,
+            "reject_reason": reason,
+            "wait_reason": wait_reason,
+            "side_effects": side_effects or [],
+        })
+        return True
+
+    async def apply_cancelled(self, run_id: str, task_id: str, *, error: str) -> bool:
+        """Run/Task → cancelled（用户取消）；无通知（task_cancelled 台账通知
+        属 Dispatcher.cancel_task 的用户 API 编排，不在本类）。"""
+        return await self._apply_stop(run_id, task_id, "cancelled", error)
+
+    async def apply_interrupted(self, run_id: str, task_id: str, *, error: str) -> bool:
+        """Run/Task → interrupted（服务关停）；无通知。"""
+        return await self._apply_stop(run_id, task_id, "interrupted", error)
+
+    async def _apply_stop(self, run_id: str, task_id: str, target: str, error: str) -> bool:
+        if not await self._tm.transition_run(
+            run_id, target, error=error, finished_at=self._clock()
+        ):
+            return False
+        return await self._tm.transition_task(task_id, target)
+
+    async def apply_suspended(self, run_id: str, task_id: str, *, wait_reason: str,
+                              pending_op: dict[str, Any] | None,
+                              approved_paths: list[str]) -> bool:
+        """Run 挂起（waiting-approval）+ task → waiting-approval + approval_requested 通知。
+
+        suspend_run 无条件写（信封结构归 #84）；通知仅在 task 迁移落地时发出
+        （reconcile 既有语义，防 task 已 waiting-approval 时通知重发）。
+        """
+        await self._tm.suspend_run(
+            run_id, wait_reason=wait_reason,
+            pending_op=pending_op, approved_paths=approved_paths,
+        )
+        if not await self._tm.transition_task(task_id, "waiting-approval"):
+            return False
+        await self._tm.add_notification(task_id, "approval_requested", {
+            "run_id": run_id,
+            "wait_reason": wait_reason,
+            "pending_op": pending_op,
+            "approved_paths": approved_paths,
+        })
+        return True
+
+    async def fallback_report(self, task_id: str) -> bool:
+        """显式兜底路径：completed → reported。
+
+        主路径是 followup.handle_task_event 的确定性闭环（#83 不改）；本方法
+        是 followup 推送失败（任务卡 completed）时的兜底，由 GET /api/tasks/{id}
+        路由调用——写处置归本类，GET 路由不手搓状态迁移。
+        """
+        return await self._tm.transition_task(task_id, "reported")
