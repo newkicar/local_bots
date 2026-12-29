@@ -44,7 +44,6 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters._runtime import (
-    SpawnFn,
     _kill_tree,
     _PopenBridge,
     drain_stdin,
@@ -52,10 +51,26 @@ from app.adapters._runtime import (
     read_stderr,
     write_stdin_sync,
 )
-from app.adapters.base import EngineAdapter, EngineError, RunHooks
+from app.adapters.base import (
+    EngineAdapter,
+    EngineError,
+    RunHooks,
+    SpawnFn,
+    _check_profile,
+    with_resume_note,
+    writes_authorized,
+)
 from app.adapters.codex_mcp import McpTiering, filter_mcp_startup_lines
 
 logger = logging.getLogger(__name__)
+
+# 票 10 政策文案（#80 政策单点：条件与 EngineError 类型在 base._check_profile；
+# 文案是引擎契约的一部分，保持原样——四引擎措辞差异见 base 模块注释）
+_PROFILE_REJECTION = (
+    "codex 非默认 profile {pid!r} 为 delegated_only"
+    "（能力面 direct_profile_invocation=default_only）：只能会话内委派调用，"
+    "CLI 不可顶层启动；显式拒绝，不发明调用旗标"
+)
 
 
 # T18：Windows 非提权沙箱 split-writable-roots 判定对 -C 路径的盘上大小写敏感：
@@ -186,6 +201,10 @@ class CodexAdapter(EngineAdapter):
     """codex exec 子进程（--json 事件流；resume 复用 session；stdin 注入 prompt）。"""
 
     name = "codex"
+    # 重启核对判词（safe=False 语义单点 base，#80）：子进程无法跨服务存活
+    reconcile_unsafe_detail = (
+        "codex exec 子进程无法跨服务重启存活，最终状态未知；需人工核实（不盲目重试）"
+    )
 
     def __init__(self, cli: str = "codex", *, spawn: SpawnFn | None = None,
                  mcp_tiering: McpTiering | None = None,
@@ -220,21 +239,6 @@ class CodexAdapter(EngineAdapter):
             "non_default_profile_policy": "explicit_failure",
         }
 
-    @staticmethod
-    def _check_profile(task: dict[str, Any]) -> None:
-        """票 10：显式请求非默认 profile → delegated_only，不可顶层启动。
-
-        不发明 --agent 旗标、不读 ~/.codex/config.toml；显式 EngineError，
-        绝不静默回退 default。旧路径（None / "default"）行为不变。
-        """
-        pid = task.get("engine_profile_id")
-        if pid and pid != "default":
-            raise EngineError(
-                f"codex 非默认 profile {pid!r} 为 delegated_only"
-                "（能力面 direct_profile_invocation=default_only）：只能会话内委派调用，"
-                "CLI 不可顶层启动；显式拒绝，不发明调用旗标"
-            )
-
     # ---------- EngineAdapter ----------
     async def ensure_thread(self, task: dict[str, Any], run: dict[str, Any],
                             hooks: RunHooks) -> str | None:
@@ -247,7 +251,7 @@ class CodexAdapter(EngineAdapter):
 
     async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,
                       hooks: RunHooks, *, resume_note: str | None = None) -> str:
-        self._check_profile(task)
+        _check_profile(task, rejection=_PROFILE_REJECTION)
         ws, cmd = self._prepare_exec(task, thread, run)
         # #17 STAGE-1：线程存储按任务隔离——新任务与同任务 resume 落在同一 CODEX_HOME，
         # resume 由此读回已持久化线程；配置面物化在本方法 spawn 前同步段
@@ -255,9 +259,7 @@ class CodexAdapter(EngineAdapter):
         home = self._thread_home(task)
         self._prepare_thread_home(home)
         env = {**os.environ, "CODEX_HOME": str(home)}
-        prompt = task.get("instruction") or ""
-        if resume_note:
-            prompt = f"{prompt}\n[恢复备注] {resume_note}" if prompt else f"[恢复备注] {resume_note}"
+        prompt = with_resume_note(task.get("instruction") or "", resume_note)
         proc = None
         observer = None
         stderr_task: asyncio.Task | None = None
@@ -292,14 +294,6 @@ class CodexAdapter(EngineAdapter):
             _kill_tree(proc, injected=self._spawn is not None)
             self._discard_stderr_task(stderr_task)  # #20：收尾未完成的 stderr 观测任务
             raise
-
-    async def reconcile_running(self, task: dict[str, Any], run: dict[str, Any],
-                                thread: str | None) -> dict[str, Any]:
-        return {
-            "safe": False,
-            "result": None,
-            "detail": "codex exec 子进程无法跨服务重启存活，最终状态未知；需人工核实（不盲目重试）",
-        }
 
     # ---------- 内部 ----------
     def _thread_home(self, task: dict[str, Any]) -> Path:
@@ -381,13 +375,9 @@ class CodexAdapter(EngineAdapter):
 
     @staticmethod
     def _sandbox(task: dict[str, Any], run: dict[str, Any]) -> str:
-        if task.get("writes_authorized"):
-            return "workspace-write"
-        # #84：扁平列真值门——已批准且有待恢复操作/已批准路径任一即放开写
-        #（信封形态下信封 dict 恒真；压平后保持「有任一字段即真」语义）
-        if run.get("decision") == "approved" and (run.get("pending_op") or run.get("approved_paths")):
-            return "workspace-write"
-        return "read-only"
+        # 写授权规则单点 base.writes_authorized（#80，含 #84 扁平列真值门）；
+        # 命令映射留本 adapter
+        return "workspace-write" if writes_authorized(task, run) else "read-only"
 
     async def _start(self, cmd: list[str], ws: str,
                      env: dict[str, str] | None = None) -> Any:

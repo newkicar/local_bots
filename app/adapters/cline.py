@@ -58,15 +58,30 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters._runtime import (
-    SpawnFn,
     _kill_tree,
     _PopenBridge,
     pump_lines,
     read_stderr,
 )
-from app.adapters.base import EngineAdapter, EngineError, RunHooks
+from app.adapters.base import (
+    EngineAdapter,
+    EngineError,
+    RunHooks,
+    SpawnFn,
+    _check_profile,
+    with_resume_note,
+    writes_authorized,
+)
 
 logger = logging.getLogger(__name__)
+
+# 政策文案（#80 政策单点：条件与 EngineError 类型在 base._check_profile；
+# 文案是引擎契约的一部分，保持原样）
+_PROFILE_REJECTION = (
+    "cline 非默认 profile {pid!r} 不可执行（能力面 "
+    "direct_profile_invocation=False）：CLI 无名命 profile 启动面；"
+    "显式拒绝，不发明调用旗标"
+)
 
 # 副作用台账不记的工具：submit_and_exit 是 cline 完成信号（其 summary 即
 # run_result.text 最终回复），再记一遍纯噪声。
@@ -146,6 +161,10 @@ class ClineAdapter(EngineAdapter):
     """cline headless 子进程（--json 事件流；每 Run 新会话；stdin DEVNULL）。"""
 
     name = "cline"
+    # 重启核对判词（safe=False 语义单点 base，#80）：headless 子进程无法跨服务存活
+    reconcile_unsafe_detail = (
+        "cline headless 子进程无法跨服务重启存活，最终状态未知；需人工核实（不盲目重试）"
+    )
 
     def __init__(self, cli: str = "cline", *, spawn: SpawnFn | None = None,
                  which: Callable[[str], str | None] | None = None,
@@ -162,17 +181,6 @@ class ClineAdapter(EngineAdapter):
         显式非默认 profile 请求 → _check_profile 显式 EngineError，绝不静默回退。"""
         return {"agent_discovery": False, "direct_profile_invocation": False}
 
-    @staticmethod
-    def _check_profile(task: dict[str, Any]) -> None:
-        """显式请求非默认 profile → 显式 EngineError（不发明调用旗标）。"""
-        pid = task.get("engine_profile_id")
-        if pid and pid != "default":
-            raise EngineError(
-                f"cline 非默认 profile {pid!r} 不可执行（能力面 "
-                "direct_profile_invocation=False）：CLI 无名命 profile 启动面；"
-                "显式拒绝，不发明调用旗标"
-            )
-
     # ---------- EngineAdapter ----------
     async def ensure_thread(self, task: dict[str, Any], run: dict[str, Any],
                             hooks: RunHooks) -> str | None:
@@ -182,7 +190,7 @@ class ClineAdapter(EngineAdapter):
 
     async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,
                       hooks: RunHooks, *, resume_note: str | None = None) -> str:
-        self._check_profile(task)
+        _check_profile(task, rejection=_PROFILE_REJECTION)
         ws = task.get("workspace")
         if not ws or not os.path.isdir(ws):
             raise EngineError(f"workspace 缺席或不是目录：{ws!r}")
@@ -206,26 +214,15 @@ class ClineAdapter(EngineAdapter):
             _kill_tree(proc, injected=self._spawn is not None)
             raise
 
-    async def reconcile_running(self, task: dict[str, Any], run: dict[str, Any],
-                                thread: str | None) -> dict[str, Any]:
-        return {
-            "safe": False,
-            "result": None,
-            "detail": "cline headless 子进程无法跨服务重启存活，最终状态未知；"
-                      "需人工核实（不盲目重试）",
-        }
-
     # ---------- 内部 ----------
     @staticmethod
     def _build_prompt(task: dict[str, Any], resume_note: str | None) -> str:
         """instruction + resume_note 合并 → CLI prompt 校验（非空 + 含空白）。
 
         headless 无法续会话（见模块 docstring）：resume_note 注入新会话 prompt，
-        不做静默续会话。
+        不做静默续会话。组装单点 base.with_resume_note（#80），本函数只做 CLI 校验。
         """
-        prompt = task.get("instruction") or ""
-        if resume_note:
-            prompt = f"{prompt}\n[恢复备注] {resume_note}" if prompt else f"[恢复备注] {resume_note}"
+        prompt = with_resume_note(task.get("instruction") or "", resume_note)
         if not prompt.strip():
             raise EngineError("cline 需要非空 prompt：task instruction 与 resume_note 均为空")
         if not _WHITESPACE_RE.search(prompt):
@@ -243,13 +240,9 @@ class ClineAdapter(EngineAdapter):
     @staticmethod
     def _auto_approve(task: dict[str, Any], run: dict[str, Any]) -> str:
         """安全基线同 codex _sandbox 语义：缺省 false（保守，工具不自动批准）；
-        writes_authorized 或已批准挂起操作 → true（放开工具自动批准）。"""
-        if task.get("writes_authorized"):
-            return "true"
-        # #84：同 codex _sandbox 扁平真值门（有任一字段即真）
-        if run.get("decision") == "approved" and (run.get("pending_op") or run.get("approved_paths")):
-            return "true"
-        return "false"
+        写授权规则单点 base.writes_authorized（#80，含 #84 扁平列真值门），
+        命令映射留本 adapter。"""
+        return "true" if writes_authorized(task, run) else "false"
 
     def _resolve_launch(self) -> tuple[list[str], bool]:
         """解析真实启动前缀：(argv 前缀, 是否 cmd /c shim 模式)。

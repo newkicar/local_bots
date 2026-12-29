@@ -1,6 +1,6 @@
 """三个 CLI 适配器共享的子进程测试替身（#79 归一）。
 
-鸭子类型对齐 app/adapters/_runtime.py 的 SpawnFn 异步 proc 面：
+鸭子类型对齐 app/adapters/base.py 的 SpawnFn 异步 proc 面（#80 定义迁 base）：
 stdout.read(n) 分块读（自组行缓冲，行长限制免疫）/ stderr.read(n) /
 stdin.write()+drain()+close() / wait() / kill() / pid / returncode。
 真实 Popen 桥（_PopenBridge）测试不走；spawner 由各测试注入本模块替身。

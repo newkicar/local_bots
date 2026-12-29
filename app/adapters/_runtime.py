@@ -15,7 +15,7 @@ adapters 包私有，不开新公共接缝——base.py 是既有接缝；政策
   readline() 会抛 "Separator is not found, and chunk exceed the limit"。
   JSON 事件方言解析留在各 adapter 的回调里（硬边界，见 #79）。
 - `read_stderr`/`write_stdin_sync`/`drain_stdin`：proc 面收尾与 stdin 注入 helper。
-- `SpawnFn`：鸭子类型 spawn 别名（②#80 再收进 base.py）。
+- `SpawnFn`：鸭子类型 spawn 别名（定义已迁 base.py，#80；本模块不再持有）。
 
 引擎命令构造与事件方言解析**不在**本模块——留在各 adapter。
 """
@@ -27,11 +27,6 @@ import subprocess
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
-
-# 鸭子类型 spawn：spawn(cmd: list[str], cwd: str, env: dict[str, str] | None) -> async proc
-# （proc：stdout.read(n) 分块读（自组行缓冲，行长限制免疫） / stderr.read() /
-#  stdin.write()+drain()+close() / wait() / kill() / pid）
-SpawnFn = Callable[[list[str], str, dict[str, str] | None], Awaitable[Any]]
 
 
 class _PopenPipe:
