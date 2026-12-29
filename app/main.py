@@ -92,6 +92,7 @@ from app.secretary import Secretary
 from app.settings import Settings, get_settings
 from app.submission import SubmissionService, TaskSubmissionError
 from app.task_manager import InvalidTransition, TaskManager
+from app.vocabulary import vocabulary_manifest
 
 logger = logging.getLogger(__name__)
 
@@ -925,6 +926,11 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
             "queued": await tm.queued_count(),
             "active": len(await tm.active_task_ids()),
         }
+
+    @app.get("/api/vocabulary", dependencies=[auth])
+    async def get_vocabulary() -> dict[str, Any]:
+        """#92：状态词表清单（只读）——后端拥有分类表的唯一发布点，JS 只渲染。"""
+        return vocabulary_manifest()
 
     # #51：CLI 版本 best-effort 读取缓存（单启动周期；None 结果同缓存，不反复重试）
     _cli_version_cache: dict[str, str | None] = {}
