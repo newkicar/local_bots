@@ -72,7 +72,7 @@ async def test_fu01_completed_report_closes_to_reported():
 
 async def test_fu02_failed_report_keeps_failed():
     """failed → report 含错误原因；状态停在 failed（不迁 reported）。"""
-    tm, conv, fake = _make("fu02")
+    tm, conv, _fake = _make("fu02")
     await tm.open()
     await conv.open()
     try:
@@ -92,7 +92,7 @@ async def test_fu02_failed_report_keeps_failed():
 
 async def test_fu03_rejected_report_with_reason():
     """rejected → report 含拒绝原因；状态停在 rejected。"""
-    tm, conv, fake = _make("fu03")
+    tm, conv, _fake = _make("fu03")
     await tm.open()
     await conv.open()
     try:
@@ -112,7 +112,7 @@ async def test_fu03_rejected_report_with_reason():
 
 async def test_fu04_cancelled_report_notes_ledger():
     """cancelled → report 注明 Side-Effect Ledger 只追加不回滚；状态停在 cancelled。"""
-    tm, conv, fake = _make("fu04")
+    tm, conv, _fake = _make("fu04")
     await tm.open()
     await conv.open()
     try:
@@ -174,7 +174,7 @@ async def test_fu06_two_conversations_each_one_report():
 
 async def test_fu07_find_conversations_for_task_ordering():
     """未 link → []；先后 link 按 rowid 序返回（不反查、不排序错乱）。"""
-    tm, conv, fake = _make("fu07")
+    tm, conv, _fake = _make("fu07")
     await tm.open()
     await conv.open()
     try:

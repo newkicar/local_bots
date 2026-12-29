@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -36,6 +37,8 @@ from app.memory import MemoryStore
 from app.settings import Settings
 from app.submission import SubmissionService, TaskSubmissionError
 from app.task_manager import InvalidTransition, TaskManager
+
+logger = logging.getLogger(__name__)
 
 #: 发现类操作默认上限（构造函数 caps 可覆盖，测试用极小值）；超时/截断都返回 JSON，绝不失控。
 DEFAULT_CAPS: dict[str, Any] = {
@@ -80,7 +83,7 @@ def _jerr(msg: str) -> str:
 def _safe_json(content: Any) -> Any:
     try:
         return json.loads(content)
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 
@@ -293,7 +296,8 @@ class Secretary:
             )
             text = _text_of(getattr(result, "content", None))
             return text or None
-        except Exception:
+        except Exception as exc:
+            logger.warning("对话摘要生成失败", exc_info=exc)
             return None
 
     # ---------- 任务工具内核 ----------
@@ -416,7 +420,7 @@ class Secretary:
             out["note"] = f"截断：仅显示前 {cap} 个文件"
         return json.dumps(out, ensure_ascii=False)
 
-    def _grep_files_core(self, pattern: str, root: str) -> str:
+    def _grep_files_core(self, pattern: str, root: str) -> str:  # noqa: C901  多形态入参校验+遍历防护分支，拆分归本模块重构单
         time.sleep(self._caps.get("delay_s") or 0.0)
         target, err = self._authorized_path(root)
         if err:
@@ -496,7 +500,7 @@ class Secretary:
 
     # ---------- 工具工厂（接 DeepAgents 主代理） ----------
 
-    def _build_tools(self) -> list:
+    def _build_tools(self) -> list:  # noqa: C901  工具工厂聚合体（十件+可选追加），拆分归各重构单
         """十件工具：任务六件 + 只读发现四件；按接线可选追加 save_memory /
         factory_intake / factory_issue_status；全部返回 JSON 字符串，
         永不向 LLM 抛异常。"""
@@ -632,7 +636,7 @@ class Secretary:
                          "note": "相同内容已存在" if out["deduped"] else ("已保存" if out["ok"] else "内容为空，未保存")},
                         ensure_ascii=False,
                     )
-                except Exception as exc:  # 工具永不向 LLM 抛异常
+                except Exception as exc:  # noqa: BLE001  工具永不向 LLM 抛异常
                     return _jerr(f"记忆保存失败: {exc}")
 
             tools.append(save_memory)
@@ -646,7 +650,7 @@ class Secretary:
                         repo_id, description,
                         conversation_id=_intake_conversation.get())
                     return json.dumps(out, ensure_ascii=False)
-                except Exception as exc:  # 工具永不向 LLM 抛异常
+                except Exception as exc:  # noqa: BLE001  工具永不向 LLM 抛异常
                     return _jerr(f"工厂任务提交失败: {exc}")
 
             tools.append(factory_intake)

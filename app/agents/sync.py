@@ -99,7 +99,7 @@ class AgentSyncOrchestrator:
         )
         self._clock = clock or (lambda: datetime.now(UTC).isoformat())
 
-    async def run_sync(self, scope: str) -> dict[str, Any]:
+    async def run_sync(self, scope: str) -> dict[str, Any]:  # noqa: C901  #91 正重写 run_sync，拆分归该单
         """对 scope（user/project）执行一趟 sync 并写一条 sync_runs 记录。"""
         if scope not in VALID_SYNC_SCOPES:
             raise ValueError(f"scope must be one of {VALID_SYNC_SCOPES}, got {scope!r}")

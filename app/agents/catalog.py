@@ -135,7 +135,7 @@ class InvalidAgentTransition(Exception):
 
 
 def _row_to_dict(row) -> dict[str, Any]:
-    d = {c: row[c] for c in row.keys()}
+    d = dict(row)
     for k in ("capabilities", "metadata"):
         if isinstance(d.get(k), str):
             try:

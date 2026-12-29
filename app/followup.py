@@ -40,7 +40,7 @@ def _excerpt(text: Any, limit: int) -> str:
     return flat[:limit] + "…" if len(flat) > limit else flat
 
 
-async def handle_task_event(event: dict[str, Any], tm: Any, conv_store: Any, hub: Any) -> None:
+async def handle_task_event(event: dict[str, Any], tm: Any, conv_store: Any, hub: Any) -> None:  # noqa: C901  事件类型×状态分支聚合，拆分归本模块重构单
     """task_state 事件 → 向链接对话推跟进报告；completed → reported 闭环。
 
     tm/conv_store/hub 鸭子类型（不 import TaskManager/ConversationStore 运行时，

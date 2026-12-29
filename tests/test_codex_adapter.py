@@ -238,7 +238,7 @@ def test_codex_cancel_kills_subprocess():
         r = c.post("/api/tasks", json={"instruction": "很慢的任务", "engine": "codex"},
                    headers=_headers())
         tid = r.json()["task_id"]
-        cur = _wait_status(c, tid, "running")
+        _wait_status(c, tid, "running")
         pr = c.post(f"/api/tasks/{tid}/cancel", headers=_headers())
         assert pr.status_code == 200, pr.text
         assert spawn.last_proc.killed is True

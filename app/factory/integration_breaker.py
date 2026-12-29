@@ -48,7 +48,7 @@ class IntegrationBreaker:
 
     # ---------- 对外 API ----------
 
-    async def verify_base_ci(self, issue_id: str) -> dict[str, Any]:
+    async def verify_base_ci(self, issue_id: str) -> dict[str, Any]:  # noqa: C901  判定表分支固有复杂度，拆分归本模块重构单
         """验证最近一次合并提交的 CI；判定表见模块 docstring。"""
         if self._gw is None:
             # 未注入 gateway（如 Web 面板仅用 clear_breaker）时无法验证

@@ -268,7 +268,7 @@ class CodexAdapter(EngineAdapter):
         见 _prepare_thread_home）：dispatcher drain 队列不拉长，不触发取消竞态。"""
         return task.get("engine_thread_id")
 
-    async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,
+    async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,  # noqa: C901  引擎调用+resume 分支管道，#79 正抽该管道，拆分归该单
                       hooks: RunHooks, *, resume_note: str | None = None) -> str:
         self._check_profile(task)
         ws = task.get("workspace")

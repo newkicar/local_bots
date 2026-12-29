@@ -82,7 +82,7 @@ def _wait_http(port: int, timeout: float = 20.0) -> None:
             r = httpx.get(f"http://127.0.0.1:{port}/api/health", headers=_headers(), timeout=2)
             if r.status_code == 200:
                 return
-        except Exception:
+        except (httpx.HTTPError, OSError):
             time.sleep(0.3)
     raise AssertionError(f"uvicorn 未在 {timeout}s 内就绪")
 
@@ -438,9 +438,9 @@ def test_task_detail_expanded_state_survives_auto_refresh():
     os.makedirs(d)
     with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
         f.write(_DOM_STUB_JS + "\n" + src + "\n" + _DOM_DRIVER_JS)
-    proc = subprocess.run([node, os.path.join(d, "driver.js")], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False, capture_output=True, text=True, timeout=30)
     out = (proc.stdout or "").strip()
-    assert proc.returncode == 0, "driver failed rc=%s out=%s err=%s" % (proc.returncode, out, proc.stderr)
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
     rep = json.loads(out)
     assert rep["openBefore"], "precondition not met: detail not open before refresh: " + out
     assert rep["openAfter"], "expanded detail collapsed after auto refresh (full re-render loses state): " + out
@@ -469,9 +469,9 @@ def test_task_detail_toggle_race_survives_rebuild():
     os.makedirs(d)
     with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
         f.write(_DOM_STUB_JS + "\n" + src + "\n" + _RACE_DRIVER_JS)
-    proc = subprocess.run([node, os.path.join(d, "driver.js")], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False, capture_output=True, text=True, timeout=30)
     out = (proc.stdout or "").strip()
-    assert proc.returncode == 0, "driver failed rc=%s out=%s err=%s" % (proc.returncode, out, proc.stderr)
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
     rep = json.loads(out)
     assert rep["raceOk"], "detail did not open on rebuilt DOM node after in-flight toggle + refresh: " + out
 
@@ -503,9 +503,9 @@ def test_tasks_panel_switch_scrolls_to_top():
     os.makedirs(d)
     with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
         f.write(_DOM_STUB_JS + "\n" + src + "\n" + _SWITCH_TOP_DRIVER_JS)
-    proc = subprocess.run([node, os.path.join(d, "driver.js")], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False, capture_output=True, text=True, timeout=30)
     out = (proc.stdout or "").strip()
-    assert proc.returncode == 0, "driver failed rc=%s out=%s err=%s" % (proc.returncode, out, proc.stderr)
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
     rep = json.loads(out)
     assert rep["lastTop"] == 0, "switchPanel(tasks) must scroll wrap to top (like results panel): " + out
     assert rep["writes"] == 0, "renderTasks on panel switch must not write back stale scrollTop: " + out
@@ -537,7 +537,7 @@ def test_chat_reply_follow_and_panel_width():
         panel_m = re.search(r"\.panel\s*\{[^}]*?max-width:\s*(\d+)px", css.text)
         chat_m = re.search(r"#panel-chat\s*\{[^}]*?max-width:\s*(\d+)px", css.text)
         chat_w = int(chat_m.group(1)) if chat_m else (int(panel_m.group(1)) if panel_m else 0)
-        assert chat_w >= 800, "chat panel narrower than standard panel: %s" % chat_w
+        assert chat_w >= 800, f"chat panel narrower than standard panel: {chat_w}"
 
 
 def test_frontend_conversation_sidebar_markers():
@@ -638,9 +638,9 @@ def test_results_jump_to_task_item():
     os.makedirs(d)
     with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
         f.write(_DOM_STUB_JS + "\n" + src + "\n" + _JUMP_DRIVER_JS)
-    proc = subprocess.run([node, os.path.join(d, "driver.js")], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False, capture_output=True, text=True, timeout=30)
     out = (proc.stdout or "").strip()
-    assert proc.returncode == 0, "driver failed rc=%s out=%s err=%s" % (proc.returncode, out, proc.stderr)
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
     rep = json.loads(out)
     assert rep["topAfterTab"] == 0, "tab switch to results must still scroll to top: " + out
     assert rep["noTopOnJump"], "jumpTo mode must not trigger scroll-to-top: " + out
