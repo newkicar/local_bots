@@ -22,7 +22,8 @@ from app.factory.store import ISSUE_TERMINAL_STATES, IllegalTransition
 
 logger = logging.getLogger(__name__)
 
-#: 自主处置审计事件 kind（to_state=动作名：terminate/skip/close/triage/...）
+#: 自主处置审计事件 kind（to_state=动作名：terminate/skip/close/triage/
+#: triage-unavailable（#99：分诊设施不可用，与低置信区分）/...）
 AUTONOMY_AUDIT_KIND = "autonomy_audit"
 
 #: 交付报告事件 kind（result=五要素 JSON）

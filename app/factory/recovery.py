@@ -51,7 +51,7 @@ from app.factory.store import (
     IllegalTransition,
     _now,
 )
-from app.factory.triage import TRIAGE_CONFIDENCE
+from app.factory.triage import TRIAGE_CONFIDENCE, TriageUnavailable
 from app.factory.unblock import UnblockService
 
 logger = logging.getLogger(__name__)
@@ -160,7 +160,8 @@ class RecoveryOrchestrator:
         self._cooldown_s = max(0, int(cooldown_s))
         self._gateway_window_s = max(0, int(gateway_window_s))
         self._reporter = reporter
-        # #71：AI 先判分诊客户端（None = 未接入，AI 先判档按低置信升级人工）
+        # #71：AI 先判分诊客户端（None = 未接入；#99：未接入审计显式标记
+        # triage-unavailable，处置仍升级人工——fail-closed 不变）
         self._triage = triage
         self._lock = asyncio.Lock()
         # gateway 窗口：issue_id -> (入口 event_id, 窗口起点 monotonic 秒)
@@ -188,23 +189,38 @@ class RecoveryOrchestrator:
     async def _triage_verdict(self, row: dict[str, Any], *,
                               entry_kind: str, cause: str,
                               context: str):
-        """AI 先判分诊（共识 4）：返回校验后的结论或 None（= 低置信）。
+        """AI 先判分诊（共识 4）：返回校验后的结论或 None（= 无机器处置）。
 
-        分诊客户端未接入 / 任务失败 / 超时 / 解析失败一律 None——
-        fail-closed 偏向人兜底。结论写自主处置审计（共识 7）。
+        #99 可见性：分诊设施不可用（客户端未接入 / 引擎任务创建失败 /
+        任务非成功终态 / 超时）→ 审计 action=triage-unavailable 显式标记；
+        AI 有产出但解析失败/低置信 → 保持既有 action=triage +
+        verdict=unparsed(low-confidence) 标记——两类事件在审计流水可分辨。
+        处置行为零变化：一律落人兜底（fail-closed，结论写自主处置审计）。
         """
         if self._triage is None:
+            await autonomy.audit(
+                self._store, row["issue_id"], row.get("state"),
+                "triage-unavailable",
+                f"cause={cause};context={context};client-not-connected")
             return None
         proj = await self._store.get_project(row["repo_id"])
         workspace = (proj or {}).get("local_clone_path")
-        verdict = await self._triage.classify(
-            repo_id=row["repo_id"],
-            gh_issue_number=row.get("gh_issue_number"),
-            entry_kind=entry_kind,
-            cause=cause,
-            error_text=row.get("last_root_cause"),
-            workspace=workspace,
-            context=context)
+        try:
+            verdict = await self._triage.classify(
+                repo_id=row["repo_id"],
+                gh_issue_number=row.get("gh_issue_number"),
+                entry_kind=entry_kind,
+                cause=cause,
+                error_text=row.get("last_root_cause"),
+                workspace=workspace,
+                context=context)
+        except TriageUnavailable as exc:
+            await autonomy.audit(
+                self._store, row["issue_id"], row.get("state"),
+                "triage-unavailable",
+                f"cause={cause};context={context};"
+                + redact_secrets(str(exc))[-160:])
+            return None
         detail = ("verdict=unparsed(low-confidence)" if verdict is None else
                   f"category={verdict.root_cause};"
                   f"confidence={verdict.confidence};"

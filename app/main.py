@@ -407,7 +407,18 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
             interval_s=settings.ld_factory_gateway_probe_interval_s)
     # #71：AI 先判分诊客户端（与工厂开发任务同一 TaskManager 运行面；
     # 引擎跟随 LD_FACTORY_ENGINE；注入失败不影响主链——分诊缺失按低置信）
-    triage = EngineTriage(tm, engine=resolve_factory_engine(None))
+    # #99：引擎解析单点化——resolve_factory_engine 同一结果供分诊与启动 warning
+    factory_engine = resolve_factory_engine(None)
+    triage = EngineTriage(tm, engine=factory_engine)
+    # #99：启动可见性——工厂引擎未注册进本进程装配引擎集（resolved_engines 由
+    # 同一 EngineRegistry 实例 assemble 而来，#82 单实例形态，不重复探测）→
+    # ai-first 分诊任务无法在该引擎运行，将降级人兜底；warning 留痕（运行期
+    # 分诊设施失败另经审计显式标记 triage-unavailable，见 factory/triage.py）
+    if factory_engine not in resolved_engines:
+        logger.warning(
+            "#99 工厂引擎 %r 未注册（LD_FACTORY_ENGINE 解析口径，当前装配：%s）"
+            "——ai-first 分诊将降级人兜底",
+            factory_engine, ", ".join(sorted(resolved_engines)) or "无")
     # #37：验证链接入网关（PR 身份/CI 复读）与合并控制器（归还合并锁）
     recovery = RecoveryOrchestrator(
         factory_store, scheduler, unblock=unblock,
