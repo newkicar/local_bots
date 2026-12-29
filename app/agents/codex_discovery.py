@@ -2,7 +2,9 @@
 
 设计基线：docs/agent-organization/02-agent-catalog-design.md（方案 §5）。
 纪律：
-- CODEX_HOME 环境变量优先，默认 ~/.codex；目录缺失 → 空结果（非错误）；
+- CODEX_HOME 环境变量优先，默认 ~/.codex；解析单点 = app.codex_home.
+  resolve_codex_home（#95：发现面与执行面统一 expanduser+绝对路径，本模块
+  不再自行读 env）；目录缺失 → 空结果（非错误）；
 - 仅 tomllib 解析（stdlib，不执行 TOML 内任何东西，TOML 本身无执行语义）；
 - 坏 TOML / 缺必填字段（name/description/developer_instructions）→ 跳过并记录
   error，不阻塞其余文件；
@@ -14,24 +16,19 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import tomllib
 from pathlib import Path
 from typing import Any
 
 from app.agents.catalog import AgentCatalog  # type: ignore
 from app.agents.discovery import DISCOVERY_OK, DISCOVERY_UNSUPPORTED, DiscoveryResult
+from app.codex_home import resolve_codex_home
 
 # 必填键（存在且非空才算合法 agent 定义）；developer_instructions 是行为性内容，
 # 只记录存在性 + 全文 hash，不把原文写进 catalog。
 REQUIRED_KEYS = ("name", "description", "developer_instructions")
 # 内建 profile 名（票 02 种子）：user agent 同名会撞 agent_id 主键 → 跳过
 _BUILTIN_NAMES = ("default", "worker", "explorer")
-
-
-def _default_codex_home() -> Path:
-    env = os.environ.get("CODEX_HOME")
-    return Path(env).expanduser() if env else Path.home() / ".codex"
 
 
 class CodexUserDiscoveryProvider:
@@ -46,7 +43,7 @@ class CodexUserDiscoveryProvider:
         self._codex_home = Path(codex_home) if codex_home else None
 
     def _agents_dir(self) -> Path:
-        home = self._codex_home or _default_codex_home()
+        home = self._codex_home or resolve_codex_home()
         return home / "agents"
 
     async def discover(self, scope: str) -> DiscoveryResult:

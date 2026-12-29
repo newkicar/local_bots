@@ -61,6 +61,7 @@ from app.adapters.base import (
     writes_authorized,
 )
 from app.adapters.codex_mcp import McpTiering, filter_mcp_startup_lines
+from app.codex_home import resolve_codex_home
 
 logger = logging.getLogger(__name__)
 
@@ -309,12 +310,14 @@ class CodexAdapter(EngineAdapter):
     def _prepare_thread_home(self, home: Path) -> None:
         """同步（由 execute spawn 前段调用，无 await 点）：把用户 CODEX_HOME 的配置面物化到任务 home。
 
+        用户级 CODEX_HOME 经 app.codex_home.resolve_codex_home 单点解析（#95：
+        与发现面统一 expanduser + 绝对路径，消灭分裂脑；本行曾是执行面分裂点）。
         复制 config.toml / auth.json / hooks.json 与 skills / agents / rules 目录
         （best-effort：缺源或缺权限只告警不中止）；sessions / thread_history /
         thread-writer-locks 等状态文件永不复制（任务隔离，#17）。
         """
         home.mkdir(parents=True, exist_ok=True)
-        user_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        user_home = resolve_codex_home()
         if not user_home.is_dir() or user_home.resolve() == home.resolve():
             return
         for name in ("config.toml", "auth.json", "hooks.json"):
