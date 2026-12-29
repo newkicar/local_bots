@@ -391,3 +391,13 @@ class GitHubGateway:
         await self.ensure_ready()
         return await self._run_json(["api", f"/repos/{repo}"])  # type: ignore[return-value]
 
+    async def clone_repo(self, repo: str, dest: str) -> None:
+        """#68：克隆仓库到本地数据目录（gh repo clone；凭据仍只走本机 gh keyring）。
+
+        失败抛 GhError（消息脱敏）；调用方须保证失败时不写台账。
+        """
+        await self.ensure_ready()
+        r = await self._runner.run(["repo", "clone", repo, dest], timeout=600.0)
+        logger.debug("gh repo clone ... rc=%d", r.exit_code)  # 只记子命令名
+        if not r.ok:
+            raise self._gh_error(["repo", "clone"], r)
