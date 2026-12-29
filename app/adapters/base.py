@@ -1,14 +1,26 @@
-"""引擎适配器接口（EngineAdapter 抽象 + 执行钩子 + 异常类型）。
+"""引擎适配器接口（EngineAdapter 抽象 + 执行钩子 + 异常类型 + 政策单点）。
 
 纪律（AGENTS.md）：
 - Dispatcher 只依赖本文件的抽象；具体引擎在 codex.py / jarvis.py；
 - jarvis.py 只允许 import Jarvis 公开工厂，codex.py 只起 CLI 子进程；
 - 引擎永不 os.chdir；工作目录一律显式参数（task["workspace"]）。
+
+政策单点（#80）：跨引擎共享的纯函数落本文件（既有接缝）——_check_profile
+（显式非默认 profile → 显式 EngineError）、writes_authorized（写授权规则）、
+with_resume_note（resume 备注组装）与 SpawnFn 类型别名；条件/类型在此单点，
+引擎专属文案与命令拼装留各 adapter（前后对照见 #80 PR 正文）。
 """
 from __future__ import annotations
 
 import abc
+from collections.abc import Awaitable, Callable
 from typing import Any
+
+# 鸭子类型 spawn：spawn(cmd: list[str], cwd: str, env: dict[str, str] | None) -> async proc
+# （proc：stdout.read(n) 分块读（自组行缓冲，行长限制免疫） / stderr.read() /
+#  stdin.write()+drain()+close() / wait() / kill() / pid）
+# 单一定义（#80 自 _runtime.py 迁入）；三 CLI adapter 引本定义，_runtime 不再持有。
+SpawnFn = Callable[[list[str], str, dict[str, str] | None], Awaitable[Any]]
 
 
 class EngineError(Exception):
@@ -29,6 +41,55 @@ class RunSuspended(Exception):
         self.wait_reason = wait_reason
         self.approved_paths = list(approved_paths or [])
         super().__init__(f"run suspended: {wait_reason} {pending_op}")
+
+
+# ---------- 政策单点（#80）：跨引擎共享纯函数 ----------
+# 「条件 / 异常类型」在此单点；引擎专属拒绝文案与命令拼装留各 adapter
+# （四引擎文案差异是刻意的——各引擎契约/能力面不同，见 #80 PR 对照表）。
+
+
+def _check_profile(task: dict[str, Any], *, rejection: str) -> None:
+    """显式请求非默认 profile → 显式 EngineError，绝不静默回退 default（政策单点）。
+
+    条件（engine_profile_id 非空且 != "default"）与异常类型（EngineError）只此一处；
+    rejection 为引擎专属拒绝文案模板，{pid!r} 占位 profile id（repr 后插入，
+    与四 adapter 原 f-string 文案字节级一致）。
+    """
+    pid = task.get("engine_profile_id")
+    if pid and pid != "default":
+        raise EngineError(rejection.format(pid=pid))
+
+
+def writes_authorized(task: dict[str, Any], run: dict[str, Any]) -> bool:
+    """写授权规则单点（#80）：任务显式写授权，或已批准的挂起操作。
+
+    三 CLI adapter 原三份复制（codex._sandbox / cline._auto_approve /
+    opencode._writes_allowed）语义归一：task.writes_authorized 为真，或
+    run.decision == "approved" 且有待恢复操作/已批准路径任一（真值检查）。
+    真值门含 #84（#113）扁平列语义：pending_op or approved_paths「有任一
+    字段即真」（信封压平前信封 dict 恒真，压平后保持同意图；op=None 且
+    paths=[] 的形态更保守=只读，与 #84 票面一致）。
+    引擎命令映射留各自 adapter（codex -s workspace-write /
+    cline --auto-approve true / opencode --auto），规则本体只此一处。
+    """
+    return (
+        bool(task.get("writes_authorized"))
+        or (run.get("decision") == "approved"
+            and bool(run.get("pending_op") or run.get("approved_paths")))
+    )
+
+
+def with_resume_note(instruction: str, resume_note: str | None) -> str:
+    """instruction + resume_note 合并 → CLI prompt（resume 备注组装单一 owner）。
+
+    resume_note 非空时以「[恢复备注]」前缀换行追加；instruction 为空则只带备注
+    （三 CLI adapter 原样复制的组装形态）。引擎专属校验（如 cline 非空/含空白）
+    留在各自 adapter；jarvis 的备注注入形态不同且属 HITL 执行路径（#80 不动）。
+    """
+    if not resume_note:
+        return instruction
+    return (f"{instruction}\n[恢复备注] {resume_note}" if instruction
+            else f"[恢复备注] {resume_note}")
 
 
 class RunHooks:
@@ -69,12 +130,16 @@ class EngineAdapter(abc.ABC):
         """执行本次 Run（首次执行或带 resume_note 的恢复执行），返回结果文本。
         必须尊重 asyncio.CancelledError（取消/关停时终止底层进程）。"""
 
+    # 重启核对默认判词（safe=False 语义单点；引擎以类属性钩子给出更具体诊断，#80）
+    reconcile_unsafe_detail: str = "adapter 未实现 reconcile"
+
     async def reconcile_running(self, task: dict[str, Any], run: dict[str, Any],
                                 thread: str | None) -> dict[str, Any]:
         """重启核对（票 04）：判断被中断的 Run 可否安全恢复。
         返回 {"safe": bool, "result": str|None（已知最终结果）, "detail": str}。
-        默认无法确认 → 不安全（转 waiting-approval 请用户核实，绝不盲目重试）。"""
-        return {"safe": False, "result": None, "detail": "adapter 未实现 reconcile"}
+        默认无法确认 → 不安全（转 waiting-approval 请用户核实，绝不盲目重试）；
+        判词经 reconcile_unsafe_detail 钩子定制（#80：safe=False 语义单点）。"""
+        return {"safe": False, "result": None, "detail": self.reconcile_unsafe_detail}
 
     def capabilities(self) -> dict[str, Any]:
         """引擎能力面（票 09）：子类如实声明自身能力；基类安全默认全为 False。

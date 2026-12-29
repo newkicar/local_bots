@@ -32,9 +32,22 @@ import aiosqlite
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
-from app.adapters.base import EngineAdapter, EngineError, RunHooks, RunSuspended
+from app.adapters.base import (
+    EngineAdapter,
+    EngineError,
+    RunHooks,
+    RunSuspended,
+    _check_profile,
+)
 
 AgentFactory = Callable[[str, AsyncSqliteSaver], Awaitable[Any]]
+
+# 政策文案（#80 政策单点：条件与 EngineError 类型在 base._check_profile；
+# 文案是引擎契约的一部分，保持原样。jarvis 执行路径/HITL 协议不在 #80 范围）
+_PROFILE_REJECTION = (
+    "jarvis 不支持非默认 profile {pid!r}"
+    "（能力面 direct_profile_invocation=False）；显式拒绝执行，不静默回退默认 profile"
+)
 
 
 class JarvisAdapter(EngineAdapter):
@@ -79,19 +92,6 @@ class JarvisAdapter(EngineAdapter):
             "non_default_profile_policy": "explicit_failure",
         }
 
-    @staticmethod
-    def _check_profile(task: dict[str, Any]) -> None:
-        """票 09：显式请求非默认 jarvis profile → 显式 EngineError（绝不静默回退 default）。
-
-        旧路径（engine_profile_id 为 None 或 "default"）不触发，行为字节级不变。
-        """
-        pid = task.get("engine_profile_id")
-        if pid and pid != "default":
-            raise EngineError(
-                f"jarvis 不支持非默认 profile {pid!r}"
-                "（能力面 direct_profile_invocation=False）；显式拒绝执行，不静默回退默认 profile"
-            )
-
     # ---------- EngineAdapter 实现 ----------
     async def ensure_thread(
         self, task: dict[str, Any], run: dict[str, Any], hooks: RunHooks
@@ -109,7 +109,7 @@ class JarvisAdapter(EngineAdapter):
         *,
         resume_note: str | None = None,
     ) -> str:
-        self._check_profile(task)
+        _check_profile(task, rejection=_PROFILE_REJECTION)
         ws = task.get("workspace")
         if not ws or not os.path.isdir(ws):
             raise EngineError(f"jarvis workspace 不可用: {ws}")

@@ -44,7 +44,6 @@ import subprocess
 from typing import Any
 
 from app.adapters._runtime import (
-    SpawnFn,
     _kill_tree,
     _PopenBridge,
     drain_stdin,
@@ -52,7 +51,23 @@ from app.adapters._runtime import (
     read_stderr,
     write_stdin_sync,
 )
-from app.adapters.base import EngineAdapter, EngineError, RunHooks
+from app.adapters.base import (
+    EngineAdapter,
+    EngineError,
+    RunHooks,
+    SpawnFn,
+    _check_profile,
+    with_resume_note,
+    writes_authorized,
+)
+
+# 政策文案（#80 政策单点：条件与 EngineError 类型在 base._check_profile；
+# 文案是引擎契约的一部分，保持原样）
+_PROFILE_REJECTION = (
+    "opencode 不支持非默认 profile {pid!r}"
+    "（能力面 direct_profile_invocation=False）：显式拒绝执行，"
+    "不静默回退 default agent"
+)
 
 
 def _tool_path(tool_input: Any) -> str | None:
@@ -136,6 +151,10 @@ class OpenCodeAdapter(EngineAdapter):
     """opencode run 子进程（--format json 事件流；resume 复用 session；stdin 注入 prompt）。"""
 
     name = "opencode"
+    # 重启核对判词（safe=False 语义单点 base，#80）：run 客户端无法跨服务存活
+    reconcile_unsafe_detail = (
+        "opencode run 子进程无法跨服务重启存活，最终状态未知；需人工核实（不盲目重试）"
+    )
 
     def __init__(self, cli: str = "opencode", *, spawn: SpawnFn | None = None) -> None:
         self._cli = cli
@@ -161,20 +180,6 @@ class OpenCodeAdapter(EngineAdapter):
             "non_default_profile_policy": "explicit_failure",
         }
 
-    @staticmethod
-    def _check_profile(task: dict[str, Any]) -> None:
-        """显式请求非默认 profile → 显式 EngineError（绝不静默回退 default agent）。
-
-        旧路径（engine_profile_id 为 None / "default"）行为不变。
-        """
-        pid = task.get("engine_profile_id")
-        if pid and pid != "default":
-            raise EngineError(
-                f"opencode 不支持非默认 profile {pid!r}"
-                "（能力面 direct_profile_invocation=False）：显式拒绝执行，"
-                "不静默回退 default agent"
-            )
-
     # ---------- EngineAdapter ----------
     async def ensure_thread(self, task: dict[str, Any], run: dict[str, Any],
                             hooks: RunHooks) -> str | None:
@@ -185,7 +190,7 @@ class OpenCodeAdapter(EngineAdapter):
 
     async def execute(self, task: dict[str, Any], run: dict[str, Any], thread: str | None,
                       hooks: RunHooks, *, resume_note: str | None = None) -> str:
-        self._check_profile(task)
+        _check_profile(task, rejection=_PROFILE_REJECTION)
         ws = self._workspace(task)
         cmd = self._build_cmd(thread, task, run)
         prompt = self._prompt(task, resume_note)
@@ -210,15 +215,6 @@ class OpenCodeAdapter(EngineAdapter):
             _kill_tree(proc, injected=self._spawn is not None)
             raise
 
-    async def reconcile_running(self, task: dict[str, Any], run: dict[str, Any],
-                                thread: str | None) -> dict[str, Any]:
-        return {
-            "safe": False,
-            "result": None,
-            "detail": "opencode run 子进程无法跨服务重启存活，最终状态未知；"
-                      "需人工核实（不盲目重试）",
-        }
-
     # ---------- 内部 ----------
     @staticmethod
     def _workspace(task: dict[str, Any]) -> str:
@@ -230,10 +226,8 @@ class OpenCodeAdapter(EngineAdapter):
 
     @staticmethod
     def _prompt(task: dict[str, Any], resume_note: str | None) -> str:
-        prompt = task.get("instruction") or ""
-        if resume_note:
-            prompt = f"{prompt}\n[恢复备注] {resume_note}" if prompt else f"[恢复备注] {resume_note}"
-        return prompt
+        # resume 备注组装单点 base.with_resume_note（#80）
+        return with_resume_note(task.get("instruction") or "", resume_note)
 
     @staticmethod
     def _final_result(collector: _EventCollector, rc: int, err_tail: str) -> str:
@@ -254,22 +248,12 @@ class OpenCodeAdapter(EngineAdapter):
         if thread:
             # resume：续同一会话（--session 既有 id；会话数据由后台服务持久化）
             cmd += ["--session", thread]
-        if self._writes_allowed(task, run):
-            # 写授权：--auto 自动批准未被显式拒绝的权限一次；
-            # 缺省不带 → CLI 对 permission.asked 自动拒绝（保守只读基线）
+        if writes_authorized(task, run):
+            # 写授权（规则单点 base.writes_authorized，#80）：--auto 自动批准
+            # 未被显式拒绝的权限一次；缺省不带 → CLI 对 permission.asked
+            # 自动拒绝（保守只读基线）
             cmd.append("--auto")
         return cmd
-
-    @staticmethod
-    def _writes_allowed(task: dict[str, Any], run: dict[str, Any]) -> bool:
-        """与 codex _sandbox 同语义：任务写授权或已批准的挂起操作 → 放开。
-
-        #84：扁平列真值门——已批准且 pending_op / approved_paths 任一即放开。
-        """
-        if task.get("writes_authorized"):
-            return True
-        return run.get("decision") == "approved" and bool(
-            run.get("pending_op") or run.get("approved_paths"))
 
     async def _start(self, cmd: list[str], ws: str) -> Any:
         if self._spawn is not None:
