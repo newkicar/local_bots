@@ -38,6 +38,8 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
 DISPOSITIONS: frozenset[str] = frozenset({"A", "B", "C"})
 
 #: 任务事件流水中 task_id 的承载形态（与调度器 _TASK_CREATED_RESULT 同构）
+# 旧 result prose 正则（#76 起无使用方：_last_task_id 已切 facts_for）；
+# 死代码待 #77 删除。
 _TASK_ID_RE = re.compile(r"task_id=(T[0-9a-f]{12})")
 
 
@@ -229,14 +231,11 @@ class RepoConfigService:
         return cancelled
 
     async def _last_task_id(self, issue_id: str) -> str | None:
-        """issue 最新任务 id：task_retry 流水优先，task_created 兜底
-        （与调度器 _last_dev_task 同构；只取 id，不依赖调度器私有态）。"""
-        for kind in ("task_retry", "task_created"):
-            for ev in reversed(await self._store.events(kind, issue_id)):
-                match = _TASK_ID_RE.search(ev.get("result") or "")
-                if match:
-                    return match.group(1)
-        return None
+        """issue 最新任务 id（#76：facts_for 类型化 task_id，与调度器
+        _last_dev_task 同源；只取 id，不依赖调度器私有态）。旧 result
+        prose 正则退役 → #77。"""
+        facts = await self._store.facts_for(issue_id)
+        return facts["task_id"]
 
 
 def _rmtree_best_effort(path: Path) -> None:

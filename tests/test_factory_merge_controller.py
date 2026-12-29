@@ -200,18 +200,22 @@ async def _make_mergeable_issue(store, gh_no, pr_number, head_sha=HEAD,
     issue = await store.register_issue(repo, None, gh_no)
     await store.transition_issue(issue["issue_id"], "READY")
     await _advance_to_waiting_ci(store, issue["issue_id"])
+    # #76：类型化列与生产 producer 同形（pr_open→pr_number；
+    # review_passed→pr_number+head_sha）；reader 已切类型化列读取
     await store.append_event(
         "pr_open", issue["issue_id"], "PR_OPEN", "PR_OPEN",
         idem_key="pr-opened:" + issue["issue_id"],
         result=("pr=https://github.com/x/y/pull/" + str(pr_number)
-                + ";number=" + str(pr_number)))
+                + ";number=" + str(pr_number)),
+        pr_number=pr_number)
     if review_head is _NO_REVIEW:
         review_head = head_sha
     if review_head is not None:
         await store.append_event(
             "review_passed", issue["issue_id"], "REVIEWING", "WAITING_CI",
             idem_key="review-passed:" + issue["issue_id"],
-            result="head_sha=" + review_head + ";diff 完整，测试通过")
+            result="head_sha=" + review_head + ";diff 完整，测试通过",
+            pr_number=pr_number, head_sha=review_head)
     return issue["issue_id"]
 
 

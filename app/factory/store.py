@@ -447,6 +447,19 @@ def _bf_review_pr(result: str, _idem: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _bf_review_rid(_result: str, idem: str | None) -> str | None:
+    """review_task_created 幂等键 review-created:{issue_id}:{rid} → rid。
+
+    #76 扩展：评审任务 ID 无独立 prose 正则副本，按幂等键形态切分
+    （与 _backfill_one_merge_row 的 merged:{iid}:{head} 切分同范式）；
+    形态异常 / 无幂等键 → None（fail-soft 跳过）。
+    """
+    parts = (idem or "").split(":")
+    if len(parts) != 3 or parts[0] != "review-created":
+        return None
+    return parts[2] or None
+
+
 def _bf_head_sha(result: str, _idem: str | None) -> str | None:
     m = _BACKFILL_HEAD_SHA_RE.search(result)
     return m.group(1) if m else None
@@ -1775,15 +1788,21 @@ class FactoryStore:
         return facts
 
     async def task_map(self) -> dict[str, str]:
-        """task_id → issue_id 全量映射（task_created / task_retry 类型化列）。
+        """开发 task_id → issue_id 全量映射（task_created / task_retry
+        类型化列）。
 
         取代对 result prose 的正则扫描（阶段② #76 切换目标：
         scheduler._rebuild_issue_task_map / repo_config._last_task_id）。
         按 event_id 升序构建；幂等键保证 task_id 唯一，防御性后写覆盖。
+        #76：kind 过滤与 docstring 语义对齐——review_task_created 自
+        #76 起也携带类型化 task_id（评审任务 ID），但评审任务不得进入
+        开发任务路由表（否则 on_task_state 会把评审终态误路由到开发
+        收尾链）；评审映射经 events("review_task_created") 类型化列直读。
         """
         async with self.db.execute(
             "SELECT task_id, object_id FROM factory_event "
-            "WHERE task_id IS NOT NULL ORDER BY event_id"
+            "WHERE task_id IS NOT NULL "
+            "AND kind IN ('task_created','task_retry') ORDER BY event_id"
         ) as cur:
             rows = await cur.fetchall()
         return {task_id: object_id for task_id, object_id in rows}
@@ -1799,8 +1818,8 @@ class FactoryStore:
         解析失败 / 无匹配 → 跳过不报错（fail-soft，回填是尽力而为的迁移
         辅助，不是正确性来源）。返回各族回填行数（部署观测用）。
         """
-        counts = {"task_id": 0, "run_id": 0, "pr_number": 0,
-                  "head_sha": 0, "merge_rows": 0}
+        counts = {"task_id": 0, "review_task_id": 0, "run_id": 0,
+                  "pr_number": 0, "head_sha": 0, "merge_rows": 0}
         await self._backfill_column(("task_created", "task_retry"),
                                     "task_id", counts, _bf_task_id)
         await self._backfill_column(("task_created",), "run_id", counts,
@@ -1809,6 +1828,11 @@ class FactoryStore:
                                     _bf_pr_open)
         await self._backfill_column(("review_task_created",), "pr_number",
                                     counts, _bf_review_pr)
+        # #76：评审任务 ID 回填（task_id 列复用，计数单独成键——语义是
+        # 「评审任务 ID 列」而非开发任务 ID 列，避免与上行计数混淆）
+        await self._backfill_column(("review_task_created",), "task_id",
+                                    counts, _bf_review_rid,
+                                    count_key="review_task_id")
         await self._backfill_column(
             ("review_task_created", "review_passed", "review_failed"),
             "head_sha", counts, _bf_head_sha)
@@ -1825,13 +1849,19 @@ class FactoryStore:
 
     async def _backfill_column(self, kinds: tuple[str, ...], column: str,
                                counts: dict[str, int],
-                               parse: Callable[[str, str | None], Any]) -> None:
-        """按 kind 集合回填单列（WHERE column IS NULL 守卫 = 幂等）。"""
+                               parse: Callable[[str, str | None], Any],
+                               *, count_key: str | None = None) -> None:
+        """按 kind 集合回填单列（WHERE column IS NULL 守卫 = 幂等）。
+
+        count_key：计数键覆盖（缺省 = 列名）；#76 评审任务 ID 复用
+        task_id 列但单独计数，避免与开发任务 ID 回填计数混淆。
+        """
         placeholders = ",".join("?" for _ in kinds)
         sql = (f"SELECT event_id, result, idem_key FROM factory_event "
                f"WHERE kind IN ({placeholders}) AND {column} IS NULL")
         async with self.db.execute(sql, kinds) as cur:
             rows = await cur.fetchall()
+        key = count_key or column
         for event_id, result, idem in rows:
             value = parse(result or "", idem)
             if value is None:
@@ -1839,7 +1869,7 @@ class FactoryStore:
             await self.db.execute(
                 f"UPDATE factory_event SET {column}=? WHERE event_id=?",
                 (value, event_id))
-            counts[column] += 1
+            counts[key] += 1
         await self.db.commit()
 
     async def _backfill_merge_ledger(self) -> int:

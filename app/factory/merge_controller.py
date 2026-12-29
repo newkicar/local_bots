@@ -29,6 +29,8 @@ from app.factory.store import ConcurrentModificationError, IllegalTransition
 
 logger = logging.getLogger(__name__)
 
+# 旧 result prose 镜像解析正则（#76 起无使用方：_pr_number /
+# _last_review_head 已切 facts_for 类型化列）；死代码待 #77 删除。
 _HEAD_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
 _PR_NUM_RE = re.compile(r"number=(\d+)")
 
@@ -472,17 +474,14 @@ class MergeController:
         return {"merged": False, "reason": code}
 
     async def _pr_number(self, issue_id: str) -> int | None:
-        evs = await self._store.events("pr_open", issue_id)
-        for ev in reversed(evs):
-            m = _PR_NUM_RE.search(ev.get("result") or "")
-            if m:
-                return int(m.group(1))
-        return None
+        """#76：最新 pr_open PR 号经事实快照读取（类型化列，非 prose）。"""
+        facts = await self._store.facts_for(issue_id)
+        return facts["pr_number"]
 
     async def _last_review_head(self, issue_id: str) -> str | None:
-        evs = await self._store.events("review_passed", issue_id)
-        for ev in reversed(evs):
-            m = _HEAD_RE.search(ev.get("result") or "")
-            if m:
-                return m.group(1)
-        return None
+        """#76：评审 head 经事实快照读取（review_head=最新带 head 的评审
+        事件）。等价性：本门只在 WAITING_CI/MERGE_READY 可达态评估，
+        created/failed 评审事件必然伴随迁出这些状态，故与旧「最新
+        review_passed head」同值（详见 PR 说明）。"""
+        facts = await self._store.facts_for(issue_id)
+        return facts["review_head"]

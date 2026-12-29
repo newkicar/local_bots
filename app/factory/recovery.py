@@ -642,7 +642,10 @@ class RecoveryOrchestrator:
             return {"action": "skipped", "reason": "no-entry-event"}
         event_id = entry["event_id"]
         pre = await self._unblock._pre_blocked_state(issue_id)
-        pr_number = await self._scheduler._pr_number(issue_id)
+        # #76：PR 号经事实快照读取（原跨模块私有调用
+        # scheduler._pr_number 的正则解析随 #77 退役）
+        facts = await self._store.facts_for(issue_id)
+        pr_number = facts["pr_number"]
         #71：row 透传验证链（_verify_fail 档位分流需要 repo/状态）
         if pr_number is None:
             return await self._verify_case_b(issue_id, row, event_id, pre)

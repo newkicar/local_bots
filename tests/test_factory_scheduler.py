@@ -636,8 +636,19 @@ class TestIdempotencyAndEdges:
         wtm2 = WorktreeManager(store, git2)
         sched2 = FactoryScheduler(store, gw2, wtm2, tm, git_runner=git2)
 
-        await sched2._recover_task_issue(task_id)
+        class _FailingGit:
+            async def run(self, args, *, timeout=120.0):
+                raise RuntimeError("git 冒烟失败（不应外抛）")
+
+        sched2._git = _FailingGit()
+        # #76：重启后缓存未命中经 task_map() 类型化映射兜底并回写薄缓存
+        # （旧 _recover_task_issue 正则扫描退役 → #77）；终态事件照常
+        # 路由进 finish_dev_task（git 冒烟失败 → 安全 no-op，现场不动）
+        await sched2.on_task_state({"type": "task_state", "task_id": task_id,
+                                    "to": "completed"})
         assert sched2._task_issue.get(task_id) == issue_id
+        got = await store.get_issue(issue_id)
+        assert got["state"] == "DEVELOPING"
 
 
 
@@ -1891,15 +1902,18 @@ async def _t23b_seed_waiting_ci(store, gh_no, pr_no, head,
     for state in ("CLAIMED", "DEVELOPING", "PR_OPEN", "WAITING_CI"):
         await store.transition_issue(i, state)
     if with_events:
+        # #76：类型化列与生产 producer 同形（stale 重评已切 facts_for）
         await store.append_event(
             "pr_open", i, "PR_OPEN", "PR_OPEN",
             idem_key="pr-opened:" + i,
             result=(f"pr=https://github.com/x/y/pull/{pr_no};"
-                    f"number={pr_no}"))
+                    f"number={pr_no}"),
+            pr_number=pr_no)
         await store.append_event(
             "review_passed", i, "REVIEWING", "WAITING_CI",
             idem_key="review-passed:" + i,
-            result=f"head_sha={head};diff 完整，测试通过")
+            result=f"head_sha={head};diff 完整，测试通过",
+            pr_number=pr_no, head_sha=head)
     return i
 
 
@@ -1976,7 +1990,8 @@ class TestT23bStaleHeadRedispatch:
         await store.append_event(
             "pr_open", i, "PR_OPEN", "PR_OPEN",
             idem_key="pr-opened:" + i,
-            result="pr=https://github.com/x/y/pull/521;number=521")
+            result="pr=https://github.com/x/y/pull/521;number=521",
+            pr_number=521)
         gh = FakeGh()
         gh.pr_head_sha = T23B_OLD_HEAD
         sched = _t23b_seeded_sched(store, tm, gh)
@@ -2018,11 +2033,13 @@ class TestT23bStaleHeadRedispatch:
         await store.append_event(
             "pr_open", i, "PR_OPEN", "PR_OPEN",
             idem_key="pr-opened:" + i,
-            result="pr=https://github.com/x/y/pull/515;number=515")
+            result="pr=https://github.com/x/y/pull/515;number=515",
+            pr_number=515)
         await store.append_event(
             "review_passed", i, "REVIEWING", "WAITING_CI",
             idem_key="review-passed:" + i,
-            result=f"head_sha={T23B_OLD_HEAD};diff 完整，测试通过")
+            result=f"head_sha={T23B_OLD_HEAD};diff 完整，测试通过",
+            pr_number=515, head_sha=T23B_OLD_HEAD)
         gh = FakeGh()
         gh.pr_head_sha = T23B_NEW_HEAD
         sched = _t23b_seeded_sched(store, tm, gh)

@@ -1264,6 +1264,9 @@ class FactoryScheduler:
             idem_key=f"review-created:{issue_id}:{review_task_id}",
             result=(f"review_task_id={review_task_id};pr_number={pr_number};"
                     f"head_sha={head_sha}"),
+            # #76：评审任务 ID 落类型化列（prose 字节不变）；task_map()
+            # 已按 kind 排除本事件，评审任务不会泄漏进开发路由表
+            task_id=review_task_id,
             pr_number=pr_number, head_sha=head_sha)
         return {"review_task_id": review_task_id}
 
@@ -1333,7 +1336,8 @@ class FactoryScheduler:
         except (IllegalTransition, ConcurrentModificationError):
             pass  # 并发已推进：事件仍记账（幂等键去重）
         prefix = f"head_sha={current_head};"
-        # head_sha 前缀必须保全（控制器 _HEAD_RE 依赖）；reason 超长仅截尾，总长 ≤120
+        # head_sha 前缀保留为 prose 证据契约（面板展示 / 契约测试；
+        # #76 起控制器已改读类型化 head_sha 列）；reason 超长仅截尾，总长 ≤120
         result = prefix + redact_secrets(verdict["reason"])[: 120 - len(prefix)]
         await self._store.append_event(
             "review_passed" if to_state == "WAITING_CI" else "review_failed",
@@ -1405,11 +1409,16 @@ class FactoryScheduler:
             self, issue: dict[str, Any]) -> dict[str, Any]:
         """单 issue：head 移动则重派独立评审（head 幂等键去重，fail-closed）。"""
         issue_id = issue["issue_id"]
-        pr_number = await self._pr_number(issue_id)
+        # #76：PR 号 / 评审 head 经事实快照读取（pr_number=最新 pr_open；
+        # review_head=最新带 head 的评审事件——WAITING_CI 可达态下与
+        # 「最新 review_passed head」等价：created/failed 事件必然伴随
+        # 迁出 WAITING_CI，详见 PR 说明）
+        facts = await self._store.facts_for(issue_id)
+        pr_number = facts["pr_number"]
         if pr_number is None:
             return {"issue_id": issue_id, "redispatched": False,
                     "reason": "pr-number-missing"}
-        last_head = await self._last_review_head(issue_id)
+        last_head = facts["review_head"]
         try:
             pr = await self._gateway.read_pr(issue["repo_id"], pr_number)
         except GhError as exc:
@@ -1438,7 +1447,12 @@ class FactoryScheduler:
                 "review_task_id": review["review_task_id"]}
 
     async def _pr_number(self, issue_id: str) -> int | None:
-        """最新 pr_open 事件 → PR 号（无记录返回 None）。"""
+        """最新 pr_open 事件 → PR 号（无记录返回 None）。
+
+        .. deprecated::
+           #76 起无调用方（调用点经 facts_for["pr_number"]）；
+           死代码待 #77 删除。
+        """
         for ev in reversed(await self._store.events("pr_open", issue_id)):
             m = _PR_OPEN_NUMBER.search(ev.get("result") or "")
             if m:
@@ -1446,7 +1460,12 @@ class FactoryScheduler:
         return None
 
     async def _last_review_head(self, issue_id: str) -> str | None:
-        """最近一次被接受 verdict 的 head（review_passed 事件倒扫）。"""
+        """最近一次被接受 verdict 的 head（review_passed 事件倒扫）。
+
+        .. deprecated::
+           #76 起无调用方（调用点经 facts_for["review_head"]）；
+           死代码待 #77 删除。
+        """
         for ev in reversed(await self._store.events("review_passed", issue_id)):
             m = _REVIEW_HEAD_SHA_RE.search(ev.get("result") or "")
             if m:
@@ -1626,8 +1645,11 @@ class FactoryScheduler:
                 return
             issue_id = self._task_issue.get(task_id)
             if issue_id is None:
-                await self._recover_task_issue(task_id)
-                issue_id = self._task_issue.get(task_id)
+                # #76：缓存未命中经 task_map() 类型化映射兜底（task_map
+                # 喂薄缓存；旧 _recover_task_issue 正则扫描退役 → #77）
+                issue_id = (await self._store.task_map()).get(task_id)
+                if issue_id is not None:
+                    self._task_issue[task_id] = issue_id
             if issue_id is None:
                 logger.warning("任务 %s 无工厂 issue 对应，忽略 %s", task_id, to)
                 return
@@ -1644,7 +1666,12 @@ class FactoryScheduler:
     # ---------- 重启核对 ----------
 
     async def _recover_task_issue(self, task_id: str) -> None:
-        """从 task_created 事件流水回填 task→issue 映射（reconcile_on_restart 复用）。"""
+        """从 task_created 事件流水回填 task→issue 映射（reconcile_on_restart 复用）。
+
+        .. deprecated::
+           #76 起无调用方（on_task_state 改经 task_map() 兜底）；
+           死代码待 #77 删除。
+        """
         if self._task_issue.get(task_id):
             return
         for row in await self._store.list_issues():
@@ -1862,20 +1889,24 @@ class FactoryScheduler:
         return action
 
     async def _last_dev_task(self, issue_id: str) -> dict[str, Any] | None:
-        """issue 最新开发任务：task_retry 流水优先，task_created 流水兜底。"""
-        for kind in ("task_retry", "task_created"):
-            for ev in reversed(await self._store.events(kind, issue_id)):
-                match = _TASK_CREATED_RESULT.search(ev.get("result") or "")
-                if not match:
-                    continue
-                task = await self._task_manager.get_task(match.group(1))
-                if task:
-                    return task
-        return None
+        """issue 最新开发任务（#76：facts_for 类型化 task_id + 任务只读）。
+
+        语义说明：旧实现按 kind 优先（task_retry → task_created）取首个
+        可读任务；task_retry 恒晚于 task_created，latest-wins 与 kind
+        优先同序。差异仅在最新任务行缺失（任务库不可读）时：旧实现回退
+        更老任务，新实现返回 None（调用方按「无任务」fail-closed，
+        不把陈旧任务当最新）。
+        """
+        facts = await self._store.facts_for(issue_id)
+        task_id = facts["task_id"]
+        if task_id is None:
+            return None
+        return await self._task_manager.get_task(task_id)
 
     async def _retry_pr_state(self, issue_id: str, repo: str) -> str:
         """#18：重试快照 PR 状态（none/open/merged/unknown）；读失败 fail-soft。"""
-        pr_number = await self._pr_number(issue_id)
+        facts = await self._store.facts_for(issue_id)
+        pr_number = facts["pr_number"]
         if pr_number is None:
             return "none"
         try:
@@ -2019,23 +2050,20 @@ class FactoryScheduler:
         return "inflight-no-action"
 
     async def _last_review_task(self, issue_id: str) -> str | None:
-        """issue 最新评审任务 ID（review_task_created 流水逆读）。"""
+        """issue 最新评审任务 ID（#76：review_task_created 类型化 task_id
+        列逆读；旧 result prose 正则退役 → #77）。"""
         for ev in reversed(await self._store.events(
                 "review_task_created", issue_id)):
-            match = _REVIEW_CREATED_RESULT.search(ev.get("result") or "")
-            if match:
-                return match.group(1)
+            if ev.get("task_id"):
+                return ev["task_id"]
         return None
 
     async def _redispatch_review(self, row: dict[str, Any]) -> str:
         """按 pr_open 流水重新派发评审；PR 号缺失或读取失败 fail-closed。"""
         issue_id = row["issue_id"]
-        pr_number: int | None = None
-        for ev in reversed(await self._store.events("pr_open", issue_id)):
-            match = _PR_OPEN_NUMBER.search(ev.get("result") or "")
-            if match:
-                pr_number = int(match.group(1))
-                break
+        # #76：PR 号经事实快照读取（最新 pr_open 类型化列）
+        facts = await self._store.facts_for(issue_id)
+        pr_number: int | None = facts["pr_number"]
         if pr_number is None:
             # #55：PR_OPEN 且无 pr_open 事件（上次收尾停在 PR 创建之前）
             # 且最新 dev 任务已完成 → 重入收尾链（push 幂等、find/create/
@@ -2079,13 +2107,21 @@ class FactoryScheduler:
         return "blocked"
 
     async def _rebuild_task_maps(self) -> None:
-        """重启核对入口：从事件流水回填 task→issue 与评审映射。"""
+        """重启核对入口：task_map() 类型化映射喂 _task_issue 薄缓存，
+        评审映射按 review_task_created 类型化列重建（#76：正则扫描退役；
+        本方法存续为重启入口，子 helper _rebuild_issue_task_map 退役
+        → #77 删除）。"""
+        for task_id, issue_id in (await self._store.task_map()).items():
+            self._task_issue[task_id] = issue_id
         for row in await self._store.list_issues():
-            last_dev = await self._rebuild_issue_task_map(row)
-            await self._rebuild_review_maps(row, last_dev)
+            await self._rebuild_review_maps(row)
 
     async def _rebuild_issue_task_map(self, row: dict[str, Any]) -> str | None:
-        """回填单 issue 的 task_created + task_retry 流水到 _task_issue。"""
+        """回填单 issue 的 task_created + task_retry 流水到 _task_issue。
+
+        .. deprecated::
+           #76 起无调用方（task_map() 全量供给取代）；死代码待 #77 删除。
+        """
         last_dev: str | None = None
         for kind in ("task_created", "task_retry"):
             for ev in await self._store.events(kind, row["issue_id"]):
@@ -2096,19 +2132,23 @@ class FactoryScheduler:
                 last_dev = match.group(1)
         return last_dev
 
-    async def _rebuild_review_maps(self, row: dict[str, Any],
-                                   last_dev: str | None) -> None:
-        """回填 review_task_created 流水到 _review_tasks / _review_context。"""
+    async def _rebuild_review_maps(self, row: dict[str, Any]) -> None:
+        """回填 review_task_created 流水到 _review_tasks / _review_context。
+
+        #76：rid / pr_number 经类型化列读取（events() 行自带）；旧行未
+        回填时 rid 为 NULL → 跳过（fail-safe：评审重派经 reconcile 兜底）。
+        """
         issue_id = row["issue_id"]
         gh_no = row["gh_issue_number"]
         proj = await self._store.get_project(row["repo_id"])
+        facts = await self._store.facts_for(issue_id)
+        last_dev = facts["task_id"]
+        worktree = (str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
+                    if proj else f"issue-{gh_no}")
         for ev in await self._store.events("review_task_created", issue_id):
-            match = _REVIEW_CREATED_RESULT.search(ev.get("result") or "")
-            if not match:
+            rid, pr = ev.get("task_id"), ev.get("pr_number")
+            if not rid or pr is None:
                 continue
-            rid, pr = match.group(1), match.group(2)
-            worktree = (str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
-                        if proj else f"issue-{gh_no}")
             if last_dev:
                 self._review_tasks[last_dev] = rid
             self._review_context[rid] = {

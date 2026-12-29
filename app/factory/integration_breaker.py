@@ -30,6 +30,8 @@ from app.factory.checks_gate import evaluate_checks, required_app_map
 from app.factory.github import GhError, GitHubGateway
 
 #: T12 merged 事件 result 格式："sha=<sha>;pr=<n>"
+# 旧 merged 事件 prose 正则（#76 起本模块无使用方：_last_merged 已切
+# facts_for 台账；janitor 私有 import 已移除）；死代码待 #77 删除。
 _MERGED_RE = re.compile(r"sha=([^;\s]+);pr=(\d+)")
 
 
@@ -167,8 +169,12 @@ class IntegrationBreaker:
             await self._controller.release_after_verify(issue_id)
 
     async def _last_merged(self, issue_id: str) -> tuple[str | None, int | None]:
-        for ev in reversed(await self._store.events("merged", issue_id)):
-            m = _MERGED_RE.search(ev.get("result") or "")
-            if m:
-                return m.group(1), int(m.group(2))
-        return None, None
+        """合并事实（merged_sha, pr_number）；#76 经 factory_merge 台账
+        读取（facts_for），不扫 merged 事件 prose。
+
+        merged_sha 由 set_merge_state("merged") 与 merged 事件同点落账
+        （Q8：台账是合并结果唯一 owner），VERIFYING_BASE 可达时必已写入；
+        pr_number 取最新 pr_open（与合并 PR 同号）。
+        """
+        facts = await self._store.facts_for(issue_id)
+        return facts["merged_sha"], facts["pr_number"]

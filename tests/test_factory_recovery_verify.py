@@ -350,6 +350,7 @@ async def _blocked_dev_issue(
             await env.tm.transition_task(task_id, "running")
             await env.tm.transition_task(task_id, "completed")
     if task_id:
+        # #76：类型化 task_id 列（_last_dev_task 已切 facts_for 读取）
         await instance.append_event(
             "task_created",
             issue_id,
@@ -357,6 +358,7 @@ async def _blocked_dev_issue(
             "DEVELOPING",
             idem_key=f"orch-task-created:{gh}",
             result=f"task_id={task_id}",
+            task_id=task_id,
         )
     await instance.transition_issue(
         issue_id,
@@ -435,6 +437,7 @@ async def _case_c_setup(
         with_task=True,
         task_state="completed",
     )
+    # #76：类型化 pr_number 列（_verify_gate 已切 facts_for 读取）
     await env.store.append_event(
         "pr_open",
         issue_id,
@@ -442,6 +445,7 @@ async def _case_c_setup(
         "PR_OPEN",
         idem_key=f"orch-pr-open:{gh}",
         result=f"number={gh}",
+        pr_number=gh,
     )
     await env.store.set_required_checks(
         REPO,

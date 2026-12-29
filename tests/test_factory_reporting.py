@@ -122,15 +122,18 @@ async def _linked_issue(store: FactoryStore, gh_no: int, pr_number: int,
     issue_id = row["issue_id"]
     await store.transition_issue(issue_id, "READY")
     await _advance_to_waiting_ci(store, issue_id)
+    # #76：类型化列与生产 producer 同形（reader 已切类型化列读取）
     await store.append_event(
         "pr_open", issue_id, "PR_OPEN", "PR_OPEN",
         idem_key=f"pr-opened-{issue_id}",
         result=(f"pr=https://github.com/x/y/pull/{pr_number}"
-                f";number={pr_number}"))
+                f";number={pr_number}"),
+        pr_number=pr_number)
     await store.append_event(
         "review_passed", issue_id, "REVIEWING", "WAITING_CI",
         idem_key=f"review-passed-{issue_id}",
-        result=f"head_sha={head_sha};diff 完整，测试通过")
+        result=f"head_sha={head_sha};diff 完整，测试通过",
+        pr_number=pr_number, head_sha=head_sha)
     return issue_id
 
 

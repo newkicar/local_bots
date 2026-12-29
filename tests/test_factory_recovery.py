@@ -332,9 +332,10 @@ async def _blocked_dev_issue(env, *, gh: int, with_task: bool = False,
             await env.tm.transition_task(tid, "completed")
         # queued：保持原状（在途任务）
     if tid:
+        # #76：类型化 task_id 列（_last_dev_task 已切 facts_for 读取）
         await s.append_event("task_created", iid, "DEVELOPING",
                              "DEVELOPING", idem_key=f"orch-task-created:{gh}",
-                             result=f"task_id={tid}")
+                             result=f"task_id={tid}", task_id=tid)
     await s.transition_issue(iid, "BLOCKED", idem_key=f"orch-blocked:{gh}")
     return iid, tid
 

@@ -246,6 +246,7 @@ async def test_facts_for_full_snapshot(store):
     await store.append_event(
         "review_task_created", iid, "PR_OPEN", "REVIEWING", idem_key="rc",
         result=f"review_task_id={TASK_B};pr_number={PR_NUM};head_sha={HEAD_1}",
+        task_id=TASK_B,  # #76：producer 与 prose 同点写评审任务 ID 列
         pr_number=PR_NUM, head_sha=HEAD_1)
     await store.append_event(
         "review_passed", iid, "REVIEWING", "WAITING_CI", idem_key="rp",
@@ -304,6 +305,12 @@ async def test_task_map_maps_task_ids_to_issues(store):
     # 无 task_id 列的事件不进映射
     await store.append_event("pr_open", i1, "PR_OPEN", "PR_OPEN",
                              idem_key="po1", result="x", pr_number=PR_NUM)
+    # #76 kind 过滤：review_task_created 也携带类型化 task_id（评审任务
+    # ID），但评审任务不得进入开发路由表（否则 on_task_state 会把评审
+    # 终态误路由到开发收尾链）
+    await store.append_event(
+        "review_task_created", i1, "PR_OPEN", "REVIEWING", idem_key="rc1",
+        result="x", task_id="T" + "d9" * 6, pr_number=PR_NUM)
     assert await store.task_map() == {TASK_A: i1, TASK_B: i1, TASK_C: i2}
 
 
@@ -322,7 +329,10 @@ async def _seed_legacy_rows(s: FactoryStore, iid: str) -> None:
         ("pr_open", f"pr=https://github.com/x/y/pull/{PR_NUM};number={PR_NUM}",
          None),
         ("review_task_created",
-         f"review_task_id={TASK_B};pr_number={PR_NUM};head_sha={HEAD_1}", None),
+         f"review_task_id={TASK_B};pr_number={PR_NUM};head_sha={HEAD_1}",
+         # #76：评审 rid 回填按幂等键形态切分（review-created:{iid}:{rid}，
+         # 与生产 producer 同形；无独立 prose 正则副本）
+         f"review-created:{iid}:{TASK_B}"),
         ("review_passed", f"head_sha={HEAD_1};lgtm", None),
         ("review_failed", f"head_sha={HEAD_2};fails", None),
         ("integration_failed", f"pr={PR_NUM};sha={HEAD_2};failure=1;detail",
@@ -352,8 +362,8 @@ async def test_backfill_typed_facts_and_idempotent(store):
     await _seed_legacy_rows(store, iid)
 
     counts = await store.backfill_typed_facts()
-    assert counts == {"task_id": 2, "run_id": 1, "pr_number": 4,
-                      "head_sha": 6, "merge_rows": 1}
+    assert counts == {"task_id": 2, "review_task_id": 1, "run_id": 1,
+                      "pr_number": 4, "head_sha": 6, "merge_rows": 1}
 
     async def rows(kind: str) -> list[dict]:
         return await store.list_events(kinds=[kind], limit=100)
@@ -375,6 +385,7 @@ async def test_backfill_typed_facts_and_idempotent(store):
 
     rc = (await rows("review_task_created"))[0]
     assert rc["pr_number"] == PR_NUM and rc["head_sha"] == HEAD_1
+    assert rc["task_id"] == TASK_B  # #76：评审 rid 经幂等键切分回填
     rp = (await rows("review_passed"))[0]
     assert rp["head_sha"] == HEAD_1
     rf = (await rows("review_failed"))[0]
@@ -409,7 +420,7 @@ async def test_backfill_typed_facts_and_idempotent(store):
 
     # 幂等：重复运行零副作用、计数归零
     again = await store.backfill_typed_facts()
-    assert again == {"task_id": 0, "run_id": 0, "pr_number": 0,
-                     "head_sha": 0, "merge_rows": 0}
+    assert again == {"task_id": 0, "review_task_id": 0, "run_id": 0,
+                     "pr_number": 0, "head_sha": 0, "merge_rows": 0}
     facts2 = await store.facts_for(iid)
     assert facts2 == facts

@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-from app.factory.integration_breaker import _MERGED_RE
 from app.factory.store import (
     ConcurrentModificationError,
     FactoryStore,
@@ -385,32 +384,19 @@ class Janitor:
                 "fail", f"path={cp} 不在 worktree_root={root_cp} 内")
 
         # merged-verified：交付 head 以合并台账 head_sha 为准（合并时
-        # --match-head-commit 锁定的 PR head）；交叉核对最近 merged 事件
-        # 的 pr 对应台账 merged 行。merged 事件 sha 是合并提交（T13 base CI
-        # 消费），与交付 head 不同值，不得交叉比对。
+        # --match-head-commit 锁定的 PR head）。#76：经 facts_for 直读
+        # factory_merge（不再扫 merged 事件 prose + 双源交叉核对；台账是
+        # 合并结果唯一 owner，单源即无失配可言）。两 SHA 纪律不变——
+        # merged_sha 是合并提交 sha，与交付 head 不同值，不得交叉比对。
+        facts = await self._store.facts_for(issue["issue_id"])
         sha: str | None = None
-        ev_pr: int | None = None
-        for ev in reversed(await self._store.events("merged", issue["issue_id"])):
-            m = _MERGED_RE.search(ev["result"] or "")
-            if m:
-                ev_pr = int(m.group(2))
-                break
-        if ev_pr is None:
-            c["merged-verified"] = _cond("unknown", "无 merged 事件或 pr 未定")
+        if facts["merge_state"] != "merged" or facts["merge_head_sha"] is None:
+            c["merged-verified"] = _cond("unknown", "无 merged 台账行")
         else:
-            rows = [
-                r
-                for r in await self._store.list_merges(repo_id)
-                if r["state"] == "merged" and r["pr_number"] == ev_pr
-            ]
-            if not rows:
-                c["merged-verified"] = _cond("fail", f"pr={ev_pr} 无 merged 台账行")
-            else:
-                sha = max(rows, key=lambda r: r["updated_at"])["head_sha"]
-                c["merged-verified"] = _cond(
-                    "pass", f"delivered head={sha} (ledger pr={ev_pr})"
-                )
-                c["merged-verified"]["sha"] = sha
+            sha = facts["merge_head_sha"]
+            c["merged-verified"] = _cond(
+                "pass", f"delivered head={sha} (merge ledger)")
+            c["merged-verified"]["sha"] = sha
 
         # no-active-run
         holder_now = await self._store.lease_holder(f"wt:{issue['issue_id']}")
