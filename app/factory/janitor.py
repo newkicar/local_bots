@@ -73,7 +73,7 @@ class Janitor:
         """dry-run 扫描（零写库、零 git 写命令）。"""
         return await self.clean(repo_id, confirm=False)
 
-    async def clean(self, repo_id: str, *, confirm: bool = False,
+    async def clean(self, repo_id: str, *, confirm: bool = False,  # noqa: C901  清理编排聚合（确认门+多产物清扫），拆分归本模块重构单
                     delete_branches: bool = False) -> dict[str, Any]:
         project = await self._store.get_project(repo_id)
         if project is None:
@@ -264,7 +264,7 @@ class Janitor:
                 delete_branches=delete_branches, report=report)
         return report
 
-    async def _clean_one(self, repo_id: str, issue: dict[str, Any],
+    async def _clean_one(self, repo_id: str, issue: dict[str, Any],  # noqa: C901  单仓库清理步骤聚合，拆分归本模块重构单
                          rec: dict[str, Any], clone: str, root_cp: str,
                          _under, entry: dict[str, Any] | None,
                          external: list[str], git_available: bool | None,
@@ -360,7 +360,7 @@ class Janitor:
         cand["verdict"] = "cleaned"
         return cand
 
-    async def _evaluate(self, repo_id: str, issue: dict[str, Any],
+    async def _evaluate(self, repo_id: str, issue: dict[str, Any],  # noqa: C901  候选评估判定分支聚合，拆分归本模块重构单
                        rec: dict[str, Any], clone: str, root_cp: str,
                        cp: str, _under, entry: dict[str, Any] | None,
                        external: list[str],

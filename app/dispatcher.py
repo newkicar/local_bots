@@ -145,7 +145,7 @@ class Dispatcher:
         except asyncio.CancelledError:
             await self._on_cancel(run, task)
 
-    async def _do_execute(
+    async def _do_execute(  # noqa: C901  #83 正改 dispatcher，拆分归该单
         self, run: dict[str, Any], task: dict[str, Any], resume_note: str | None
     ) -> None:
         engine = self._engines.get(task["engine"])
@@ -170,10 +170,9 @@ class Dispatcher:
             await self._fail(run, task, f"engine crash: {exc}")
             return
         # resume 路径（resume_run）已把 run/task 预置为 running：状态机无自环可跳，须守卫
-        if task["status"] != "running":
-            if not await self._tm.transition_task(task["task_id"], "running"):
-                await self._tm.transition_run(run["run_id"], "cancelled", error="task no longer active")
-                return
+        if task["status"] != "running" and not await self._tm.transition_task(task["task_id"], "running"):
+            await self._tm.transition_run(run["run_id"], "cancelled", error="task no longer active")
+            return
         if run["state"] != "running":
             await self._tm.transition_run(run["run_id"], "running", started_at=_now())
         try:
@@ -210,11 +209,11 @@ class Dispatcher:
         self, run: dict[str, Any], task: dict[str, Any], error: str
     ) -> None:
         logger.warning("run %s failed: %s", run["run_id"], error)
-        if await self._tm.transition_run(run["run_id"], "failed", error=error, finished_at=_now()):
-            if await self._tm.transition_task(task["task_id"], "failed", error=error):
-                await self._tm.add_notification(
-                    task["task_id"], "task_failed", {"run_id": run["run_id"], "error": error}
-                )
+        if await self._tm.transition_run(run["run_id"], "failed", error=error, finished_at=_now()) \
+                and await self._tm.transition_task(task["task_id"], "failed", error=error):
+            await self._tm.add_notification(
+                task["task_id"], "task_failed", {"run_id": run["run_id"], "error": error}
+            )
 
     async def _suspend(
         self, run: dict[str, Any], task: dict[str, Any], s: RunSuspended

@@ -81,7 +81,7 @@ def test_reject_stops_and_keeps_ledger():
     app = _client(settings, spawn)
     with TestClient(app) as c:
         tid = _submit(c)
-        t, run = _wait_waiting(c, tid)
+        _t, run = _wait_waiting(c, tid)
         rid = run["run_id"]
 
         r2 = c.post(f"/api/approvals/{rid}/reject", json={"reason": "不让写"},
@@ -132,7 +132,7 @@ def test_cancel_waiting_task_stops_with_ledger():
     app = _client(settings, spawn)
     with TestClient(app) as c:
         tid = _submit(c)
-        t, run = _wait_waiting(c, tid)
+        _t, run = _wait_waiting(c, tid)
         rid = run["run_id"]
 
         rc = c.post(f"/api/tasks/{tid}/cancel", headers=_headers())
@@ -230,7 +230,7 @@ def test_auto_safe_keeps_file_write_manual():
     app.state.gate.sweep_interval = 0.05
     with TestClient(app) as c:
         tid = _submit(c, "写文件任务", engine="jarvislike")
-        t, run = _wait_waiting(c, tid)
+        _t, run = _wait_waiting(c, tid)
         rid = run["run_id"]
         time.sleep(0.5)  # 多轮 sweep：write_file 不得被自动放行
         t2 = c.get(f"/api/tasks/{tid}", headers=_headers()).json()

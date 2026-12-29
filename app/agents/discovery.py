@@ -124,7 +124,7 @@ class AgentDiscoveryService:
                     result = await provider.discover(scope)
                 except Exception as exc:  # provider 失败隔离
                     detail = f"{type(exc).__name__}: {exc}"
-                    logger.warning("discovery provider %s 失败: %s", engine, detail)
+                    logger.warning("discovery provider %s 失败: %s", engine, detail, exc_info=exc)
                     report["errors"].append({"engine": engine, "detail": detail})
                     report["engines"].append(
                         {"engine": engine, "status": DISCOVERY_ERROR, "detail": detail}

@@ -232,14 +232,14 @@ def _wait_http(port: int, timeout: float = 20.0) -> None:
                           headers=_headers(), timeout=2)
             if r.status_code == 200:
                 return
-        except Exception:
+        except (httpx.HTTPError, OSError):
             time.sleep(0.3)
     raise AssertionError(f"uvicorn 未在 {timeout}s 内就绪")
 
 
 def test_sse_push_and_client_disconnect_does_not_block_state_machine():
     """SSE 推状态事件 + 客户端断开后状态机照常推进（真实回环端口，不锁线程）。"""
-    fake = FakeEngine(delay=0.5)
+    FakeEngine(delay=0.5)
     settings = _settings("sse")
     port = 18765
     proc = _start_uvicorn(settings, port)
@@ -277,5 +277,5 @@ def test_sse_push_and_client_disconnect_does_not_block_state_machine():
         proc.terminate()
         try:
             proc.wait(timeout=10)
-        except Exception:
+        except subprocess.TimeoutExpired:
             proc.kill()

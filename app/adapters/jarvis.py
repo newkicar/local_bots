@@ -100,7 +100,7 @@ class JarvisAdapter(EngineAdapter):
         await hooks.thread_bound(thread)
         return thread
 
-    async def execute(
+    async def execute(  # noqa: C901  适配器分支流程固有复杂度，拆分归本模块重构单
         self,
         task: dict[str, Any],
         run: dict[str, Any],

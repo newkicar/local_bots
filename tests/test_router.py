@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import ClassVar
 
 from fastapi.testclient import TestClient
 
@@ -152,7 +153,7 @@ async def test_secretary_router_wiring():
     await tm.open()
 
     class _StubDispatcher:
-        _engines = {"fake": object(), "codex": object(), "jarvis": object()}
+        _engines: ClassVar[dict] = {"fake": object(), "codex": object(), "jarvis": object()}
 
     sec = Secretary(tm, _StubDispatcher(), settings, router=None)
     out = await sec._submit("显式 agent", None, None, False, session=False, agent_id="jarvis:default")

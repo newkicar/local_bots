@@ -159,7 +159,7 @@ async def test_project_revoke_downgrade_never_escalates():
     shutil.rmtree(root, ignore_errors=True)
     agents_dir = os.path.join(root, ".codex", "agents")
     os.makedirs(agents_dir)
-    with open(os.path.join(agents_dir, "alpha.toml"), "w", encoding="utf-8", newline="") as f:
+    with open(os.path.join(agents_dir, "alpha.toml"), "w", encoding="utf-8", newline="") as f:  # noqa: ASYNC230  测试夹具同步写入（非被测 I/O 路径）
         f.write(_VALID)
     cat = AgentCatalog(settings.tasks_db_path)
     await cat.open()

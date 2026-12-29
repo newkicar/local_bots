@@ -414,7 +414,7 @@ def main() -> int:
             "all_pass": all(x["pass"] for x in results),
             "checks": results,
         }
-    except BaseException:
+    except BaseException:  # noqa: BLE001  验收驱动顶层兜底：须捕获 BaseException（含 Ctrl+C）以保证写部分报告与定向停服
         import traceback
         log("异常发生，写部分报告并定向停止本驱动启动的服务")
         partial = {

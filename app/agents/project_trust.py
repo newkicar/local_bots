@@ -48,14 +48,13 @@ def normalize_project_root(root: str | Path) -> str:
     text = str(root).strip()
     if not text:
         raise ProjectTrustError("项目根路径为空")
-    if text.startswith(("\\\\", "//")) or text.startswith("\\\\?\\") or text.startswith("//?/"):
+    if text.startswith(("\\\\", "//", "\\\\?\\", "//?/")):
         raise ProjectTrustError(f"UNC 路径拒绝: {text}")
     if ".." in PureWindowsPath(text).parts:
         raise ProjectTrustError(f"路径穿越（`..` 段）拒绝: {text}")
-    if os.name == "nt":
-        # 根绝对路径但无盘符（如 /work/proj，is_absolute 为假、会被 cwd 拼盘符）→ 拒绝
-        if PureWindowsPath(text).root and not PureWindowsPath(text).drive:
-            raise ProjectTrustError(f"Windows 项目根必须带盘符（拒绝盘符切换/裸路径）: {text}")
+    # 根绝对路径但无盘符（如 /work/proj，is_absolute 为假、会被 cwd 拼盘符）→ 拒绝
+    if os.name == "nt" and PureWindowsPath(text).root and not PureWindowsPath(text).drive:
+        raise ProjectTrustError(f"Windows 项目根必须带盘符（拒绝盘符切换/裸路径）: {text}")
     p = Path(text)
     if not p.is_absolute():
         p = Path.cwd() / p

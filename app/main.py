@@ -268,7 +268,7 @@ def _default_engines(settings: Settings,
     return reg.assemble(ctx)
 
 
-def create_app(
+def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#82 正改 main 卫生，拆分归该单
     settings: Settings | None = None,
     engines: dict[str, EngineAdapter] | None = None,
     engine_registry: EngineRegistry | None = None,
@@ -432,7 +432,7 @@ def create_app(
     # 注入统一放在 create_app 尾部（见 app.state.factory_scheduler 段）
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    async def lifespan(app: FastAPI):  # noqa: C901  启停编排聚合体，拆分归各重构单
         # #47：#22 CLI 校验降级为信息性元数据（仅 codex 引擎已注册/安装时执行）：
         # 版本读取失败 → warning + cli_metadata 保持空，不再阻断启动（原 fail-fast）。
         if cli_validation_required:
@@ -839,8 +839,8 @@ def create_app(
             if s:
                 await conv_store.set_summary(cid, s)
                 await hub.publish({"type": "conversation_updated", "conversation_id": cid})
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("对话摘要后台任务失败: cid=%s", cid, exc_info=exc)
 
     @app.post("/api/chat", dependencies=[auth])
     async def chat(body: ChatRequest) -> dict[str, Any]:
