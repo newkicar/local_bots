@@ -125,6 +125,8 @@ async def _issue_in(
         worktree_root="D:/wt",
         base_ref="master",
     )
+    # #71：人决策档 = 本文件既有行为的回归基线（默认档 full 会自主终止）
+    await instance.set_autonomy_config(REPO, tier="human")
     request = await instance.create_request(
         REPO,
         "batch",
@@ -304,6 +306,8 @@ async def _blocked_dev_issue(
         enabled=True,
         issue_discovery=False,
     )
+    # #71：人决策档 = 本文件既有行为的回归基线（默认档 full 会自主终止）
+    await instance.set_autonomy_config(REPO, tier="human")
     request = await instance.create_request(
         REPO,
         "batch",
@@ -521,6 +525,8 @@ async def _blocked_from_ready(env, *, gh: int) -> str:
         base_ref="master",
     )
     await st.set_feature_flags(REPO, enabled=True, issue_discovery=False)
+    # #71：人决策档 = 本文件既有行为的回归基线（默认档 full 会自主终止）
+    await st.set_autonomy_config(REPO, tier="human")
     request = await st.create_request(
         REPO, "batch", spec_ref="spec.md", idem_key=f"rr-req:{gh}"
     )

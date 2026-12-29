@@ -35,6 +35,7 @@ from app.adapters.registry import (
     EngineContext,
     EngineRegistry,
 )
+from app.factory import autonomy
 from app.factory.dependency import DependencyError
 from app.factory.failure_classify import (
     DEFAULT_RETRY_BACKOFF_S,
@@ -50,6 +51,7 @@ from app.factory.retry_snapshot import (
     snapshot_status,
 )
 from app.factory.store import (
+    DEFAULT_AUTONOMY_TIER,
     RECOVERY_FATAL_CAUSES,
     ConcurrentModificationError,
     FactoryStore,
@@ -625,13 +627,26 @@ class FactoryScheduler:
     # ---------- 派发 ----------
 
     async def _rolling_gate(self, issue_id: str) -> dict[str, Any] | None:
-        """T10 容量门：在飞 ≥ 上限 → 记 dispatch_refused 记账事件并返回拒绝结果；None=放行。"""
-        inflight = await self.inflight_count()
-        if inflight < self._rolling_limit:
-            return None
+        """T10 容量门：在飞 ≥ 上限 → 记 dispatch_refused 记账事件并返回拒绝结果；None=放行。
+
+        #71 每仓库并行度：limit 优先仓库级 max_parallel（feature_flags 热生效），
+        未配置回落全局 rolling_limit；在飞计数按 issue 归属仓库过滤。
+        """
         cur = await self._store.get_issue(issue_id)
+        repo = cur["repo_id"] if cur else None
+        limit = self._rolling_limit
+        if repo is not None:
+            try:
+                cfg = await self._store.get_autonomy_config(repo)
+            except KeyError:
+                cfg = None
+            if cfg and cfg.get("max_parallel"):
+                limit = cfg["max_parallel"]
+        inflight = await self.inflight_count(repo)
+        if inflight < limit:
+            return None
         cur_state = cur["state"] if cur else "missing"
-        reason = (f"rolling limit {self._rolling_limit} reached "
+        reason = (f"rolling limit {limit} reached "
                   f"(in-flight={inflight})")
         await self._store.append_event(
             "dispatch_refused", issue_id, cur_state, cur_state,
@@ -753,8 +768,10 @@ class FactoryScheduler:
 
     # ---------- 滚动并发（T10） ----------
 
-    async def inflight_count(self) -> int:
+    async def inflight_count(self, repo_id: str | None = None) -> int:
         """在飞工厂 issue 数（CLAIMED + DEVELOPING），与 Dispatcher 任务池独立。
+
+        #71：repo_id 给定时按仓库过滤（每仓库容量门用）；None = 全仓库。
 
         显式 for 循环（不用 sum + 含 await 的生成器表达式）：后者会被 CPython
         编译为 async 生成器表达式，sum() 无法同步迭代而报
@@ -762,7 +779,7 @@ class FactoryScheduler:
         """
         total = 0
         for st in _INFLIGHT_STATES:
-            total += len(await self._store.list_issues(state=st))
+            total += len(await self._store.list_issues(repo_id, state=st))
         return total
 
     async def poll(self) -> list[dict[str, Any]]:
@@ -1774,6 +1791,14 @@ class FactoryScheduler:
                         "走自动重试链"))
         return changed
 
+    async def _autonomy_tier(self, repo_id: str) -> str:
+        """#71 仓库自治档位（每轮重读热生效；未注册仓库回落全局默认档）。"""
+        try:
+            cfg = await self._store.get_autonomy_config(repo_id)
+        except KeyError:
+            return DEFAULT_AUTONOMY_TIER
+        return cfg["tier"]
+
     async def _reconcile_blocked_recovery(self, row: dict[str, Any]) -> str:
         """#35 恢复侧核对：恢复子态 + 开发任务状态三分处置，不超预算。
 
@@ -1782,6 +1807,10 @@ class FactoryScheduler:
         orphan-recorded → 只记 restart_recovery_orphan 台账（重派归工单 #36）；
         其余标签（waiting-human / verifying-wait / inflight-wait）零动作。
         并发守卫：CAS 失败 / 子态已被推进 → recovery-concurrent-skip。
+
+        #71 档位扩展：全托管档 fatal-frozen / orphan-exhausted → 自主终止
+        （machine_cancel + 自主关闭 + 审计 + 交付报告，不停全仓库），不升级
+        WAITING_HUMAN；终止异常 fail-closed 回落 WAITING_HUMAN 升级。
         """
         task = await self._last_dev_task(row["issue_id"])
         action = blocked_recovery_action(
@@ -1796,16 +1825,28 @@ class FactoryScheduler:
                     issue_id, recovery_state="RECOVERY_VERIFYING",
                     reason_rule="recover-verify",
                     idem_key=f"restart-recover-verify:{issue_id}")
-            elif action == "recovery-fatal-frozen":
+            elif action in ("recovery-fatal-frozen", "recovery-orphan-exhausted"):
+                if (await self._autonomy_tier(row["repo_id"])) == "full":
+                    try:
+                        await autonomy.terminate_issue(
+                            self._store, self._gateway, row,
+                            reason=(
+                                "restart-recovery-fatal"
+                                if action == "recovery-fatal-frozen"
+                                else "restart-recovery-budget-exhausted"))
+                        return "autonomy-terminated"
+                    except Exception:
+                        logger.exception(
+                            "全托管档自主终止失败（fail-closed 回落升级）: "
+                            "issue=%s", issue_id)
                 await self._store.machine_transition(
                     issue_id, recovery_state="WAITING_HUMAN",
-                    reason_rule="root-cause-fatal",
-                    idem_key=f"restart-root-cause-fatal:{issue_id}")
-            elif action == "recovery-orphan-exhausted":
-                await self._store.machine_transition(
-                    issue_id, recovery_state="WAITING_HUMAN",
-                    reason_rule="restart-orphan-exhausted",
-                    idem_key=f"restart-orphan-exhausted:{issue_id}")
+                    reason_rule=("root-cause-fatal"
+                                 if action == "recovery-fatal-frozen"
+                                 else "restart-orphan-exhausted"),
+                    idem_key=(f"restart-root-cause-fatal:{issue_id}"
+                              if action == "recovery-fatal-frozen"
+                              else f"restart-orphan-exhausted:{issue_id}"))
             elif action == "recovery-orphan-recorded":
                 used = row.get("attempts_used") or 0
                 await self._store.append_event(

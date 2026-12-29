@@ -52,6 +52,16 @@ from app.factory.testing.models import (
 DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
                                  "auto_clean": False, "issue_discovery": True}
 
+# #71 自治档位（三选）：full=全托管 / ai-first=AI先判人兜底 / human=人决策
+AUTONOMY_TIERS: tuple[str, ...] = ("full", "ai-first", "human")
+
+# #71 全局默认档 = 全托管（共识 2：AI 干完整个工作流；新接入仓库默认
+# enabled=false，开启动作本身带确认框，是全链唯一的人为闸）
+DEFAULT_AUTONOMY_TIER = "full"
+
+# #71 每仓库并行度防御钳制（None/缺失 = 继承全局滚动上限）
+MAX_PARALLEL_LIMIT = 16
+
 # #70 测试战役状态集合（campaign / 维度 run / 缺陷三分类）
 CAMPAIGN_STATES: frozenset[str] = frozenset(
     {"running", "summarizing", "done", "failed"})
@@ -203,6 +213,13 @@ RELEASE_RULES: dict[str, frozenset[str]] = {
         "READY", "CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING",
         "WAITING_CI", "NEEDS_FIX", "MERGE_READY", "NEEDS_REBASE",
     }),
+}
+
+# #71 自主终止受控通道白名单：全托管/AI先判档失败语义（共识 3：重试耗尽 /
+# fatal / unknown → 记录 + 终止该 issue，不升级 WAITING_HUMAN）。目标固定
+# CANCELLED（终态）；与 machine_release 同范式（规则表 + CAS 守本 + 独立台账）。
+CANCEL_RULES: dict[str, frozenset[str]] = {
+    "autonomy-terminate": frozenset({"CANCELLED"}),
 }
 
 # 根因 fail-closed 集合：命中即升级 WAITING_HUMAN，永不机器恢复（ADR-0007）。
@@ -586,6 +603,62 @@ class FactoryStore:
     async def is_repo_paused(self, repo_id: str) -> bool:
         """暂停标志；未注册仓库返回 False（与 get_feature_flags 一致，不抛异常）。"""
         return bool((await self.get_feature_flags(repo_id)).get("repo_paused"))
+
+    # ---------- #71 自治档位与每仓库并行度 ----------
+    async def set_autonomy_config(self, repo_id: str, *,
+                                  tier: str | None = None,
+                                  max_parallel: int | None = None
+                                  ) -> dict[str, Any]:
+        """置自治档位 / 每仓库并行度（feature_flags 面，每轮重读热生效）。
+
+        None = 移除该键（回落全局默认档 / 全局滚动上限）；其余键保留。
+        非法档位 / 并行度 → ValueError/TypeError（端点 422 映射）。
+        """
+        p = await self.get_project(repo_id)
+        if p is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        if tier is not None and tier not in AUTONOMY_TIERS:
+            raise ValueError(
+                f"autonomy_tier 非法：{tier!r}"
+                f"（可选 {'/'.join(AUTONOMY_TIERS)}）")
+        if max_parallel is not None:
+            if not isinstance(max_parallel, int) or isinstance(max_parallel, bool):
+                raise TypeError("max_parallel 必须为整数")
+            if not 1 <= max_parallel <= MAX_PARALLEL_LIMIT:
+                raise ValueError(
+                    f"max_parallel 需在 1..{MAX_PARALLEL_LIMIT} 之间")
+        flags = dict(DEFAULT_FLAGS)
+        flags.update(p["feature_flags"])
+        if tier is None:
+            flags.pop("autonomy_tier", None)
+        else:
+            flags["autonomy_tier"] = tier
+        if max_parallel is None:
+            flags.pop("max_parallel", None)
+        else:
+            flags["max_parallel"] = max_parallel
+        await self.db.execute(
+            "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
+            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+        )
+        await self.db.commit()
+        # 归一化返回（与 get_autonomy_config 同构：tier/max_parallel/tier_explicit）
+        return await self.get_autonomy_config(repo_id)
+
+    async def get_autonomy_config(self, repo_id: str) -> dict[str, Any]:
+        """读自治配置：tier 未显式配置回落全局默认档；并行度非法值视同未配置。"""
+        p = await self.get_project(repo_id)
+        if p is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        flags = p["feature_flags"]
+        explicit = flags.get("autonomy_tier")
+        tier = explicit if explicit in AUTONOMY_TIERS else DEFAULT_AUTONOMY_TIER
+        mp = flags.get("max_parallel")
+        if (not isinstance(mp, int) or isinstance(mp, bool)
+                or not 1 <= mp <= MAX_PARALLEL_LIMIT):
+            mp = None
+        return {"tier": tier, "tier_explicit": explicit in AUTONOMY_TIERS,
+                "max_parallel": mp}
 
     # ---------- #2 P0：必需检查集合（显式声明，判绿门禁依据） ----------
     async def set_required_checks(self, repo_id: str, *,
@@ -1326,6 +1399,49 @@ class FactoryStore:
         assert got2 is not None
         return got2
 
+    async def machine_cancel(self, issue_id: str, *,
+                             reason_rule: str,
+                             idem_key: str | None = None) -> dict[str, Any]:
+        """#71 自主终止受控通道：BLOCKED → CANCELLED（终态）。
+
+        全托管/AI先判档失败语义的唯一机器出口（共识 3）：BLOCKED 是主状态
+        机终态（§6.3 无出边），常规 transition_issue 不可迁出；本通道与
+        machine_release 同范式——reason_rule 须在 CANCEL_RULES 白名单、
+        目标固定 CANCELLED、CAS 守本（并发写拒绝）、恢复台账 5 列同步清空
+        （_issue_update_sql 同语义）、独立 kind=machine_cancel 审计流水。
+        已 CANCELLED → 幂等返回当前行（重复终止安全）。
+        """
+        got = await self.get_issue(issue_id)
+        if got is None:
+            raise KeyError(f"issue not found: {issue_id}")
+        if idem_key is not None and await self._event_exists(
+                "machine_cancel", issue_id, idem_key):
+            return got
+        if got["state"] == "CANCELLED":
+            return got  # 幂等：已终止
+        if got["state"] != "BLOCKED":
+            raise IllegalTransition(
+                f"machine_cancel requires state=BLOCKED, "
+                f"got {got['state']} (issue {issue_id})")
+        targets = CANCEL_RULES.get(reason_rule)
+        if targets is None:
+            raise ValueError(f"unknown cancel rule: {reason_rule}")
+        if "CANCELLED" not in targets:
+            raise ValueError(f"cancel rule '{reason_rule}' has no target")
+        sql, params = self._issue_update_sql(issue_id, "CANCELLED", "BLOCKED")
+        cur = await self.db.execute(sql, tuple(params))
+        if (cur.rowcount or 0) != 1:
+            raise IllegalTransition(
+                f"concurrent cancel on issue {issue_id} "
+                "(state changed concurrently)")
+        await self._insert_event(
+            "machine_cancel", issue_id, "BLOCKED", "CANCELLED", idem_key,
+            result=(f"actor=machine;rule={reason_rule};to=CANCELLED"))
+        await self.db.commit()
+        got2 = await self.get_issue(issue_id)
+        assert got2 is not None
+        return got2
+
     # ---------- 事件流水 ----------
     _EVENT_COLS = (
         "event_id", "kind", "object_id", "from_state", "to_state", "idem_key",
@@ -1410,6 +1526,32 @@ class FactoryStore:
         async with self.db.execute(sql, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [dict(zip(self._EVENT_COLS, r)) for r in rows]
+
+    async def list_repo_audit(self, repo_id: str, *,
+                              kinds: list[str] | None = None,
+                              limit: int = 50) -> list[dict[str, Any]]:
+        """#71 仓库级自主处置审计视图（页面只承载查看，不设操作门）。
+
+        factory_event LEFT JOIN factory_issue（object_id=issue_id）取
+        issue 级事件；仓库级事件（object_id=repo_id，如 repo_registered /
+        repo_autonomy_updated）按 object_id 直取。kinds 可选过滤。
+        """
+        cols = self._EVENT_COLS
+        sql = (
+            f"SELECT {', '.join('e.' + c for c in cols)} "
+            "FROM factory_event e LEFT JOIN factory_issue i "
+            "ON e.object_id = i.issue_id "
+            "WHERE (i.repo_id = ? OR e.object_id = ?)"
+        )
+        params: list[Any] = [repo_id, repo_id]
+        if kinds:
+            sql += " AND e.kind IN (" + ",".join("?" for _ in kinds) + ")"
+            params.extend(kinds)
+        sql += " ORDER BY e.event_id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(cols, r)) for r in rows]
 
     async def list_all_worktrees(self) -> list[dict[str, Any]]:
         """全量 worktree 台账行（ORDER BY worktree_id；监控台消费）。"""

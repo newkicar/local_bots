@@ -212,6 +212,8 @@ async def _make_ready_issue(store: FactoryStore, gh_no: int = 1) -> str:
                                local_clone_path=CLONE, worktree_root=WTS,
                                base_ref="main")
     await store.set_feature_flags(REPO, enabled=True, issue_discovery=False)
+    # #71：人决策档固定（恢复/核对语义按既有基线，档位行为另测）
+    await store.set_autonomy_config(REPO, tier="human")
     issue = await store.register_issue(REPO, None, gh_no)
     await store.transition_issue(issue["issue_id"], "READY")
     return issue["issue_id"]

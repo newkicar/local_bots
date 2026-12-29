@@ -66,6 +66,7 @@ from app.factory.scheduler import (
     ensure_captain_identity,
     ensure_planner_identity,
     ensure_reviewer_identity,
+    resolve_factory_engine,
 )
 from app.factory.store import FactoryStore
 from app.factory.testing.campaign import CampaignError, CampaignOrchestrator
@@ -73,6 +74,7 @@ from app.factory.testing.identities import (
     ensure_coordinator_identity,
     ensure_tester_identities,
 )
+from app.factory.triage import EngineTriage
 from app.factory.unblock import (
     UnblockConflictError,
     UnblockService,
@@ -239,6 +241,14 @@ class FactoryTestingConfigPatch(BaseModel):
     patch: dict[str, Any]
 
 
+class FactoryRepoAutonomy(BaseModel):
+    # #71：每仓库自治档位与并行度（None = 移除键回落全局默认；校验在
+    # store.set_autonomy_config——非法档位 ValueError / 并行度 TypeError）
+    repo_id: str
+    tier: str | None = None
+    max_parallel: int | None = None
+
+
 def _default_engines(settings: Settings,
                      mcp_tiering: McpTiering | None = None,
                      registry: EngineRegistry | None = None) -> dict[str, EngineAdapter]:
@@ -391,11 +401,14 @@ def create_app(
             probe_url=settings.factory_gateway_probe_url,
             timeout_s=settings.ld_factory_gateway_probe_timeout_s,
             interval_s=settings.ld_factory_gateway_probe_interval_s)
+    # #71：AI 先判分诊客户端（与工厂开发任务同一 TaskManager 运行面；
+    # 引擎跟随 LD_FACTORY_ENGINE；注入失败不影响主链——分诊缺失按低置信）
+    triage = EngineTriage(tm, engine=resolve_factory_engine(None))
     # #37：验证链接入网关（PR 身份/CI 复读）与合并控制器（归还合并锁）
     recovery = RecoveryOrchestrator(
         factory_store, scheduler, unblock=unblock,
         gateway_probe=gateway_probe, reporter=reporter,
-        gateway=gateway, merges=mc)
+        gateway=gateway, merges=mc, triage=triage)
     scheduler.attach_recovery(recovery)
     dashboard = FactoryDashboard(factory_store, tm, gate, gateway)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
@@ -1246,6 +1259,55 @@ def create_app(
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         return {"repo_id": body.repo_id, "config": config}
+
+    @app.get("/api/factory/repo/autonomy", dependencies=[auth])
+    async def factory_repo_autonomy_get(
+            repo_id: str) -> dict[str, Any]:
+        """#71：每仓库自治档位与并行度读取（缺省合并后热生效视图）。"""
+        try:
+            config = await factory_store.get_autonomy_config(repo_id)
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail="project not registered")
+        return {"repo_id": repo_id, "config": config}
+
+    @app.post("/api/factory/repo/autonomy", dependencies=[auth])
+    async def factory_repo_autonomy_set(
+            body: FactoryRepoAutonomy) -> dict[str, Any]:
+        """#71：自治档位/并行度写入（None=移除键回落全局默认；非法 → 422）。
+
+        仓库未注册 → 404；非法档位 ValueError / 并行度 TypeError → 422。
+        """
+        try:
+            config = await factory_store.set_autonomy_config(
+                body.repo_id, tier=body.tier,
+                max_parallel=body.max_parallel)
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail="project not registered")
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"repo_id": body.repo_id, "config": config}
+
+    @app.get("/api/factory/audit", dependencies=[auth])
+    async def factory_audit(
+            repo_id: str | None = None,
+            kinds: str | None = None,
+            limit: int = 50) -> dict[str, Any]:
+        """#71：自主处置审计查看（页面只承载查看，不设操作门）。
+
+        repo_id 可选：给定时仓库级（issue 事件 + 仓库级事件），缺省全量。
+        kinds 逗号分隔过滤（如 autonomy_audit,delivery_report）。
+        """
+        kind_list = [k.strip() for k in kinds.split(",") if k.strip()] \
+            if kinds else None
+        if repo_id:
+            rows = await factory_store.list_repo_audit(
+                repo_id, kinds=kind_list, limit=limit)
+            return {"repo_id": repo_id, "events": rows}
+        rows = await factory_store.list_events(
+            kinds=kind_list, limit=limit)
+        return {"events": rows}
 
     @app.get("/api/events", dependencies=[auth])
     async def events() -> StreamingResponse:

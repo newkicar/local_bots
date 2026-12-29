@@ -37,18 +37,21 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
+from app.factory import autonomy
 from app.factory.checks_gate import evaluate_checks, required_app_map
 from app.factory.failure_classify import classify_failure
 from app.factory.github import GhError, redact_secrets
 from app.factory.pr_verify import verify_pr_identity
 from app.factory.scheduler import FactoryScheduler, blocked_recovery_action
 from app.factory.store import (
+    DEFAULT_AUTONOMY_TIER,
     RECOVERY_FATAL_CAUSES,
     RELEASE_RULES,
     FactoryStore,
     IllegalTransition,
     _now,
 )
+from app.factory.triage import TRIAGE_CONFIDENCE
 from app.factory.unblock import UnblockService
 
 logger = logging.getLogger(__name__)
@@ -74,6 +77,14 @@ _ENTRY_KINDS = frozenset(
     }
 )
 _FATAL_ENTRY_KINDS = frozenset({"pr_identity_rejected", "task_reconcile_fatal"})
+
+# #71 验证链基础设施类失败前缀（full 档不终止不升级，留 VERIFYING 复核）：
+# 读取失败/接线缺失属外部设施问题，issue 自身未坏；其余（身份/CI/续链）
+# 为实质失败，full 档自主终止。
+_VERIFY_INFRA_TOKENS = frozenset({
+    "pr-read-failed", "checks-read-failed", "verify-unavailable",
+    "project-missing", "checks-unconfigured",
+})
 
 
 def classify_root_cause(
@@ -136,6 +147,7 @@ class RecoveryOrchestrator:
         cooldown_s: int = DEFAULT_COOLDOWN_S,
         gateway_window_s: int = DEFAULT_GATEWAY_WINDOW_S,
         reporter: Any = None,
+        triage: Any = None,
     ) -> None:
         self._store = store
         self._scheduler = scheduler
@@ -148,9 +160,93 @@ class RecoveryOrchestrator:
         self._cooldown_s = max(0, int(cooldown_s))
         self._gateway_window_s = max(0, int(gateway_window_s))
         self._reporter = reporter
+        # #71：AI 先判分诊客户端（None = 未接入，AI 先判档按低置信升级人工）
+        self._triage = triage
         self._lock = asyncio.Lock()
         # gateway 窗口：issue_id -> (入口 event_id, 窗口起点 monotonic 秒)
         self._gateway_wait_started: dict[str, tuple[int, float]] = {}
+
+    # ---------- #71 自治档位处置 ----------
+
+    async def _tier(self, repo_id: str) -> str:
+        """仓库自治档位（每轮重读热生效；未注册仓库回落全局默认档）。"""
+        try:
+            cfg = await self._store.get_autonomy_config(repo_id)
+        except KeyError:
+            return DEFAULT_AUTONOMY_TIER
+        return cfg["tier"]
+
+    async def _terminate(self, row: dict[str, Any], *, reason: str,
+                         detail: str = "") -> dict[str, Any]:
+        """自主终止（全托管 / AI 先判高置信 terminate）：
+        CANCELLED + 自主关闭 GitHub issue + 审计 + 交付报告。"""
+        issue = await self._store.get_issue(row["issue_id"]) or row
+        result = await autonomy.terminate_issue(
+            self._store, self._gateway, issue, reason=reason, detail=detail)
+        return {"action": "terminated", "reason": reason, **result}
+
+    async def _triage_verdict(self, row: dict[str, Any], *,
+                              entry_kind: str, cause: str,
+                              context: str):
+        """AI 先判分诊（共识 4）：返回校验后的结论或 None（= 低置信）。
+
+        分诊客户端未接入 / 任务失败 / 超时 / 解析失败一律 None——
+        fail-closed 偏向人兜底。结论写自主处置审计（共识 7）。
+        """
+        if self._triage is None:
+            return None
+        proj = await self._store.get_project(row["repo_id"])
+        workspace = (proj or {}).get("local_clone_path")
+        verdict = await self._triage.classify(
+            repo_id=row["repo_id"],
+            gh_issue_number=row.get("gh_issue_number"),
+            entry_kind=entry_kind,
+            cause=cause,
+            error_text=row.get("last_root_cause"),
+            workspace=workspace,
+            context=context)
+        detail = ("verdict=unparsed(low-confidence)" if verdict is None else
+                  f"category={verdict.root_cause};"
+                  f"confidence={verdict.confidence};"
+                  f"action={verdict.action};reason={verdict.reason}")
+        await autonomy.audit(
+            self._store, row["issue_id"], row.get("state"), "triage",
+            f"cause={cause};context={context};" + detail)
+        return verdict
+
+    async def _autonomy_disposition(self, row: dict[str, Any], *,
+                                    issue_id: str, event_id: int,
+                                    entry_kind: str, cause: str,
+                                    reason: str,
+                                    allow_retry: bool) -> dict[str, Any] | None:
+        """fail-closed 决策点三档分流（共识 3/4/5）；执行完整处置闭环。
+
+        返回处置结果 dict → 调用方直接返回；返回 None → 调用方走原
+        WAITING_HUMAN 升级（人决策档 / AI 先判低置信 / 分诊不可用）。
+        - full：终止该 issue（记录根因与理由，不停全仓库）；
+        - ai-first：高置信 retry（仅 allow_retry 且 AI 改判非致命根因）
+          / terminate 自动处置，其余升级人工；
+        - human：现状（升级人工）。
+        """
+        tier = await self._tier(row["repo_id"])
+        if tier == "human":
+            return None
+        if tier == "full":
+            return await self._terminate(row, reason=reason,
+                                         detail=f"cause={cause}")
+        verdict = await self._triage_verdict(
+            row, entry_kind=entry_kind, cause=cause, context=reason)
+        if verdict is None or verdict.confidence < TRIAGE_CONFIDENCE:
+            return None  # 解析失败/低置信 → 人兜底（fail-closed）
+        if verdict.action == "terminate":
+            return await self._terminate(
+                row, reason=f"ai-triage:{reason}", detail=verdict.reason)
+        if (verdict.action == "retry" and allow_retry
+                and verdict.root_cause not in RECOVERY_FATAL_CAUSES):
+            # AI 改判非致命根因 → 按新根因走既有恢复链（预算/冷却门不变）
+            return await self._attempt_recovery(issue_id, event_id,
+                                                verdict.root_cause)
+        return None
 
     async def run_cycle(self) -> list[dict[str, Any]]:
         """一轮恢复编排（scheduler 在 poll 锁外调用）。"""
@@ -170,6 +266,10 @@ class RecoveryOrchestrator:
         此处不做台账预算过滤：预算耗尽的 issue 仍须进入编排、由 episode 逻辑
         升级 WAITING_HUMAN；在候选层过滤会让它们永远滞留 BLOCKED。致命根因
         issue 直接跳过（fail-closed，永不机器恢复）。
+
+        #71 档位扩展：全托管档「零人工决策点」——WAITING_HUMAN（历史人工
+        决策点）与致命根因行同样纳入候选，由编排器终止处置（不停全仓库）；
+        AI 先判/人决策档维持原跳过语义（人兜底）。
         """
         out: list[tuple[str, dict[str, Any]]] = []
         for project in await self._store.list_projects():
@@ -178,12 +278,15 @@ class RecoveryOrchestrator:
                 continue
             if await self._store.is_repo_paused(repo_id):
                 continue
+            full_tier = (await self._tier(repo_id)) == "full"
             for issue in await self._store.list_issues(repo_id, state="BLOCKED"):
                 rs = issue.get("recovery_state")
-                if rs is not None and rs not in (
-                        "RECOVERING", "RECOVERY_VERIFYING"):
+                if (rs is not None
+                        and rs not in ("RECOVERING", "RECOVERY_VERIFYING")
+                        and not (full_tier and rs == "WAITING_HUMAN")):
                     continue
-                if issue.get("last_root_cause") in RECOVERY_FATAL_CAUSES:
+                if issue.get("last_root_cause") in RECOVERY_FATAL_CAUSES \
+                        and not full_tier:
                     continue
                 out.append((issue["issue_id"], issue))
         return out
@@ -206,10 +309,13 @@ class RecoveryOrchestrator:
     async def _process_locked(
         self, issue_id: str, row: dict[str, Any]
     ) -> dict[str, Any]:
-        if row.get("recovery_state") == "RECOVERING":
+        rs = row.get("recovery_state")
+        if rs == "RECOVERING":
             return await self._episode_gate(issue_id, row)
-        if row.get("recovery_state") == "RECOVERY_VERIFYING":
+        if rs == "RECOVERY_VERIFYING":
             return await self._verify_gate(issue_id, row)
+        if rs == "WAITING_HUMAN":
+            return await self._resolve_waiting_human(issue_id, row)
         entry = await self._entry_info(issue_id)
         if entry is None:
             return {"action": "skipped", "reason": "no-entry-event"}
@@ -222,11 +328,25 @@ class RecoveryOrchestrator:
         if cause != "transient-gateway":
             self._gateway_wait_started.pop(issue_id, None)
         if cause in RECOVERY_FATAL_CAUSES:
-            return await self._freeze_fatal(issue_id, entry["event_id"], cause)
+            return await self._escalate_fatal(issue_id, row, entry, cause)
         if cause == "transient-gateway":
-            return await self._gateway_wait(issue_id, entry["event_id"], cause)
+            return await self._gateway_wait(issue_id, row, entry["event_id"],
+                                            cause)
         return await self._attempt_recovery(
             issue_id, entry["event_id"], cause)
+
+    async def _resolve_waiting_human(self, issue_id: str,
+                                     row: dict[str, Any]) -> dict[str, Any]:
+        """#71 全托管档：历史 WAITING_HUMAN（人工决策点）→ 自主终止化解。
+
+        AI 先判/人决策档不会进入本分支（候选层已过滤）——人兜底语义保留。
+        """
+        tier = await self._tier(row["repo_id"])
+        if tier != "full":
+            return {"action": "skipped", "reason": "human-backstop"}
+        cause = row.get("last_root_cause") or "unknown"
+        return await self._terminate(
+            row, reason="waiting-human-cleared", detail=f"cause={cause}")
 
     @staticmethod
     def _error_text(
@@ -321,9 +441,30 @@ class RecoveryOrchestrator:
         pre = await self._unblock._pre_blocked_state(issue_id)
         return await self._unblock._route_redispatch(issue_id, pre, pre)
 
+    async def _escalate_fatal(self, issue_id: str, row: dict[str, Any],
+                              entry: dict[str, Any],
+                              cause: str) -> dict[str, Any]:
+        """#71 致命/未知根因三档处置（共识 3/4/5）。
+
+        full → 终止（跳过并记录，不升级人工）；ai-first → AI 分诊高置信
+        自动处置（retry/terminate），低置信/解析失败升级；human/兜底 →
+        原 WAITING_HUMAN 升级（fail-closed，ADR-0007）。
+        """
+        disp = await self._autonomy_disposition(
+            row, issue_id=issue_id, event_id=entry["event_id"],
+            entry_kind=entry["kind"], cause=cause,
+            reason="root-cause-fatal", allow_retry=True)
+        if disp is not None:
+            return disp
+        return await self._freeze_fatal(issue_id, entry["event_id"], cause)
+
     async def _freeze_fatal(self, issue_id: str, event_id: int,
                             cause: str) -> dict[str, Any]:
-        """致命/未知根因：直接 WAITING_HUMAN 升级（fail-closed，ADR-0007）。"""
+        """致命/未知根因：直接 WAITING_HUMAN 升级（fail-closed，ADR-0007）。
+
+        #71：仅人决策档与 AI 先判低置信到达此处（全托管档已在
+        _escalate_fatal 分流终止）。
+        """
         out = await self._store.machine_transition(
             issue_id, recovery_state="WAITING_HUMAN",
             recovery_fields={"last_root_cause": cause},
@@ -334,9 +475,15 @@ class RecoveryOrchestrator:
                 "cause": cause, "reported": reported,
                 "recovery_state": out.get("recovery_state")}
 
-    async def _gateway_wait(self, issue_id: str, event_id: int,
+    async def _gateway_wait(self, issue_id: str, row: dict[str, Any],
+                            event_id: int,
                             cause: str) -> dict[str, Any]:
-        """网关未恢复：等待预算窗口；窗口耗尽 → WAITING_HUMAN（fail-closed）。"""
+        """网关未恢复：等待预算窗口；窗口耗尽 → WAITING_HUMAN（fail-closed）。
+
+        #71 全托管档：网关窗口是基础设施等待（非 issue 自身失败），窗口耗尽
+        不升级人工——重置窗口继续等待并审计；网关恢复后下轮按 transient-
+        network 正常进恢复链（「不停全仓库」同样覆盖基础设施抖动场景）。
+        """
         now = time.monotonic()
         started = self._gateway_wait_started.get(issue_id)
         if started is None or started[0] != event_id:
@@ -347,6 +494,15 @@ class RecoveryOrchestrator:
         if self._gateway_window_s > 0 and elapsed < self._gateway_window_s:
             return {"action": "waiting", "reason": "transient-gateway",
                     "cause": cause, "elapsed_s": round(elapsed, 1)}
+        if (await self._tier(row["repo_id"])) == "full":
+            self._gateway_wait_started[issue_id] = (event_id, time.monotonic())
+            await autonomy.audit(
+                self._store, issue_id, row.get("state"),
+                "gateway-wait-continued",
+                f"cause={cause};window={self._gateway_window_s}s;"
+                "tier=full（基础设施等待不升级人工）")
+            return {"action": "waiting",
+                    "reason": "gateway-window-continued", "cause": cause}
         self._gateway_wait_started.pop(issue_id, None)
         out = await self._store.machine_transition(
             issue_id, recovery_state="WAITING_HUMAN",
@@ -409,6 +565,15 @@ class RecoveryOrchestrator:
             return {"action": "verifying", "attempt": count,
                     "recovery_state": out.get("recovery_state")}
         if action == "recovery-orphan-exhausted":
+            # #71：预算耗尽三档分流（full 终止 / ai-first 分诊 / human 升级）；
+            # allow_retry=False——预算已尽，AI 也不开新重试（不变量不破）
+            disp = await self._autonomy_disposition(
+                row, issue_id=issue_id, event_id=event_id,
+                entry_kind=entry["kind"],
+                cause=row.get("last_root_cause") or "unknown",
+                reason="budget-exhausted", allow_retry=False)
+            if disp is not None:
+                return disp
             out = await self._store.machine_transition(
                 issue_id, recovery_state="WAITING_HUMAN",
                 recovery_fields={"attempts_used": count,
@@ -436,6 +601,14 @@ class RecoveryOrchestrator:
                     "attempt": count}
         if action == "recovery-fatal-frozen":
             # 防御分支：run_cycle 候选已跳过致命行，保留 fail-closed 出口
+            # （#71：全托管档候选不再跳过致命行，此处三档分流兜底）
+            disp = await self._autonomy_disposition(
+                row, issue_id=issue_id, event_id=event_id,
+                entry_kind=entry["kind"],
+                cause=row.get("last_root_cause") or "unknown",
+                reason="root-cause-fatal", allow_retry=True)
+            if disp is not None:
+                return disp
             out = await self._store.machine_transition(
                 issue_id, recovery_state="WAITING_HUMAN",
                 recovery_fields={"last_root_cause": row.get("last_root_cause")},
@@ -448,7 +621,7 @@ class RecoveryOrchestrator:
         return {"action": "skipped", "reason": action, "attempt": count}
 
     async def _verify_gate(self, issue_id: str,
-                           row: dict[str, Any]) -> dict[str, Any]:
+                            row: dict[str, Any]) -> dict[str, Any]:
         """RECOVERY_VERIFYING 验证门（#37）：复读远端事实，只信外部。
 
         分支（ADR-0008 修订 / 设计文档 §4）：
@@ -461,6 +634,8 @@ class RecoveryOrchestrator:
           阻塞前主态 + redispatch 续链；任一硬失败 → WAITING_HUMAN；
           CI pending/missing/nonpass → 留 VERIFYING 下轮复核（不耗预算）。
         验证不写 recovery_attempt、不占恢复预算（复读不是重试）。
+
+        #71：硬失败的档位分流见 _verify_fail（full 终止 / 其余升级人工）。
         """
         entry = await self._entry_info(issue_id)
         if entry is None:
@@ -468,20 +643,22 @@ class RecoveryOrchestrator:
         event_id = entry["event_id"]
         pre = await self._unblock._pre_blocked_state(issue_id)
         pr_number = await self._scheduler._pr_number(issue_id)
+        #71：row 透传验证链（_verify_fail 档位分流需要 repo/状态）
         if pr_number is None:
-            return await self._verify_case_b(issue_id, event_id, pre)
-        return await self._verify_case_c(issue_id, event_id, row, pre,
+            return await self._verify_case_b(issue_id, row, event_id, pre)
+        return await self._verify_case_c(issue_id, row, event_id, pre,
                                          pr_number)
 
-    async def _verify_case_b(self, issue_id: str, event_id: int,
+    async def _verify_case_b(self, issue_id: str, row: dict[str, Any],
+                             event_id: int,
                              pre: str) -> dict[str, Any]:
         """Case B（无 PR）：放行回 DEVELOPING 续跑常规收尾链。"""
         if pre not in ("CLAIMED", "DEVELOPING", "NEEDS_FIX"):
             return await self._verify_fail(
-                issue_id, event_id, f"verify-prestate-unsupported:{pre}")
+                row, issue_id, event_id, f"verify-prestate-unsupported:{pre}")
         task = await self._scheduler.last_dev_task(issue_id)
         if task is None or task.get("status") != "completed":
-            return await self._verify_fail(issue_id, event_id,
+            return await self._verify_fail(row, issue_id, event_id,
                                            "verify-task-missing")
         try:
             await self._store.machine_release(
@@ -490,7 +667,7 @@ class RecoveryOrchestrator:
                 idem_key=f"verify-release:{issue_id}:ev{event_id}")
         except (ValueError, IllegalTransition) as exc:
             return await self._verify_fail(
-                issue_id, event_id,
+                row, issue_id, event_id,
                 "verify-release-rejected:"
                 + redact_secrets(str(exc))[-120:])
         finish = await self._scheduler.finish_dev_task(
@@ -503,54 +680,54 @@ class RecoveryOrchestrator:
                 "to_state": "DEVELOPING",
                 "pr_number": finish.get("pr_number")}
 
-    async def _verify_case_c(self, issue_id: str, event_id: int,
-                             row: dict[str, Any], pre: str,
+    async def _verify_case_c(self, issue_id: str, row: dict[str, Any],
+                             event_id: int, pre: str,
                              pr_number: int) -> dict[str, Any]:
         """Case C（有 PR）：身份复读 + CI 判定 + 合并锁，全过才放行。"""
         if self._gateway is None or self._merges is None:
-            return await self._verify_fail(issue_id, event_id,
-                                           "verify-unavailable")
+            return await self._verify_fail(
+                row, issue_id, event_id, "verify-unavailable")
         repo = row["repo_id"]
         proj = await self._store.get_project(repo)
         if proj is None:
-            return await self._verify_fail(issue_id, event_id,
-                                           "project-missing")
+            return await self._verify_fail(
+                row, issue_id, event_id, "project-missing")
         gh_no = row["gh_issue_number"]
         branch = f"factory/issue-{gh_no}"
         try:
             pr = await self._gateway.read_pr(repo, pr_number)
         except GhError as exc:
             return await self._verify_fail(
-                issue_id, event_id,
+                row, issue_id, event_id,
                 "pr-read-failed:" + redact_secrets(str(exc))[-120:])
         reasons = verify_pr_identity(pr, repo=repo, head_ref=branch,
                                      base_ref=proj["base_ref"])
         if reasons:
             return await self._verify_fail(
-                issue_id, event_id,
+                row, issue_id, event_id,
                 "identity-rejected:"
                 + redact_secrets(";".join(reasons))[-120:])
         app_map = required_app_map(proj["required_checks"]["pre_merge"])
         if not app_map:
-            return await self._verify_fail(issue_id, event_id,
-                                           "checks-unconfigured")
+            return await self._verify_fail(
+                row, issue_id, event_id, "checks-unconfigured")
         head = (pr.get("head") or {}).get("sha")
         try:
             runs = await self._gateway.read_checks(repo, head)
         except GhError:
-            return await self._verify_fail(issue_id, event_id,
-                                           "checks-read-failed")
+            return await self._verify_fail(
+                row, issue_id, event_id, "checks-read-failed")
         verdict = evaluate_checks(set(app_map), runs, expected_sha=head,
                                   app_ids=app_map)
         if not verdict["ok"]:
             if any(v == "failed" for v in verdict["problems"].values()):
-                return await self._verify_fail(issue_id, event_id,
-                                               "checks-failed")
+                return await self._verify_fail(
+                    row, issue_id, event_id, "checks-failed")
             return {"action": "waiting", "reason": "checks-pending",
                     "detail": str(verdict.get("detail") or "")[:120]}
         if pre not in RELEASE_RULES["verify-passed"]:
             return await self._verify_fail(
-                issue_id, event_id, f"release-target-unsupported:{pre}")
+                row, issue_id, event_id, f"release-target-unsupported:{pre}")
         await self._merges.release_after_verify(issue_id)
         await self._store.machine_release(
             issue_id, to_state=pre, reason_rule="verify-passed",
@@ -560,9 +737,25 @@ class RecoveryOrchestrator:
                 "to_state": pre, "pr_number": pr_number,
                 "dispatch": dispatch}
 
-    async def _verify_fail(self, issue_id: str, event_id: int,
-                           token: str) -> dict[str, Any]:
-        """验证硬失败：WAITING_HUMAN 升级 + 验证失败报告（fail-soft）。"""
+    async def _verify_fail(self, row: dict[str, Any], issue_id: str,
+                           event_id: int, token: str) -> dict[str, Any]:
+        """验证硬失败处置（#71 三档分流）。
+
+        full 档：基础设施类失败（读 PR/checks 失败、接线缺失）不升级不终止
+        ——留 VERIFYING 下轮复核（issue 自身未坏）；实质失败（身份/CI/
+        续链）→ 自主终止（机器不变量不破：绝不放行坏 PR，只终止 issue）。
+        其余档：原 WAITING_HUMAN 升级 + 验证失败报告（fail-soft）。
+        """
+        if (await self._tier(row["repo_id"])) == "full":
+            if token.startswith(tuple(_VERIFY_INFRA_TOKENS)):
+                await autonomy.audit(
+                    self._store, issue_id, row.get("state"),
+                    "verify-retry",
+                    f"token={token[:80]};tier=full（基础设施等待复核）")
+                return {"action": "waiting", "reason": "verify-infra-retry",
+                        "detail": redact_secrets(token)[:120]}
+            return await self._terminate(row, reason="verify-failed",
+                                         detail=redact_secrets(token))
         idem = f"verify-failed:{issue_id}:ev{event_id}:{token}"
         out = await self._store.machine_transition(
             issue_id, recovery_state="WAITING_HUMAN",

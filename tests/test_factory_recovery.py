@@ -65,6 +65,8 @@ async def _issue_in(
         repo_id=REPO, name="factory-test", default_branch="master",
         local_clone_path="D:/clone", worktree_root="D:/wt", base_ref="master",
     )
+    # #71：人决策档固定（保持 #36 既有升级语义 = 回归基线）
+    await s.set_autonomy_config(REPO, tier="human")
     req = await s.create_request(
         REPO, "batch", spec_ref="spec.md", idem_key=f"req:{gh}")
     issue = await s.register_issue(
@@ -307,6 +309,8 @@ async def _blocked_dev_issue(env, *, gh: int, with_task: bool = False,
                            local_clone_path=CLONE, worktree_root=WTS,
                            base_ref="master")
     await s.set_feature_flags(REPO, enabled=True, issue_discovery=False)
+    # #71：人决策档固定（保持 #36 既有升级语义 = 回归基线）
+    await s.set_autonomy_config(REPO, tier="human")
     req = await s.create_request(REPO, "batch", spec_ref="spec.md",
                                  idem_key=f"orch-req:{gh}")
     issue = await s.register_issue(REPO, req["request_id"], gh,

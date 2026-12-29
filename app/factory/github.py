@@ -275,6 +275,24 @@ class GitHubGateway:
                 f"{redact_secrets(tail)}")
         return url
 
+    async def close_issue(self, repo: str, number: int, *,
+                          comment: str | None = None,
+                          reason: str = "not_planned") -> None:
+        """#71 自主关闭 issue（全托管档策略动作；调用方负责去重与审计）。
+
+        gh issue close 幂等语义：已关闭的 issue 再关不报错（stdout 提示
+        already closed），此处照常视为成功；失败抛 GhError 由调用方兜底。
+        """
+        await self.ensure_ready()
+        args = ["issue", "close", f"{repo}#{int(number)}",
+                "--reason", reason]
+        if comment:
+            args += ["--comment", comment]
+        r = await self._runner.run(args)
+        logger.debug("gh issue close rc=%d", r.exit_code)
+        if not r.ok:
+            raise self._gh_error(args, r)
+
     # ---- PR -----------------------------------------------------------------
 
     async def find_open_pr(self, repo: str, head: str) -> dict | None:
