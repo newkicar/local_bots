@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Evidence gate for pull requests (Python counterpart of check-pr.mjs).
 
 Usage:
