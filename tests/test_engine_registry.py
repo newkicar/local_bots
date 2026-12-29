@@ -5,7 +5,7 @@
 
 验收对照：
 - ① 任意子集缺席 → 服务正常启动 + warning 日志 + engines 只含已安装引擎；
-- ② 四个全装 → codex + jarvis 注册（cline 无适配器不注册；opencode 已于 #49 接线）、#22 校验通过；
+- ② 四个全装 → codex + jarvis + opencode + cline 注册（#49 / #48 已接线）、#22 校验通过；
 - ③ 缺省引擎缺席且提交不指定 engine → 路由到优先级最高的已安装引擎并执行成功；
 - ④ 显式指定未挂载引擎 → 422（现有行为不变，绝不静默回退）；
 - ⑤ LD_DEFAULT_ENGINE 覆盖 + settings/.env.example 同步。
@@ -177,6 +177,23 @@ class TestAssemble:
         infos = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
         assert any("opencode" in m for m in infos)  # 已安装但无适配器 → 记日志不注册
 
+    def test_default_specs_cline_absent_not_registered_no_raise(self, caplog):
+        """#48 验收：默认规格表 cline 缺席 → 不注册、warning 不抛错
+        （#47 优雅降级纪律对已接入构造器的 cline 同样成立；opencode 在位
+        → #49 接线后照常注册）。"""
+        spy = _ProbeSpy({"codex", "jarvis", "opencode"})
+        reg = spy.registry(DEFAULT_ENGINE_SPECS)
+        ctx = EngineContext(
+            codex_cli="codex",
+            checkpoints_db=(Path(__file__).parent / "tmp_workspace"
+                            / "reg_cline_absent" / "checkpoints.db"),
+        )
+        with caplog.at_level(logging.WARNING, logger=REGISTRY_LOGGER):
+            engines = reg.assemble(ctx)
+        assert set(engines) == {"codex", "jarvis", "opencode"}
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("cline" in m and "未安装" in m for m in warnings)
+
     def test_no_engine_installed_no_raise(self, caplog):
         """全部缺席 → 空 dict + 逐引擎 warning，绝不抛错。"""
         spy = _ProbeSpy(set())
@@ -188,13 +205,14 @@ class TestAssemble:
         assert sum(1 for m in warnings if "未安装" in m) == 4
 
     def test_default_specs_shape(self):
-        """默认规格表：四引擎齐备；codex/jarvis/opencode 有构造器；cline 暂无适配器。"""
+        """默认规格表：四引擎齐备；codex/jarvis/opencode/cline 均有构造器
+        （opencode #49、cline #48 接线）。"""
         specs = {s.name: s for s in DEFAULT_ENGINE_SPECS}
         assert ENGINE_PRIORITY == ("jarvis", "codex", "opencode", "cline")
         assert specs["codex"].kind == "cli" and specs["codex"].build is not None
         assert specs["jarvis"].kind == "python" and specs["jarvis"].build is not None
         assert specs["opencode"].kind == "cli" and specs["opencode"].build is not None  # #49 接线
-        assert specs["cline"].kind == "cli" and specs["cline"].build is None
+        assert specs["cline"].kind == "cli" and specs["cline"].build is not None  # #48 接线
 
 
 # ---------- 缺省路由兜底 ----------
@@ -270,14 +288,14 @@ class TestAppAssembly:
             assert r.json()["engine"] == "codex"
 
     def test_all_four_installed_behavior_unchanged(self):
-        """验收②：四个全装 → codex + jarvis + opencode 注册（真实适配器；
-        cline 仍未实现不注册），#22 校验通过写元数据。"""
+        """验收②：四个全装 → codex + jarvis + opencode + cline 注册（真实适配器；
+        构造均延迟、不触 CLI），#22 校验通过写元数据。"""
         settings = _settings("reg_all4")
         spy = _spy_for(settings, {"codex", "jarvis", "opencode", "cline"})
         app = create_app(settings, engine_registry=spy.registry(DEFAULT_ENGINE_SPECS))
         with TestClient(app) as c:
             assert c.get("/api/health", headers=_headers()).status_code == 200
-        assert set(app.state.dispatcher._engines) == {"codex", "jarvis", "opencode"}
+        assert set(app.state.dispatcher._engines) == {"codex", "jarvis", "opencode", "cline"}
         # #22 校验通过（fake CLI）→ cli_metadata 照旧写入
         assert app.state.cli_metadata == {
             "cli_path": settings.ld_codex_cli, "cli_version": "0.178.0",

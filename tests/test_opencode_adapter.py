@@ -425,7 +425,7 @@ def test_registry_opencode_absent_not_registered_no_raise():
                          find_spec=_Spy(set()).find_spec)
     engines = reg.assemble(_reg_ctx())  # 不抛
     assert "opencode" not in engines
-    assert set(engines) == {"codex", "jarvis"}  # cline 未实现（build=None）不注册
+    assert set(engines) == {"codex", "jarvis", "cline"}  # cline 已接入（#48）照常注册
 
 
 def test_registry_opencode_present_registers_adapter():
