@@ -53,6 +53,7 @@ from app.adapters._runtime import (
 )
 from app.adapters.base import (
     EngineAdapter,
+    EngineCapabilities,
     EngineError,
     RunHooks,
     SpawnFn,
@@ -160,7 +161,7 @@ class OpenCodeAdapter(EngineAdapter):
         self._cli = cli
         self._spawn = spawn  # 注入后跳过 shutil.which 检查（可测试）
 
-    def capabilities(self) -> dict[str, Any]:
+    def capabilities(self) -> EngineCapabilities:
         """能力面如实上报（#49）：opencode run 有 --agent <name>（具名 agent），
         但本适配器能力面仍只报 default：
 

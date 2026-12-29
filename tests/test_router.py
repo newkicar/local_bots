@@ -153,7 +153,7 @@ async def test_secretary_router_wiring():
     await tm.open()
 
     class _StubDispatcher:
-        _engines: ClassVar[dict] = {"fake": object(), "codex": object(), "jarvis": object()}
+        engine_names: ClassVar[set[str]] = {"fake", "codex", "jarvis"}
 
     sec = Secretary(tm, _StubDispatcher(), settings, router=None)
     out = await sec._submit("显式 agent", None, None, False, session=False, agent_id="jarvis:default")

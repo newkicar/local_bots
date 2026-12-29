@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from app.adapters.base import EngineCapabilities
 from app.adapters.registry import (
     DEFAULT_ENGINE_SPECS,
     EngineContext,
@@ -73,7 +74,8 @@ from app.factory.worktrees import (
 )
 from app.settings import get_settings
 from app.submission import SubmissionService
-from app.task_manager import InvalidTransition, TaskManager, _now
+from app.task_manager import InvalidTransition, TaskManager
+from app.timeutil import now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -94,21 +96,22 @@ def _factory_engine_context() -> EngineContext:
         return EngineContext()
 
 
-def _default_engine_capabilities() -> Callable[[str], dict[str, Any]]:
+def _default_engine_capabilities() -> Callable[[str], EngineCapabilities]:
     """#50 能力读取缺省：经 registry 规格惰性构造适配器并读 capabilities()。
 
     构造器轻量（无 I/O、无副作用；registry 纪律：延迟导入真实适配器，
     模块加载不依赖引擎安装状态）。构造失败 / 未登记 → 空 dict；
     读取方（can_resume）按 .get("thread_resume", False) 保守缺省为假——
     回退新建任务，绝不盲目 resume。结果按引擎缓存。
+    返回类型即 base.EngineCapabilities 契约（#94：键集与值类型单点）。
     """
-    cache: dict[str, dict[str, Any]] = {}
+    cache: dict[str, EngineCapabilities] = {}
 
-    def caps(engine: str) -> dict[str, Any]:
+    def caps(engine: str) -> EngineCapabilities:
         eng = _norm_engine(engine)
         if eng in cache:
             return cache[eng]
-        result: dict[str, Any] = {}
+        result: EngineCapabilities = {}
         try:
             spec = next((s for s in DEFAULT_ENGINE_SPECS if s.name == eng), None)
             if spec is not None and spec.build is not None:
@@ -293,7 +296,7 @@ class FactoryScheduler:
                  recovery: Any = None,
                  engine: str | None = None,
                  submission: SubmissionService,
-                 engine_capabilities: Callable[[str], dict[str, Any]] | None = None,
+                 engine_capabilities: Callable[[str], EngineCapabilities] | None = None,
                  ) -> None:
         self._store = store
         self._gateway = gateway
@@ -1546,7 +1549,7 @@ class FactoryScheduler:
         if run_id is not None:
             await self._task_manager.transition_run(
                 run_id, "failed", from_states=set(_ORPHAN_TASK_STATES),
-                error=detail, finished_at=_now())
+                error=detail, finished_at=now_iso())
         changed = await self._task_manager.transition_task(
             task_id, "failed", from_states=set(_ORPHAN_TASK_STATES),
             error=detail)

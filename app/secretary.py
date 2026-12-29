@@ -137,7 +137,11 @@ class Secretary:
         self._agent = None
         self._factory_intake = None  # 票 20：工厂 intake（set_factory_intake 注入；None=未接线）
         self._factory_status = None  # #46 子单 E：工厂状态源（set_factory_status 注入；None=未接线）
-        self._engine_names: set[str] = set(getattr(dispatcher, "_engines", {}))
+        # #94：引擎名走 Dispatcher 公共属性 engine_names（不再私入 _engines）；
+        # dispatcher 可为 None（仅用发现/摘要能力的测试接线）→ 空集保守拒绝
+        self._engine_names: set[str] = (
+            set(dispatcher.engine_names) if dispatcher is not None else set()
+        )
         # 授权目录根（normcase + resolve；Windows 大小写不敏感的包含判定）
         self._roots: list[Path] = [
             Path(os.path.normcase(str(p))).resolve() for p in settings.authorized_dirs

@@ -10,10 +10,11 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
 from typing import Any
 
 import aiosqlite
+
+from app.timeutil import now_iso
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations(
@@ -37,10 +38,6 @@ CREATE TABLE IF NOT EXISTS conversation_tasks(
     PRIMARY KEY(conversation_id, task_id)
 );
 """
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 class ConversationStore:
@@ -67,7 +64,7 @@ class ConversationStore:
     # ---------- 对话 ----------
     async def create(self, title: str | None = None) -> dict[str, Any]:
         cid = "C" + uuid.uuid4().hex[:12]
-        ts = _now()
+        ts = now_iso()
         async with self.db.execute(
             "INSERT INTO conversations(conversation_id, title, created_at, updated_at) VALUES(?,?,?,?)",
             (cid, title, ts, ts),
@@ -115,7 +112,7 @@ class ConversationStore:
         }
 
     async def append_message(self, conversation_id: str, role: str, content: str) -> None:
-        ts = _now()
+        ts = now_iso()
         exists = False
         async with self.db.execute(
             "SELECT 1 FROM conversations WHERE conversation_id=?", (conversation_id,)
@@ -183,7 +180,7 @@ class ConversationStore:
     async def set_summary(self, conversation_id: str, summary: str) -> None:
         async with self.db.execute(
             "UPDATE conversations SET summary=?, updated_at=? WHERE conversation_id=?",
-            (summary, _now(), conversation_id),
+            (summary, now_iso(), conversation_id),
         ):
             pass
         await self.db.commit()

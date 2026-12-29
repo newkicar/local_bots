@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.settings import Settings
-from app.task_manager import TaskManager, _now
+from app.task_manager import TaskManager
+from app.timeutil import now_iso
 from tests.fakes import FakeEngine
 from tests.test_api_skeleton import _headers, _settings, _submit, _wait_terminal
 
@@ -34,7 +35,7 @@ def _seed_running(settings: Settings, tid: str, rid: str) -> None:
     async def _run() -> None:
         tm = TaskManager(settings.tasks_db_path)
         await tm.open()
-        await tm.transition_run(rid, "running", started_at=_now())
+        await tm.transition_run(rid, "running", started_at=now_iso())
         await tm.transition_task(tid, "running")
         await tm.close()
 

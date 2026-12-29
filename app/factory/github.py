@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import subprocess
 from typing import Literal, Protocol
@@ -97,12 +96,13 @@ def _parse_json_docs(raw: str) -> list[object]:
 class SubprocessGhRunner:
     """默认 runner：本机 gh 子过程（凭据由 gh keyring 持有，本过程不注入任何 token）。
 
-    二进制解析顺序：构造注入 gh_bin > 环境变量 LD_FACTORY_GH_BIN（完整路径；
-    服务进程 PATH 可能不含 gh，启动时用它钉死位置）> PATH 上的 gh。
+    二进制解析顺序：构造注入 gh_bin > PATH 上的 gh（#94：LD_FACTORY_GH_BIN 钉位
+    归位 Settings.ld_factory_gh_bin，由组合根 main.py 经本构造参数注入；
+    本模块不直读环境变量——.env.example 纪律单点）。
     """
 
     def __init__(self, gh_bin: str | None = None) -> None:
-        self._gh = gh_bin or os.environ.get("LD_FACTORY_GH_BIN") or "gh"
+        self._gh = gh_bin or "gh"
 
     async def run(self, args: list[str], *, timeout: float = 60.0) -> GhResult:
         # Python 3.14 Windows proactor：create_subprocess_exec 报 WinError 5（实测），

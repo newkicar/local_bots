@@ -18,8 +18,10 @@ from app.factory.github import (
     GhMissingError,
     GhResult,
     GitHubGateway,
+    SubprocessGhRunner,
     redact_secrets,
 )
+from app.settings import Settings
 
 REPO = "newkicar/local-dots-factory-test"
 
@@ -238,32 +240,42 @@ async def test_default_runner_version_smoke():
     assert r.ok and "gh version" in r.stdout
 
 
-# 8b. gh 二进制解析（LD_FACTORY_GH_BIN 钉位，服务进程 PATH 无关） -------------------
+# 8b. gh 二进制解析（#94：LD_FACTORY_GH_BIN 归位 Settings；runner 只认构造注入） ----
 
 
-def test_subprocess_runner_default_gh_from_path(monkeypatch):
-    monkeypatch.delenv("LD_FACTORY_GH_BIN", raising=False)
-    from app.factory.github import SubprocessGhRunner
+def test_subprocess_runner_default_gh_from_path():
+    """无注入 → PATH 上的 gh（runner 不再直读环境变量，#94）。"""
     assert SubprocessGhRunner()._gh == "gh"
 
 
-def test_subprocess_runner_env_bin_wins(monkeypatch):
-    monkeypatch.setenv("LD_FACTORY_GH_BIN", "D:/bin/gh.exe")
-    from app.factory.github import SubprocessGhRunner
-    assert SubprocessGhRunner()._gh == "D:/bin/gh.exe"
-
-
-def test_subprocess_runner_injected_bin_wins_over_env(monkeypatch):
-    monkeypatch.setenv("LD_FACTORY_GH_BIN", "D:/bin/gh.exe")
-    from app.factory.github import SubprocessGhRunner
+def test_subprocess_runner_injected_bin():
+    """构造注入完整路径 → 钉位生效（优先级高于 PATH）。"""
     assert SubprocessGhRunner(gh_bin="D:/other/gh.exe")._gh == "D:/other/gh.exe"
 
 
-async def test_subprocess_runner_env_bin_spawn_failure_reported(monkeypatch):
-    """钉到不存在的完整路径 → 127 not found（证明 runner 真的用了 env 路径而非 PATH）。"""
-    monkeypatch.setenv("LD_FACTORY_GH_BIN", "Z:/definitely/missing/gh.exe")
-    from app.factory.github import SubprocessGhRunner
-    r = await SubprocessGhRunner().run(["--version"], timeout=10.0)
+def test_settings_gh_bin_from_env(monkeypatch):
+    """#94：LD_FACTORY_GH_BIN 环境变量 → Settings.ld_factory_gh_bin（.env.example 纪律单点）。"""
+    monkeypatch.setenv("LD_FACTORY_GH_BIN", "D:/bin/gh.exe")
+    assert Settings(_env_file=None).ld_factory_gh_bin == "D:/bin/gh.exe"
+
+
+def test_settings_gh_bin_default_empty(monkeypatch):
+    """未配置 → 空串（main.py 据此回退 PATH 解析 "gh"）。"""
+    monkeypatch.delenv("LD_FACTORY_GH_BIN", raising=False)
+    assert Settings(_env_file=None).ld_factory_gh_bin == ""
+
+
+def test_env_example_documents_gh_bin():
+    """.env.example 同步收录 LD_FACTORY_GH_BIN（#94 验收）。"""
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+    assert "LD_FACTORY_GH_BIN=" in text
+
+
+async def test_subprocess_runner_injected_bin_spawn_failure_reported():
+    """钉到不存在的完整路径 → 127 not found（证明 runner 真的用了注入路径而非 PATH）。"""
+    r = await SubprocessGhRunner(gh_bin="Z:/definitely/missing/gh.exe").run(
+        ["--version"], timeout=10.0)
     assert not r.ok and r.exit_code == 127
     assert "gh executable not found" in r.stderr
 

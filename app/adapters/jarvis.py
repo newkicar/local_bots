@@ -34,6 +34,7 @@ from langgraph.types import Command
 
 from app.adapters.base import (
     EngineAdapter,
+    EngineCapabilities,
     EngineError,
     RunHooks,
     RunSuspended,
@@ -75,7 +76,7 @@ class JarvisAdapter(EngineAdapter):
 
         return create_jarvis(workspace, checkpointer)
 
-    def capabilities(self) -> dict[str, Any]:
+    def capabilities(self) -> EngineCapabilities:
         """能力面如实上报（票 09）：Jarvis 仅一个公开入口 create_jarvis(workspace, checkpointer)。
 
         - agent_discovery=False：无 user 级 agent/profile 发现来源（ticket 03 provider

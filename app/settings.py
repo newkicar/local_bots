@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     # issue 滞留原状态并记原因，不自动回退其它引擎（app/factory/scheduler.py）
     ld_factory_engine: str = "codex"
 
+    # #94：工厂 gh 二进制完整路径钉选（LD_FACTORY_GH_BIN 归位 Settings——
+    # .env.example 纪律单点，github.py 不再直读环境变量）；
+    # 空 = PATH 解析；服务进程 PATH 可能不含 gh，启动时以完整路径钉死
+    # （app/main.py 组合根注入 SubprocessGhRunner）
+    ld_factory_gh_bin: str = ""
+
     # 票 07：agent 启动 sync 开关（默认开；sync 失败不阻断启动，仅记日志）
     ld_agent_sync_on_startup: bool = True
 

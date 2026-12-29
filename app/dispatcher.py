@@ -19,8 +19,8 @@ from app.task_manager import (
     InvalidTransition,
     ResultApplier,
     TaskManager,
-    _now,
 )
+from app.timeutil import now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,12 @@ class Dispatcher:
     @property
     def shutdown(self) -> bool:
         return self._shutdown
+
+    @property
+    def engine_names(self) -> set[str]:
+        """已挂载引擎名集合（公共只读视图，#94）：secretary 等调用方
+        依此判引擎可用性，不再私入 _engines；返回副本，外部改动不伤内部。"""
+        return set(self._engines)
 
     def start(self) -> None:
         """必须跑在运行中的事件循环内（FastAPI lifespan 调起）。幂等。"""
@@ -176,7 +182,7 @@ class Dispatcher:
             await self._tm.transition_run(run["run_id"], "cancelled", error="task no longer active")
             return
         if run["state"] != "running":
-            await self._tm.transition_run(run["run_id"], "running", started_at=_now())
+            await self._tm.transition_run(run["run_id"], "running", started_at=now_iso())
         try:
             result = await engine.execute(task, run, thread, hooks, resume_note=resume_note)
         except RunSuspended as s:
@@ -273,7 +279,7 @@ class Dispatcher:
             await asyncio.sleep(0.2)
         if self._shutdown:
             raise RuntimeError("dispatcher 已关停")
-        await self._tm.transition_run(run_id, "running", started_at=_now())
+        await self._tm.transition_run(run_id, "running", started_at=now_iso())
         await self._tm.transition_task(run["task_id"], "running")
         self._execs[run_id] = asyncio.get_running_loop().create_task(
             self._drive(run_id, resume_note)
@@ -308,6 +314,3 @@ class Dispatcher:
         if path is not None:
             effect["path"] = path
         await self._tm.append_side_effect(run_id, effect)
-
-    async def request_operation(self, hooks: RunHooks, kind: str, path: str, detail: str = "") -> None:
-        """敏感操作预审批：票 03 在此接 Blacklist 判定；命中则抛 RunSuspended。"""
