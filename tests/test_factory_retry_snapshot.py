@@ -8,7 +8,11 @@ from typing import Any
 
 import pytest
 
-from app.agents.catalog import AgentCatalog
+from app.agents.catalog import (
+    AgentCatalog,
+    ensure_captain_identity,
+    ensure_reviewer_identity,
+)
 from app.factory.github import GitHubGateway
 from app.factory.retry_snapshot import (
     build_worktree_snapshot,
@@ -18,8 +22,6 @@ from app.factory.retry_snapshot import (
 from app.factory.scheduler import (
     FactoryScheduler,
     captain_instruction,
-    ensure_captain_identity,
-    ensure_reviewer_identity,
 )
 from app.factory.store import FactoryStore
 from app.factory.worktrees import GitResult, WorktreeManager

@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from app.factory.scheduler import resolve_factory_engine
+from app.agents.catalog import resolve_factory_engine
 
 logger = logging.getLogger(__name__)
 

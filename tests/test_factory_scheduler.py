@@ -22,14 +22,16 @@ from urllib.parse import unquote
 
 import pytest
 
-from app.agents.catalog import AgentCatalog
+from app.agents.catalog import (
+    AgentCatalog,
+    ensure_captain_identity,
+    ensure_reviewer_identity,
+)
 from app.dispatcher import Dispatcher
 from app.factory.dependency import DependencyError, DependencyGate
 from app.factory.github import GhResult, GitHubGateway
 from app.factory.scheduler import (
     FactoryScheduler,
-    ensure_captain_identity,
-    ensure_reviewer_identity,
 )
 from app.factory.store import FactoryStore
 from app.factory.unblock import UnblockService
@@ -1107,7 +1109,7 @@ class TestT11ReviewerIdentity:
     """验收框 3：评审者与开发者 AgentCatalog 身份不同（合并不信任作者自评）。"""
 
     async def test_reviewer_descriptor_differs_from_captain(self, store, tm, catalog):
-        from app.factory.scheduler import (
+        from app.agents.catalog import (
             CAPTAIN_AGENT_ID,
             REVIEWER_AGENT_ID,
             ensure_captain_identity,

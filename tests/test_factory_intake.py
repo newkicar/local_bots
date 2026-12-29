@@ -24,9 +24,10 @@ from contextlib import asynccontextmanager
 
 from fastapi.testclient import TestClient
 
+from app.agents.catalog import PLANNER_AGENT_ID
 from app.factory.github import GhResult, GitHubGateway
 from app.factory.intake import IntakeService, parse_plan
-from app.factory.scheduler import PLANNER_AGENT_ID, planner_instruction
+from app.factory.scheduler import planner_instruction
 from app.factory.store import FactoryStore
 from app.main import create_app
 from app.secretary import Secretary

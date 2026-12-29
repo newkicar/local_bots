@@ -28,17 +28,14 @@ from typing import Any
 
 import pytest
 
-from app.agents.catalog import AgentCatalog
-from app.factory.github import GitHubGateway
-from app.factory.intake import IntakeService
-from app.factory.scheduler import (
+from app.agents.catalog import (
     CAPTAIN_AGENT_ID,
     CAPTAIN_DESCRIPTOR,
     PLANNER_AGENT_ID,
     PLANNER_DESCRIPTOR,
     REVIEWER_AGENT_ID,
     REVIEWER_DESCRIPTOR,
-    FactoryScheduler,
+    AgentCatalog,
     build_captain_descriptor,
     build_planner_descriptor,
     build_reviewer_descriptor,
@@ -50,6 +47,9 @@ from app.factory.scheduler import (
     resolve_factory_engine,
     reviewer_agent_id,
 )
+from app.factory.github import GitHubGateway
+from app.factory.intake import IntakeService
+from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
@@ -121,17 +121,17 @@ class TestResolveFactoryEngine:
         assert resolve_factory_engine("codex") == "codex"
 
     def test_follows_settings(self, monkeypatch):
-        monkeypatch.setattr("app.factory.scheduler.get_settings",
+        monkeypatch.setattr("app.agents.catalog.get_settings",
                             lambda: _settings("jarvis"))
         assert resolve_factory_engine() == "jarvis"
 
     def test_default_codex(self, monkeypatch):
-        monkeypatch.setattr("app.factory.scheduler.get_settings",
+        monkeypatch.setattr("app.agents.catalog.get_settings",
                             lambda: _settings("codex"))
         assert resolve_factory_engine() == "codex"
 
     def test_empty_settings_falls_back_codex(self, monkeypatch):
-        monkeypatch.setattr("app.factory.scheduler.get_settings",
+        monkeypatch.setattr("app.agents.catalog.get_settings",
                             lambda: _settings("   "))
         assert resolve_factory_engine() == "codex"
 
@@ -140,7 +140,7 @@ class TestResolveFactoryEngine:
         def _boom():
             raise RuntimeError("settings unavailable")
 
-        monkeypatch.setattr("app.factory.scheduler.get_settings", _boom)
+        monkeypatch.setattr("app.agents.catalog.get_settings", _boom)
         assert resolve_factory_engine() == "codex"
 
 
@@ -207,7 +207,7 @@ class TestIdentityGeneralization:
 
     async def test_ensure_identity_follows_settings(self, catalog, monkeypatch):
         # 验收②：无显式入参 → 跟随 LD_FACTORY_ENGINE 配置
-        monkeypatch.setattr("app.factory.scheduler.get_settings",
+        monkeypatch.setattr("app.agents.catalog.get_settings",
                             lambda: _settings("opencode"))
         await ensure_planner_identity(catalog)
         pla = await catalog.get_agent("opencode:planner")
@@ -548,7 +548,7 @@ class TestIntakePlannerEngine:
 
     async def test_planner_follows_settings(self, store, tm, monkeypatch):
         # 验收②：无显式入参 → 跟随 LD_FACTORY_ENGINE 配置
-        monkeypatch.setattr("app.factory.scheduler.get_settings",
+        monkeypatch.setattr("app.agents.catalog.get_settings",
                             lambda: _settings("opencode"))
         task = await _attach_planner(store, tm, engine_kw={})
         assert task["engine"] == "opencode"

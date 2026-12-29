@@ -28,8 +28,9 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from app.agents.catalog import resolve_factory_engine
 from app.factory.github import GhError, GitHubGateway, redact_secrets
-from app.factory.scheduler import compute_sandbox_root, resolve_factory_engine
+from app.factory.scheduler import compute_sandbox_root
 from app.factory.testing.gates import (
     build_summary,
     classify_defect,
