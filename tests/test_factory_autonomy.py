@@ -866,7 +866,8 @@ async def test_ai_first_budget_exhausted_never_retries(orch_env):
         await env.store.append_event(
             "recovery_attempt", iid, "BLOCKED", "BLOCKED",
             idem_key=f"recovery-attempt:{iid}:ev{eid}:n{n}",
-            result=f"cause=transient-network;n={n}")
+            result=f"cause=transient-network;n={n}",
+            episode_id=eid, attempt_no=n)
     await env.store.machine_transition(
         iid, recovery_state="RECOVERING",
         recovery_fields={"attempts_used": 2, "attempts_total": 3,
@@ -891,7 +892,8 @@ async def test_full_tier_budget_exhausted_terminates(orch_env):
         await env.store.append_event(
             "recovery_attempt", iid, "BLOCKED", "BLOCKED",
             idem_key=f"recovery-attempt:{iid}:ev{eid}:n{n}",
-            result=f"cause=transient-network;n={n}")
+            result=f"cause=transient-network;n={n}",
+            episode_id=eid, attempt_no=n)
     await env.store.machine_transition(
         iid, recovery_state="RECOVERING",
         recovery_fields={"attempts_used": 2, "attempts_total": 3,

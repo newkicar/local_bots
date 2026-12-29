@@ -17,7 +17,8 @@
 
 预算三维：
 - per-issue attempts：默认 3，单一恢复 episode 内 recovery_attempt 事件计数为
-  权威（幂等键带 :ev{eid}:n{n} 后缀），不跨 episode 累加
+  权威（#89：episode/attempt 语义经事件类型化列 episode_id / attempt_no
+  承载，计数读列不解析幂等键键面），不跨 episode 累加
 - 全局并发 cap：默认 2，库内 RECOVERING 子状态计数
 - 根因冷却：默认 600 秒，同根因短周期内不重复派发
 
@@ -25,9 +26,12 @@
 幂等键重放时 machine_transition 返回当前行而不重放应用，故调用后必须后置校验。
 gateway 窗口为进程内内存态（重启即失忆，fail-closed 偏向等待），持久化后续 §5。
 
-调度器接线：scheduler 以 duck typing 注入本编排器（避免 scheduler→recovery 顶层
-反向 import），并在 poll 锁外调用——恢复链内 retry_dev_task 取同一把 _poll_lock，
-持锁调用会自死锁。
+#89 路由收拢：根因规则表 classify_root_cause 与恢复幂等键格式归
+app/factory/routing.py（单一 owner）；重派路由表经 BlockedIssueRouter
+命名公共接口消费（人工解阻与机器恢复共用同一张表），不再私入
+unblock 私有方法。调度器接线：scheduler 以 duck typing 注入本编排器
+（避免 scheduler→recovery 顶层反向 import），并在 poll 锁外调用——恢复链内
+retry_dev_task 取同一把 _poll_lock，持锁调用会自死锁。
 """
 from __future__ import annotations
 
@@ -38,11 +42,23 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.factory import autonomy
+from app.factory.branch_names import issue_branch
 from app.factory.checks_gate import evaluate_checks, required_app_map
-from app.factory.failure_classify import classify_failure
 from app.factory.github import GhError, redact_secrets
 from app.factory.pr_verify import verify_pr_identity
-from app.factory.scheduler import FactoryScheduler, blocked_recovery_action
+from app.factory.routing import (
+    BlockedIssueRouter,
+    blocked_recovery_action,
+    budget_exhausted_key,
+    classify_root_cause,
+    gateway_window_exhausted_key,
+    recover_verify_key,
+    recovery_attempt_key,
+    root_cause_fatal_key,
+    verify_failed_key,
+    verify_release_key,
+)
+from app.factory.scheduler import FactoryScheduler
 from app.factory.store import (
     DEFAULT_AUTONOMY_TIER,
     RECOVERY_FATAL_CAUSES,
@@ -51,7 +67,6 @@ from app.factory.store import (
     IllegalTransition,
 )
 from app.factory.triage import TRIAGE_CONFIDENCE, TriageUnavailable
-from app.factory.unblock import UnblockService
 from app.timeutil import now_iso
 
 logger = logging.getLogger(__name__)
@@ -76,7 +91,6 @@ _ENTRY_KINDS = frozenset(
         "restart_recovery_orphan",
     }
 )
-_FATAL_ENTRY_KINDS = frozenset({"pr_identity_rejected", "task_reconcile_fatal"})
 
 # #71 验证链基础设施类失败前缀（full 档不终止不升级，留 VERIFYING 复核）：
 # 读取失败/接线缺失属外部设施问题，issue 自身未坏；其余（身份/CI/续链）
@@ -87,44 +101,14 @@ _VERIFY_INFRA_TOKENS = frozenset({
 })
 
 
-def classify_root_cause(
-    *,
-    entry_kind: str,
-    error_text: str | None,
-    gateway_up: bool,
-) -> str:
-    """规则表根因判定（纯函数、fail-closed，优先级从高到低）。
-
-    1. 致命入口 kind（pr_identity_rejected / task_reconcile_fatal）→ fatal-security
-       （ADR-0007：即使错误文本看似瞬时也永不恢复）
-    2. task_retry_exhausted → retry-exhausted（#18 快照「接着做」resume）
-    3. 错误文本命中致命模式 → fatal-security
-    4. 错误文本命中瞬时模式 → gateway 已恢复 transient-network / 未恢复 transient-gateway
-    5. restart_recovery_orphan 入口（未命中上述）→ restart-orphan
-    6. 其余 → unknown（永不机器恢复，fail-closed）
-    """
-    if entry_kind in _FATAL_ENTRY_KINDS:
-        return "fatal-security"
-    if entry_kind == "task_retry_exhausted":
-        return "retry-exhausted"
-    cls = classify_failure(error_text)
-    if cls == "fatal":
-        return "fatal-security"
-    if cls == "transient":
-        return "transient-network" if gateway_up else "transient-gateway"
-    if entry_kind == "restart_recovery_orphan":
-        return "restart-orphan"
-    return "unknown"
-
-
 class RecoveryOrchestrator:
     """有界恢复循环：扫描 BLOCKED 候选 → 根因判定 → 创建恢复任务。
 
     机器恢复绝不直接迁移 BLOCKED 到主态（ADR-0008 §2）：只经
     store.machine_transition 写恢复子态（RECOVERING / RECOVERY_VERIFYING /
-    WAITING_HUMAN），并复用 unblock 既有重派路由表重新驱动既有开发链；
-    issue 经主状态机既有边自然前进。恢复任务与原执行者不并发修改同一现场
-    （原任务非终态时等待，见 _episode_gate）。
+    WAITING_HUMAN），并经 #89 路由表（routing.BlockedIssueRouter，命名公共
+    接口）重新驱动既有开发链；issue 经主状态机既有边自然前进。恢复任务与原
+    执行者不并发修改同一现场（原任务非终态时等待，见 _episode_gate）。
 
     #37 验证链（ADR-0008 修订）：RECOVERY_VERIFYING 子态经 _verify_gate
     复读远端事实（PR 身份 6 项 + checks_gate + 合并锁），全过才经
@@ -138,7 +122,7 @@ class RecoveryOrchestrator:
         store: FactoryStore,
         scheduler: FactoryScheduler,
         *,
-        unblock: UnblockService | None = None,
+        router: BlockedIssueRouter | None = None,
         gateway_probe: Any = None,
         gateway: Any = None,
         merges: Any = None,
@@ -151,7 +135,9 @@ class RecoveryOrchestrator:
     ) -> None:
         self._store = store
         self._scheduler = scheduler
-        self._unblock = unblock or UnblockService(store, scheduler)
+        # #89：重派路由表经命名公共接口注入（默认内部构建；测试可注入
+        # 假路由验证调用契约——原 unblock 私入参数退役）
+        self._router = router or BlockedIssueRouter(store, scheduler)
         self._gateway_probe = gateway_probe
         self._gateway = gateway
         self._merges = merges
@@ -398,12 +384,11 @@ class RecoveryOrchestrator:
         return best
 
     async def _episode_count(self, issue_id: str, event_id: int) -> int:
-        """恢复 episode 内尝试的权威计数（幂等前缀 recovery-attempt:{iid}:ev{eid}:n）。"""
+        """恢复 episode 内尝试的权威计数（#89：读类型化列 episode_id，
+        幂等键键面解析退役；历史行经 store 迁移回填同列）。"""
         evs = await self._store.list_events(
             object_ids=[issue_id], kinds=["recovery_attempt"], limit=500)
-        prefix = f"recovery-attempt:{issue_id}:ev{event_id}:n"
-        return sum(1 for ev in evs
-                   if str(ev.get("idem_key") or "").startswith(prefix))
+        return sum(1 for ev in evs if ev.get("episode_id") == event_id)
 
     async def _cooldown_active(self, issue_id: str, event_id: int) -> bool:
         """根因冷却：同 episode 最近一次 recovery_attempt 在冷却期内则不再派发。"""
@@ -411,10 +396,8 @@ class RecoveryOrchestrator:
             return False
         evs = await self._store.list_events(
             object_ids=[issue_id], kinds=["recovery_attempt"], limit=50)
-        prefix = f"recovery-attempt:{issue_id}:ev{event_id}:n"
         latest = next(
-            (ev for ev in evs
-             if str(ev.get("idem_key") or "").startswith(prefix)), None)
+            (ev for ev in evs if ev.get("episode_id") == event_id), None)
         if latest is None:
             return False
         try:
@@ -453,9 +436,9 @@ class RecoveryOrchestrator:
             return False
 
     async def _redispatch(self, issue_id: str) -> dict[str, Any]:
-        """复用 unblock 既有重派路由表（不造新派发路径）。"""
-        pre = await self._unblock._pre_blocked_state(issue_id)
-        return await self._unblock._route_redispatch(issue_id, pre, pre)
+        """复用 #89 路由表（BlockedIssueRouter 公共接口；不造新派发路径）。"""
+        pre = await self._router.pre_blocked_state(issue_id)
+        return await self._router.route_redispatch(issue_id, pre, pre)
 
     async def _escalate_fatal(self, issue_id: str, row: dict[str, Any],
                               entry: dict[str, Any],
@@ -485,7 +468,8 @@ class RecoveryOrchestrator:
             issue_id, recovery_state="WAITING_HUMAN",
             recovery_fields={"last_root_cause": cause},
             reason_rule="root-cause-fatal",
-            idem_key=f"root-cause-fatal:{issue_id}:ev{event_id}")
+            idem_key=root_cause_fatal_key(issue_id, event_id),
+            episode_id=event_id)
         reported = await self._report(issue_id)
         return {"action": "escalated", "reason": "root-cause-fatal",
                 "cause": cause, "reported": reported,
@@ -524,7 +508,8 @@ class RecoveryOrchestrator:
             issue_id, recovery_state="WAITING_HUMAN",
             recovery_fields={"last_root_cause": cause},
             reason_rule="budget-exhausted",
-            idem_key=f"gateway-window-exhausted:{issue_id}:ev{event_id}")
+            idem_key=gateway_window_exhausted_key(issue_id, event_id),
+            episode_id=event_id)
         reported = await self._report(issue_id)
         return {"action": "escalated", "reason": "gateway-window-exhausted",
                 "cause": cause, "reported": reported,
@@ -539,17 +524,19 @@ class RecoveryOrchestrator:
             return {"action": "skipped", "reason": "concurrency-cap",
                     "cause": cause}
         n = await self._episode_count(issue_id, event_id) + 1
-        idem = f"recovery-attempt:{issue_id}:ev{event_id}:n{n}"
+        idem = recovery_attempt_key(issue_id, event_id, n)
         out = await self._store.machine_transition(
             issue_id, recovery_state="RECOVERING",
             recovery_fields={"attempts_used": n,
                              "attempts_total": self._attempts_total,
                              "last_attempt_ts": now_iso(),
                              "last_root_cause": cause},
-            reason_rule="enter-recovering", idem_key=idem)
+            reason_rule="enter-recovering", idem_key=idem,
+            episode_id=event_id, attempt_no=n)
         await self._store.append_event(
             "recovery_attempt", issue_id, "BLOCKED", "BLOCKED",
-            idem_key=idem, result=f"cause={cause};n={n}")
+            idem_key=idem, result=f"cause={cause};n={n}",
+            episode_id=event_id, attempt_no=n)
         dispatch = await self._redispatch(issue_id)
         return {"action": "recovering", "cause": cause, "attempt": n,
                 "dispatch": dispatch,
@@ -576,8 +563,8 @@ class RecoveryOrchestrator:
             out = await self._store.machine_transition(
                 issue_id, recovery_state="RECOVERY_VERIFYING",
                 reason_rule="recover-verify",
-                idem_key=(f"recover-verify:{issue_id}:ev{event_id}"
-                          f":t{task_id or 'none'}"))
+                idem_key=recover_verify_key(issue_id, event_id, task_id),
+                episode_id=event_id)
             return {"action": "verifying", "attempt": count,
                     "recovery_state": out.get("recovery_state")}
         if action == "recovery-orphan-exhausted":
@@ -595,7 +582,8 @@ class RecoveryOrchestrator:
                 recovery_fields={"attempts_used": count,
                                  "last_root_cause": row.get("last_root_cause")},
                 reason_rule="budget-exhausted",
-                idem_key=f"budget-exhausted:{issue_id}:ev{event_id}")
+                idem_key=budget_exhausted_key(issue_id, event_id),
+                episode_id=event_id)
             reported = await self._report(issue_id)
             return {"action": "escalated", "reason": "budget-exhausted",
                     "attempt": count, "reported": reported,
@@ -607,8 +595,9 @@ class RecoveryOrchestrator:
             n = count + 1
             await self._store.append_event(
                 "recovery_attempt", issue_id, "BLOCKED", "BLOCKED",
-                idem_key=f"recovery-attempt:{issue_id}:ev{event_id}:n{n}",
-                result=f"cause={row.get('last_root_cause')};n={n}")
+                idem_key=recovery_attempt_key(issue_id, event_id, n),
+                result=f"cause={row.get('last_root_cause')};n={n}",
+                episode_id=event_id, attempt_no=n)
             dispatch = await self._redispatch(issue_id)
             return {"action": "recovering", "attempt": n,
                     "dispatch": dispatch, "recovery_state": "RECOVERING"}
@@ -629,7 +618,8 @@ class RecoveryOrchestrator:
                 issue_id, recovery_state="WAITING_HUMAN",
                 recovery_fields={"last_root_cause": row.get("last_root_cause")},
                 reason_rule="root-cause-fatal",
-                idem_key=f"root-cause-fatal:{issue_id}:ev{event_id}")
+                idem_key=root_cause_fatal_key(issue_id, event_id),
+                episode_id=event_id)
             reported = await self._report(issue_id)
             return {"action": "escalated", "reason": "root-cause-fatal",
                     "reported": reported,
@@ -657,7 +647,7 @@ class RecoveryOrchestrator:
         if entry is None:
             return {"action": "skipped", "reason": "no-entry-event"}
         event_id = entry["event_id"]
-        pre = await self._unblock._pre_blocked_state(issue_id)
+        pre = await self._router.pre_blocked_state(issue_id)
         # #76：PR 号经事实快照读取（原跨模块私有调用已退役）
         facts = await self._store.facts_for(issue_id)
         pr_number = facts["pr_number"]
@@ -682,7 +672,8 @@ class RecoveryOrchestrator:
             await self._store.machine_release(
                 issue_id, to_state="DEVELOPING",
                 reason_rule="verify-passed",
-                idem_key=f"verify-release:{issue_id}:ev{event_id}")
+                idem_key=verify_release_key(issue_id, event_id),
+                episode_id=event_id)
         except (ValueError, IllegalTransition) as exc:
             return await self._verify_fail(
                 row, issue_id, event_id,
@@ -711,7 +702,7 @@ class RecoveryOrchestrator:
             return await self._verify_fail(
                 row, issue_id, event_id, "project-missing")
         gh_no = row["gh_issue_number"]
-        branch = f"factory/issue-{gh_no}"
+        branch = issue_branch(gh_no)
         try:
             pr = await self._gateway.read_pr(repo, pr_number)
         except GhError as exc:
@@ -749,7 +740,8 @@ class RecoveryOrchestrator:
         await self._merges.release_after_verify(issue_id)
         await self._store.machine_release(
             issue_id, to_state=pre, reason_rule="verify-passed",
-            idem_key=f"verify-release:{issue_id}:ev{event_id}")
+            idem_key=verify_release_key(issue_id, event_id),
+            episode_id=event_id)
         dispatch = await self._redispatch(issue_id)
         return {"action": "released", "reason": "verify-passed",
                 "to_state": pre, "pr_number": pr_number,
@@ -774,13 +766,15 @@ class RecoveryOrchestrator:
                         "detail": redact_secrets(token)[:120]}
             return await self._terminate(row, reason="verify-failed",
                                          detail=redact_secrets(token))
-        idem = f"verify-failed:{issue_id}:ev{event_id}:{token}"
+        idem = verify_failed_key(issue_id, event_id, token)
         out = await self._store.machine_transition(
             issue_id, recovery_state="WAITING_HUMAN",
-            reason_rule="verify-failed", idem_key=idem)
+            reason_rule="verify-failed", idem_key=idem,
+            episode_id=event_id)
         await self._store.append_event(
             "recovery_verify_failed", issue_id, "BLOCKED", "BLOCKED",
-            idem_key=idem, result=redact_secrets(token)[:120])
+            idem_key=idem, result=redact_secrets(token)[:120],
+            episode_id=event_id)
         reported = await self._report_verify_failed(issue_id, token)
         return {"action": "escalated", "reason": "verify-failed",
                 "detail": redact_secrets(token)[:120],

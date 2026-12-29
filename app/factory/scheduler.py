@@ -45,6 +45,7 @@ from app.agents.catalog import (
     reviewer_agent_id,
 )
 from app.factory import autonomy
+from app.factory.branch_names import issue_branch
 from app.factory.dependency import DependencyError
 from app.factory.failure_classify import (
     DEFAULT_RETRY_BACKOFF_S,
@@ -59,9 +60,12 @@ from app.factory.retry_snapshot import (
     render_retry_instruction,
     snapshot_status,
 )
+
+# #89：预算分类（blocked_recovery_action）迁 routing 单一 owner；此处按名
+# import 供本模块核对链使用（test_factory_reconcile 等既有 import 点不变）
+from app.factory.routing import blocked_recovery_action
 from app.factory.store import (
     DEFAULT_AUTONOMY_TIER,
-    RECOVERY_FATAL_CAUSES,
     ConcurrentModificationError,
     FactoryStore,
     IllegalTransition,
@@ -145,48 +149,9 @@ _RECONCILE_STATES = ("CLAIMED", "DEVELOPING", "PR_OPEN", "REVIEWING")
 DependencyCheck = Callable[[str, int], Awaitable[list[int]]]
 
 
-#: #35 重启核对：恢复预算判定（total None = 无限预算，未耗尽）
-def _recovery_budget_exhausted(attempts_used: int | None,
-                              attempts_total: int | None) -> bool:
-    return (attempts_total is not None
-            and (attempts_used or 0) >= attempts_total)
-
-
-def blocked_recovery_action(
-        recovery_state: str | None, task_status: str | None,
-        *, attempts_used: int | None = None, attempts_total: int | None = None,
-        last_root_cause: str | None = None) -> str:
-    """#35 纯判定：BLOCKED issue 恢复子态核对动作（fail-closed 优先级）。
-
-    1. 无子态 → recovery-none（非恢复现场，核对不动作）
-    2. WAITING_HUMAN → recovery-waiting-human（终态子态，先于 fatal 检查）
-    3. last_root_cause ∈ RECOVERY_FATAL_CAUSES → recovery-fatal-frozen
-       （先于 verifying，ADR-0007 fail-closed）
-    4. RECOVERY_VERIFYING → recovery-verifying-wait（验证在途）
-    5. 其余非 RECOVERING → recovery-none（防御，理论不可达）
-    6. RECOVERING + 开发任务 completed → recovery-verify-advanced
-       （推进验证，预算不阻验证）
-    7. RECOVERING + 任务 failed/缺失：预算耗尽 → recovery-orphan-exhausted，
-       否则 → recovery-orphan-recorded（只记台账，重派归工单 #36）
-    8. 其余在途任务 → recovery-inflight-wait
-    """
-    if recovery_state is None:
-        return "recovery-none"
-    if recovery_state == "WAITING_HUMAN":
-        return "recovery-waiting-human"
-    if last_root_cause in RECOVERY_FATAL_CAUSES:
-        return "recovery-fatal-frozen"
-    if recovery_state == "RECOVERY_VERIFYING":
-        return "recovery-verifying-wait"
-    if recovery_state != "RECOVERING":
-        return "recovery-none"
-    if task_status == "completed":
-        return "recovery-verify-advanced"
-    if task_status in ("failed", None):
-        if _recovery_budget_exhausted(attempts_used, attempts_total):
-            return "recovery-orphan-exhausted"
-        return "recovery-orphan-recorded"
-    return "recovery-inflight-wait"
+# #89：恢复预算判定 _recovery_budget_exhausted 与核对动作
+# blocked_recovery_action 迁 app/factory/routing.py（路由表决策输入随表
+# 同迁）；本模块经上方 import 按名消费，不再持有定义。
 
 
 def captain_instruction(*, repo_id: str, gh_issue_number: int,
@@ -508,7 +473,7 @@ class FactoryScheduler:
             return {"dispatched": False, "issue_id": issue_id,
                     "reason": f"issue {issue_id} 已认领/派发，拒绝重复"}
 
-        branch = f"factory/issue-{gh_no}"
+        branch = issue_branch(gh_no)
         path = str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
         try:
             rec = await self._worktrees.create(
@@ -895,7 +860,7 @@ class FactoryScheduler:
         proj = await self._store.get_project(repo)
         if proj is None:
             raise SchedulerError(f"project {repo} 未登记")
-        branch = f"factory/issue-{gh_no}"
+        branch = issue_branch(gh_no)
         # #60：周期令牌 = 最新 run_id——resume 路径复用 task_id，
         # 任务作用域幂等键会跨周期碰撞（第二周期迁移被跳过）
         token = await self._cycle_token(task_id)
@@ -943,7 +908,8 @@ class FactoryScheduler:
             return {"finished": False, "issue_id": issue_id, "task_id": task_id,
                     "reason": f"PR 失败: {pr_tail}"}
         # #7 Part 1：PR 身份复读门禁——find/create 后复读 6 项身份（仓库归属、
-        # state=open、head.ref=factory/issue-N、拒 fork、base.ref=项目 base_ref、
+        # state=open、head.ref 为 issue 分支（branch_names.issue_branch 构造）、
+        # 拒 fork、base.ref=项目 base_ref、
         # head.sha 非空），全过才写 pr_open 事件并派发 reviewer；任一失败
         # fail-closed：记 pr_identity_rejected 阻塞事件，不派发、不进 CI/合并
         rejected = await self._verify_pr_identity(
@@ -1025,7 +991,7 @@ class FactoryScheduler:
                     result=f"issue state={state}，评审派发跳过")
                 return {"review_task_id": None,
                         "reason": f"issue state={state}，评审派发跳过"}
-        branch = f"factory/issue-{gh_no}"
+        branch = issue_branch(gh_no)
         worktree = str(Path(proj["worktree_root"]) / f"issue-{gh_no}")
         # #87：经提交接缝创建（reviewer 身份显式、不授权写——语义与迁移前一致）
         task, _task_engine = await self._submission.submit_for_issue(
@@ -1712,7 +1678,7 @@ class FactoryScheduler:
             sandbox_root = None
         base_instruction = captain_instruction(
             repo_id=repo, gh_issue_number=gh_no,
-            branch=f"factory/issue-{gh_no}", worktree_path=worktree)
+            branch=issue_branch(gh_no), worktree_path=worktree)
         # #18：只读进度快照（fail-soft：三节 git 全失败 -> None -> 降级普通重试）
         pr_state = await self._retry_pr_state(issue_id, repo)
         prev_error = await self._retry_prev_error(issue_id, task)
@@ -1881,7 +1847,7 @@ class FactoryScheduler:
             self._review_context[rid] = {
                 "issue_id": issue_id, "dev_task": last_dev or "-",
                 "pr_number": int(pr), "worktree": worktree,
-                "branch": f"factory/issue-{gh_no}"}
+                "branch": issue_branch(gh_no)}
 
     # ---------- 票 16：解除 BLOCKED 重新派发薄入口（复用既有重试链） ----------
 

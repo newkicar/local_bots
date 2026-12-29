@@ -32,6 +32,7 @@ from app.factory.dashboard import (
 )
 from app.factory.github import GitHubGateway
 from app.factory.recovery import RecoveryOrchestrator
+from app.factory.routing import BlockedIssueRouter
 from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore
 from app.factory.unblock import UnblockService
@@ -72,11 +73,18 @@ class _NoGate:
 
 
 def _ev(eid: int, kind: str, idem: str | None, result: str,
-        ts: str = "2026-12-28T00:00:00+00:00") -> dict:
-    """手工事件行（与 factory_event 列同形）。"""
+        ts: str = "2026-12-28T00:00:00+00:00", *,
+        episode_id: int | None = None,
+        attempt_no: int | None = None) -> dict:
+    """手工事件行（与 factory_event 列同形）。
+
+    #89：episode_id / attempt_no 为类型化列（dashboard 呈现的事实源）；
+    幂等键仅作去重契约保留在行内，不再承担呈现语义。
+    """
     return {"event_id": eid, "kind": kind, "object_id": "ISS-abc",
             "from_state": "BLOCKED", "to_state": "BLOCKED",
-            "idem_key": idem, "result": result, "ts": ts}
+            "idem_key": idem, "result": result, "ts": ts,
+            "episode_id": episode_id, "attempt_no": attempt_no}
 
 
 def _issue_row(**kw) -> dict:
@@ -129,19 +137,22 @@ async def env38():
     fake_git = FakeGit()
     worktrees = WorktreeManager(instance, fake_git)
     scheduler = FactoryScheduler(instance, gateway, worktrees, tasks, git_runner=fake_git, submission=make_submission(tasks))
-    unblock = UnblockService(instance, scheduler)
+    # #89：路由表共享注入（编排器经命名接口；人工解除同一张表）
+    router = BlockedIssueRouter(instance, scheduler)
+    unblock = UnblockService(instance, scheduler, router=router)
     probe = FakeGatewayProbe()
     verify_gateway = FakeGateway37()
     merges = FakeMerges()
     reporter = FakeReporter37()
     orchestrator = RecoveryOrchestrator(
-        instance, scheduler, unblock=unblock, gateway_probe=probe,
+        instance, scheduler, router=router, gateway_probe=probe,
         gateway=verify_gateway, merges=merges,
         attempts_total=3, concurrency_cap=2, cooldown_s=0,
         gateway_window_s=600, reporter=reporter)
     yield SimpleNamespace(
         store=instance, tm=tasks, gh=fake_gh, gw=gateway, git=fake_git,
-        wtm=worktrees, sched=scheduler, unblock=unblock, probe=probe,
+        wtm=worktrees, sched=scheduler, router=router, unblock=unblock,
+        probe=probe,
         gateway=verify_gateway, merges=merges, reporter=reporter,
         orch=orchestrator)
     await tasks.close()
@@ -166,11 +177,13 @@ def test_recovery_view_released_episode() -> None:
     # 池为 event_id 降序（_issue_events 同形）；视图内部自排序
     pool = [
         _ev(9, "machine_release", f"verify-release:{iid}:ev7",
-            "actor=machine;rule=verify-passed;to=PR_OPEN"),
+            "actor=machine;rule=verify-passed;to=PR_OPEN",
+            episode_id=7),
         _ev(8, "machine_transition", f"recover-verify:{iid}:ev7:tT1",
-            "actor=machine;rule=recover-verify;target=RECOVERY_VERIFYING"),
+            "actor=machine;rule=recover-verify;target=RECOVERY_VERIFYING",
+            episode_id=7),
         _ev(7, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=transient-network;n=1"),
+            "cause=transient-network;n=1", episode_id=7, attempt_no=1),
     ]
     view = recovery_view(_issue_row(), pool)
     assert view["episode"] == 7
@@ -188,13 +201,14 @@ def test_recovery_view_budget_escalation() -> None:
     iid = "ISS-abc"
     pool = [
         _ev(13, "machine_transition", f"budget-exhausted:{iid}:ev7",
-            "actor=machine;rule=budget-exhausted;target=WAITING_HUMAN"),
+            "actor=machine;rule=budget-exhausted;target=WAITING_HUMAN",
+            episode_id=7),
         _ev(12, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n3",
-            "cause=transient-network;n=3"),
+            "cause=transient-network;n=3", episode_id=7, attempt_no=3),
         _ev(11, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n2",
-            "cause=transient-network;n=2"),
+            "cause=transient-network;n=2", episode_id=7, attempt_no=2),
         _ev(10, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=transient-network;n=1"),
+            "cause=transient-network;n=1", episode_id=7, attempt_no=1),
     ]
     issue = _issue_row(recovery_state="WAITING_HUMAN", attempts_used=3,
                        attempts_total=3,
@@ -217,11 +231,12 @@ def test_recovery_view_verify_failed_token_and_redaction() -> None:
     token = "identity-rejected:head-mismatch;token=sk-SECRET123"
     pool = [
         _ev(12, "recovery_verify_failed",
-            f"verify-failed:{iid}:ev7:{token}", token),
+            f"verify-failed:{iid}:ev7:{token}", token, episode_id=7),
         _ev(11, "machine_transition", f"verify-failed:{iid}:ev7:{token}",
-            "actor=machine;rule=verify-failed;target=WAITING_HUMAN"),
+            "actor=machine;rule=verify-failed;target=WAITING_HUMAN",
+            episode_id=7),
         _ev(10, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=retry-exhausted;n=1"),
+            "cause=retry-exhausted;n=1", episode_id=7, attempt_no=1),
     ]
     issue = _issue_row(recovery_state="WAITING_HUMAN", attempts_used=1,
                        attempts_total=3, last_root_cause="retry-exhausted")
@@ -239,9 +254,10 @@ def test_recovery_view_unknown_values_downgraded() -> None:
     iid = "ISS-abc"
     pool = [
         _ev(11, "machine_transition", f"whatever:{iid}:ev7",
-            "actor=machine;rule=made-up-rule;target=WAITING_HUMAN"),
+            "actor=machine;rule=made-up-rule;target=WAITING_HUMAN",
+            episode_id=7),
         _ev(10, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=boom-secret-token;n=1"),
+            "cause=boom-secret-token;n=1", episode_id=7, attempt_no=1),
     ]
     issue = _issue_row(recovery_state="WAITING_HUMAN", attempts_used=1,
                        attempts_total=3, last_root_cause="boom-secret-token")
@@ -259,9 +275,9 @@ def test_recovery_view_unknown_verify_token_falls_back() -> None:
     iid = "ISS-abc"
     pool = [
         _ev(12, "recovery_verify_failed", f"verify-failed:{iid}:ev7:n1",
-            "brand-new-token:detail"),
+            "brand-new-token:detail", episode_id=7),
         _ev(11, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=transient-network;n=1"),
+            "cause=transient-network;n=1", episode_id=7, attempt_no=1),
     ]
     view = recovery_view(_issue_row(recovery_state="WAITING_HUMAN"), pool)
     assert view["attempts"][-1]["verify"] == "verify-failed"  # 通用词兜底
@@ -272,12 +288,13 @@ def test_recovery_view_episode_grouping() -> None:
     pool = [
         # 新事故 ev9：attempt 在途
         _ev(21, "recovery_attempt", f"recovery-attempt:{iid}:ev9:n1",
-            "cause=transient-network;n=1"),
+            "cause=transient-network;n=1", episode_id=9, attempt_no=1),
         # 旧事故 ev7：已放行（历史台账不混入）
         _ev(9, "machine_release", f"verify-release:{iid}:ev7",
-            "actor=machine;rule=verify-passed;to=DEVELOPING"),
+            "actor=machine;rule=verify-passed;to=DEVELOPING",
+            episode_id=7),
         _ev(8, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=retry-exhausted;n=1"),
+            "cause=retry-exhausted;n=1", episode_id=7, attempt_no=1),
     ]
     issue = _issue_row(recovery_state="RECOVERING", attempts_used=1,
                        attempts_total=3, last_root_cause="transient-network")
@@ -289,13 +306,13 @@ def test_recovery_view_episode_grouping() -> None:
 
 
 def test_recovery_view_orphan_events_attach_to_current() -> None:
-    # 防御：幂等键缺 ev 段的事件并入当前 episode
+    # 防御：episode_id 为 NULL 的事件（非编排器生成）并入当前 episode
     iid = "ISS-abc"
     pool = [
         _ev(12, "machine_transition", None,
             "actor=machine;rule=verify-failed;target=WAITING_HUMAN"),
         _ev(11, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=transient-network;n=1"),
+            "cause=transient-network;n=1", episode_id=7, attempt_no=1),
     ]
     view = recovery_view(_issue_row(recovery_state="WAITING_HUMAN"), pool)
     a = view["attempts"][-1]
@@ -308,7 +325,8 @@ def test_recovery_view_fatal_without_attempt() -> None:
     iid = "ISS-abc"
     pool = [
         _ev(11, "machine_transition", f"root-cause-fatal:{iid}:ev7",
-            "actor=machine;rule=root-cause-fatal;target=WAITING_HUMAN"),
+            "actor=machine;rule=root-cause-fatal;target=WAITING_HUMAN",
+            episode_id=7),
     ]
     issue = _issue_row(recovery_state="WAITING_HUMAN",
                        last_root_cause="fatal-security")
@@ -322,11 +340,13 @@ def test_recovery_view_verify_rerun_resets_flag() -> None:
     iid = "ISS-abc"
     pool = [
         _ev(12, "machine_transition", f"verify-rerun:{iid}:ev7:tT2",
-            "actor=machine;rule=verify-rerun;target=RECOVERING"),
+            "actor=machine;rule=verify-rerun;target=RECOVERING",
+            episode_id=7),
         _ev(11, "machine_transition", f"recover-verify:{iid}:ev7:tT1",
-            "actor=machine;rule=recover-verify;target=RECOVERY_VERIFYING"),
+            "actor=machine;rule=recover-verify;target=RECOVERY_VERIFYING",
+            episode_id=7),
         _ev(10, "recovery_attempt", f"recovery-attempt:{iid}:ev7:n1",
-            "cause=transient-network;n=1"),
+            "cause=transient-network;n=1", episode_id=7, attempt_no=1),
     ]
     view = recovery_view(_issue_row(recovery_state="RECOVERING"), pool)
     a = view["attempts"][0]
@@ -466,7 +486,7 @@ async def test_e2e_path1_auto_recovery_to_chain_handoff(env38) -> None:
     await env.tm.transition_task(new_task["task_id"], "running")
     await env.tm.transition_task(new_task["task_id"], "completed")
     orch2 = RecoveryOrchestrator(
-        env.store, env.sched, unblock=env.unblock, gateway_probe=env.probe,
+        env.store, env.sched, router=env.router, gateway_probe=env.probe,
         gateway=env.gateway, merges=env.merges,
         attempts_total=3, concurrency_cap=2, cooldown_s=0,
         gateway_window_s=600, reporter=env.reporter)
@@ -514,12 +534,14 @@ async def test_e2e_path2_budget_exhausted_then_unblock(env38) -> None:
     env = env38
     iid, _ = await _blocked_dev_issue(env, gh=602)
     eid = await _fail_entry(env, iid, kind="task_failed", gh=602)
-    # 预置 episode 内 2 次尝试 + RECOVERING 台账（与 #36-207 同形）
+    # 预置 episode 内 2 次尝试 + RECOVERING 台账（与 #36-207 同形；
+    # #89：类型化列 episode_id / attempt_no 与编排器写入同形）
     for n in (1, 2):
         await env.store.append_event(
             "recovery_attempt", iid, "BLOCKED", "BLOCKED",
             idem_key=f"recovery-attempt:{iid}:ev{eid}:n{n}",
-            result=f"cause=transient-network;n={n}")
+            result=f"cause=transient-network;n={n}",
+            episode_id=eid, attempt_no=n)
     await env.store.machine_transition(
         iid, recovery_state="RECOVERING",
         recovery_fields={"attempts_used": 2, "attempts_total": 3,
@@ -551,7 +573,7 @@ async def test_e2e_path2_budget_exhausted_then_unblock(env38) -> None:
     assert "stream disconnected" not in blob
     # 重启幂等：WAITING_HUMAN 为终态子态，重启后不再派发
     orch2 = RecoveryOrchestrator(
-        env.store, env.sched, unblock=env.unblock, gateway_probe=env.probe,
+        env.store, env.sched, router=env.router, gateway_probe=env.probe,
         gateway=env.gateway, merges=env.merges,
         attempts_total=3, concurrency_cap=2, cooldown_s=0,
         gateway_window_s=600, reporter=env.reporter)

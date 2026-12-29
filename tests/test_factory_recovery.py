@@ -30,9 +30,9 @@ import pytest
 
 from app.factory.github import GitHubGateway
 from app.factory.recovery import RecoveryOrchestrator, classify_root_cause
+from app.factory.routing import BlockedIssueRouter
 from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore, IllegalTransition
-from app.factory.unblock import UnblockService
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
 from tests.factory_seam import make_submission
@@ -273,7 +273,7 @@ class FakeReporter:
 
 @pytest.fixture
 async def env36():
-    """#36 编排环境：独立目录 + store/task_manager/scheduler/unblock 全套。"""
+    """#36 编排环境：独立目录 + store/task_manager/scheduler/router 全套。"""
     d = BASE / "orch" / uuid.uuid4().hex[:12]
     os.makedirs(d, exist_ok=True)
     s = FactoryStore(d / "factory.db")
@@ -285,17 +285,18 @@ async def env36():
     git = FakeGit()
     wtm = WorktreeManager(s, git)
     sched = FactoryScheduler(s, gw, wtm, t, git_runner=git, submission=make_submission(t))
-    unblock = UnblockService(s, sched)
+    # #89：编排器注入命名路由表（原 unblock= 私入参数退役）
+    router = BlockedIssueRouter(s, sched)
     probe = FakeGatewayProbe()
     reporter = FakeReporter()
     orch = RecoveryOrchestrator(
-        s, sched, unblock=unblock, gateway_probe=probe,
+        s, sched, router=router, gateway_probe=probe,
         attempts_total=3, concurrency_cap=2, cooldown_s=0,
         gateway_window_s=600, reporter=reporter,
     )
     yield SimpleNamespace(
         store=s, tm=t, gh=gh, gw=gw, git=git, wtm=wtm, sched=sched,
-        unblock=unblock, probe=probe, reporter=reporter, orch=orch,
+        router=router, probe=probe, reporter=reporter, orch=orch,
     )
     await t.close()
     await s.close()
@@ -441,7 +442,7 @@ async def test_gateway_window_exhausted_escalates(env36):
     env = env36
     env.probe.up = False
     orch = RecoveryOrchestrator(
-        env.store, env.sched, unblock=env.unblock, gateway_probe=env.probe,
+        env.store, env.sched, router=env.router, gateway_probe=env.probe,
         attempts_total=3, concurrency_cap=2, cooldown_s=0,
         gateway_window_s=0, reporter=env.reporter,
     )
@@ -518,6 +519,7 @@ async def test_episode_budget_exhausts_and_escalates(env36):
             "recovery_attempt", iid, "BLOCKED", "BLOCKED",
             idem_key=f"recovery-attempt:{iid}:ev{eid}:n{n}",
             result=f"cause=transient-network;n={n}",
+            episode_id=eid, attempt_no=n,
         )
     await env.store.machine_transition(
         iid, recovery_state="RECOVERING",
@@ -547,7 +549,7 @@ async def test_cooldown_skips_retry_within_window(env36):
     """#36-208：冷却窗口内不再派发（episode 门同样受冷却约束）。"""
     env = env36
     orch = RecoveryOrchestrator(
-        env.store, env.sched, unblock=env.unblock, gateway_probe=env.probe,
+        env.store, env.sched, router=env.router, gateway_probe=env.probe,
         attempts_total=3, concurrency_cap=2, cooldown_s=600,
         gateway_window_s=600, reporter=env.reporter,
     )
@@ -568,7 +570,7 @@ async def test_concurrency_cap_bounds_recovering(env36):
     """#36-209/210：并发 cap=1 → 每轮至多一个 issue 进入 RECOVERING。"""
     env = env36
     orch = RecoveryOrchestrator(
-        env.store, env.sched, unblock=env.unblock, gateway_probe=env.probe,
+        env.store, env.sched, router=env.router, gateway_probe=env.probe,
         attempts_total=3, concurrency_cap=1, cooldown_s=0,
         gateway_window_s=600, reporter=env.reporter,
     )
@@ -666,3 +668,40 @@ async def test_recovery_tick_dev_retry_without_deadlock(env36):
     assert r["action"] == "recovering"
     assert r["dispatch"]["chain"] == "dev-retry"
     assert r["dispatch"]["dispatched"] is True
+
+
+class FakeRouter:
+    """#89 验收：假路由表——recovery 只经命名公共接口消费路由能力。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def pre_blocked_state(self, issue_id: str) -> str:
+        self.calls.append(("pre_blocked_state", issue_id))
+        return "DEVELOPING"
+
+    async def route_redispatch(self, issue_id: str, pre: str,
+                               target: str) -> dict:
+        self.calls.append(("route_redispatch", issue_id, pre, target))
+        return {"dispatched": False, "chain": None, "note": "fake-router"}
+
+
+async def test_recovery_consumes_router_named_interface(env36):
+    """#89：编排器注入 fake 路由——恢复链只打命名接口，零私入。"""
+    env = env36
+    fake = FakeRouter()
+    orch = RecoveryOrchestrator(
+        env.store, env.sched, router=fake, gateway_probe=env.probe,
+        attempts_total=3, concurrency_cap=2, cooldown_s=0,
+        gateway_window_s=600, reporter=env.reporter,
+    )
+    iid, _ = await _blocked_dev_issue(env, gh=221)
+    await _fail_entry(env, iid, kind="task_failed", gh=221)
+    results = await asyncio.wait_for(orch.run_cycle(), timeout=20)
+    assert results[0]["action"] == "recovering"
+    names = [c[0] for c in fake.calls]
+    assert "pre_blocked_state" in names
+    assert "route_redispatch" in names
+    # route 调用携带前态解析结果（同一张表的两个入参）
+    route = next(c for c in fake.calls if c[0] == "route_redispatch")
+    assert route[2] == "DEVELOPING" and route[3] == "DEVELOPING"

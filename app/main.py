@@ -64,6 +64,7 @@ from app.factory.repo_config import (
     RepoValidationError,
 )
 from app.factory.reporting import FactoryReporter
+from app.factory.routing import BlockedIssueRouter
 from app.factory.scheduler import (
     FactoryScheduler,
     SchedulerError,
@@ -401,7 +402,10 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
         reporter=reporter, submission=submission,
         rolling_limit=settings.ld_factory_rolling_limit)
     # 票 16：解除 BLOCKED + 重新派发（人工决策通道，human_transition 留审计）
-    unblock = UnblockService(factory_store, scheduler)
+    # #89：重派路由表（BlockedIssueRouter）人工解阻与机器恢复共享——同一张
+    # 表两个调用方，此处显式构建注入，避免两组件各持一份实例
+    issue_router = BlockedIssueRouter(factory_store, scheduler)
+    unblock = UnblockService(factory_store, scheduler, router=issue_router)
     # #36：恢复编排器（子单 B）：gateway 探测前置门 + 有界恢复循环
     gateway_probe = None
     if settings.ld_factory_gateway_probe_enabled:
@@ -426,8 +430,9 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
             "——ai-first 分诊将降级人兜底",
             factory_engine, ", ".join(sorted(resolved_engines)) or "无")
     # #37：验证链接入网关（PR 身份/CI 复读）与合并控制器（归还合并锁）
+    # #89：重派经注入的共享路由表（原 unblock= 私入参数退役）
     recovery = RecoveryOrchestrator(
-        factory_store, scheduler, unblock=unblock,
+        factory_store, scheduler, router=issue_router,
         gateway_probe=gateway_probe, reporter=reporter,
         gateway=gateway, merges=mc, triage=triage)
     scheduler.attach_recovery(recovery)

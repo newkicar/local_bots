@@ -8,7 +8,6 @@ MergeController/Janitor 的执行链路一律不动）。拿不到的部分
 绝不填虚构状态。
 """
 
-import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -104,9 +103,9 @@ _VERIFY_FAIL_TOKENS = frozenset({
     "checks-read-failed", "checks-failed", "release-target-unsupported",
 })
 
-# 幂等键 episode 段（:ev{eid}:）与 attempt 序号段（:n{n}）
-_EPISODE_RE = re.compile(r":ev(\d+):")
-_ATTEMPT_N_RE = re.compile(r":n(\d+)$")
+# #89：episode/attempt 呈现语义改读事件类型化列（episode_id / attempt_no，
+# ADR-0009「列是事实」）；原幂等键键面正则 _EPISODE_RE / _ATTEMPT_N_RE 退役
+# （格式契约归 app/factory/routing.py，历史行经 store 迁移回填类型化列）。
 
 
 def _label_issue(state: str | None) -> str:
@@ -280,17 +279,19 @@ def _safe_cause(value: Any) -> str | None:
 
 
 def _episode_groups(events: list[dict]) -> tuple[int | None, list[dict]]:
-    """按幂等键 :ev{eid}: 段分组，返回（当前 episode, 其事件）。
+    """按类型化列 episode_id 分组，返回（当前 episode, 其事件）。
 
-    当前 episode = 最大 ev（issue 放行后再次阻塞会开新事故，旧台账不再混入）；
-    幂等键缺 ev 段的防御性事件并入当前 episode（编排器生成的恢复事件必带）。
+    当前 episode = 最大 episode_id（issue 放行后再次阻塞会开新事故，旧台账
+    不再混入）；episode_id 为 NULL 的事件（非恢复编排器生成的防御性事件）
+    并入当前 episode——与退役前的 orphan 语义一致（#89：幂等键键面解析
+    退役，事实源是列；历史行经 store 迁移回填）。
     """
     groups: dict[int, list[dict]] = {}
     orphans: list[dict] = []
     for ev in events:
-        match = _EPISODE_RE.search(str(ev.get("idem_key") or ""))
-        if match:
-            groups.setdefault(int(match.group(1)), []).append(ev)
+        episode = ev.get("episode_id")
+        if episode is not None:
+            groups.setdefault(int(episode), []).append(ev)
         else:
             orphans.append(ev)
     if not groups:
@@ -313,11 +314,12 @@ def _attempt_history(events: list[dict]) -> list[dict[str, Any]]:
         kind = ev.get("kind")
         parsed = _parse_result(ev.get("result"))
         if kind == "recovery_attempt":
-            match = _ATTEMPT_N_RE.search(str(ev.get("idem_key") or ""))
+            # #89：n 取数优先级——类型化列 attempt_no → result 解析 n →
+            # 位置序兜底（键面解析退役）
             attempts.append({
-                "n": (_to_int(parsed.get("n"))
-                      or (_to_int(match.group(1)) if match
-                          else len(attempts) + 1)),
+                "n": (_to_int(ev.get("attempt_no"))
+                      or _to_int(parsed.get("n"))
+                      or len(attempts) + 1),
                 "cause": _safe_cause(parsed.get("cause")),
                 "ts": ev.get("ts"),
                 "verify_started": False,

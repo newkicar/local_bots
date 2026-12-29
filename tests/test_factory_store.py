@@ -393,3 +393,95 @@ async def test_required_checks_unregistered_repo(store):
         await store.set_required_checks("other/repo", pre_merge=["ci"])
     assert await store.get_required_checks("other/repo") == {
         "pre_merge": [], "post_merge": []}
+
+
+# ---------- #89：恢复 episode/attempt 类型化列（列是事实，ADR-0009 范式） ----------
+
+async def test_recovery_episode_columns_roundtrip(store):
+    """machine_transition / append_event / machine_release 类型化列透传读出。"""
+    issue = await _new_issue(store, gh=911)
+    iid = issue["issue_id"]
+    await store.transition_issue(iid, "READY")
+    await store.transition_issue(iid, "BLOCKED")
+    await store.machine_transition(
+        iid, recovery_state="RECOVERING",
+        recovery_fields={"attempts_used": 1, "attempts_total": 3,
+                         "last_attempt_ts": "2026-12-29T00:00:00+00:00",
+                         "last_root_cause": "transient-network"},
+        reason_rule="enter-recovering",
+        idem_key=f"recovery-attempt:{iid}:ev5:n1",
+        episode_id=5, attempt_no=1)
+    await store.append_event(
+        "recovery_attempt", iid, "BLOCKED", "BLOCKED",
+        idem_key=f"recovery-attempt:{iid}:ev5:n1",
+        result="cause=transient-network;n=1", episode_id=5, attempt_no=1)
+    mt = await store.events("machine_transition", iid)
+    assert mt[-1]["episode_id"] == 5 and mt[-1]["attempt_no"] == 1
+    att = await store.events("recovery_attempt", iid)
+    assert att[-1]["episode_id"] == 5 and att[-1]["attempt_no"] == 1
+    # 不传 kwargs 的历史调用形态：列为 NULL（加法变更，旧 reader 不受影响）
+    await store.append_event(
+        "recovery_attempt", iid, "BLOCKED", "BLOCKED",
+        idem_key=f"recovery-attempt:{iid}:ev5:n2",
+        result="cause=transient-network;n=2")
+    att = await store.events("recovery_attempt", iid)
+    assert att[-1]["episode_id"] is None and att[-1]["attempt_no"] is None
+    # machine_release 透传（RECOVERING → RECOVERY_VERIFYING → 放行回 READY）
+    await store.machine_transition(
+        iid, recovery_state="RECOVERY_VERIFYING",
+        reason_rule="recover-verify",
+        idem_key=f"recover-verify:{iid}:ev5:tT1", episode_id=5)
+    await store.machine_release(
+        iid, to_state="READY", reason_rule="verify-passed",
+        idem_key=f"verify-release:{iid}:ev5", episode_id=5)
+    rel = await store.events("machine_release", iid)
+    assert rel[-1]["episode_id"] == 5
+    assert (await store.get_issue(iid))["state"] == "READY"
+
+
+async def test_recovery_episode_columns_backfill_legacy_rows():
+    """#89 迁移：历史行键面 → 类型化列一次性回填；orphan 键面保持 NULL；幂等。"""
+    d = BASE / "backfill"
+    os.makedirs(d, exist_ok=True)
+    db = d / "factory.db"
+    if db.exists():
+        db.unlink()
+    s = FactoryStore(db)
+    await s.init()
+    issue = await _new_issue(s, gh=912)
+    iid = issue["issue_id"]
+    await s.transition_issue(iid, "READY")
+    await s.transition_issue(iid, "BLOCKED")
+    # 遗留键面（#89 前写入形态：无类型化列）
+    await s.append_event(
+        "recovery_attempt", iid, "BLOCKED", "BLOCKED",
+        idem_key=f"recovery-attempt:{iid}:ev6:n2",
+        result="cause=transient-network;n=2")
+    await s.append_event(
+        "machine_transition", iid, "BLOCKED", "RECOVERING",
+        idem_key=f"recovery-attempt:{iid}:ev6:n2",
+        result="actor=machine;rule=enter-recovering;target=RECOVERING")
+    # orphan 键面（无 :ev 尾冒号段）：历史上即并入当前 episode，回填保持 NULL
+    await s.append_event(
+        "recovery_attempt", iid, "BLOCKED", "BLOCKED",
+        idem_key=f"restart-recover-verify:{iid}", result="cause=x;n=1")
+    await s.close()
+    s2 = FactoryStore(db)
+    try:
+        await s2.init()  # 迁移守卫 + 一次性回填
+        rows = await s2.list_events(object_ids=[iid], limit=50)
+        typed = [e for e in rows
+                 if str(e["idem_key"] or "").endswith(":n2")]
+        assert len(typed) == 2
+        assert all(e["episode_id"] == 6 and e["attempt_no"] == 2
+                   for e in typed)
+        orphan = next(e for e in rows
+                      if e["idem_key"] == f"restart-recover-verify:{iid}")
+        assert orphan["episode_id"] is None
+        assert orphan["attempt_no"] is None
+        # 回填幂等：重复 init 不报错、不双写
+        await s2.init()
+        rows2 = await s2.list_events(object_ids=[iid], limit=50)
+        assert len(rows2) == len(rows)
+    finally:
+        await s2.close()

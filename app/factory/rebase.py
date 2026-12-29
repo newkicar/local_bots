@@ -9,7 +9,8 @@
 - 单写者：全程持有 worktree 租约 wt:{issue}；租约被他人持有即拒绝并记
   rebase_refused 事件（验收框 1）。
 - 推送形状：`git push --force-with-lease=refs/heads/<branch>:<旧远端SHA> origin <branch>`，
-  branch 必须精确匹配 factory/issue-<N>（只推自己的分支，绝不 force-push
+  branch 必须精确匹配 issue 分支（形状校验与构造归 branch_names，#89 单一
+  owner；只推自己的分支，绝不 force-push
   集成分支）（验收框 2）。旧远端 SHA 取 `git ls-remote origin <branch>`；取不到
   即 fail-closed，不发起 force push。
 - 冲突：`git rebase --abort` 复原现场，任务 → BLOCKED + rebase_conflict 事件，
@@ -19,15 +20,14 @@
 """
 from __future__ import annotations
 
-import re
 from typing import Any
 
+from app.factory.branch_names import ISSUE_BRANCH_RE, issue_branch
 from app.factory.github import GitHubGateway
 from app.factory.worktrees import ACTIVE_STATES, GitRunner
 
 #: 近合并成本阈值：base 领先 1..3 个提交才 rebase；>3 跳过（模块 doc 细节见上）。
 MAX_BASE_COST = 3
-_BRANCH_RE = re.compile(r"factory/issue-\d+")
 
 
 class RebaseController:
@@ -88,7 +88,7 @@ class RebaseController:
             return None
         rec = active[0]
         branch = str(rec.get("branch") or "")
-        expected = f"factory/issue-{issue['gh_issue_number']}"
+        expected = issue_branch(issue["gh_issue_number"])
         if branch != expected:
             return None
         wt = rec["path"]
@@ -109,7 +109,7 @@ class RebaseController:
                           proj: dict[str, Any]) -> dict[str, Any]:
         issue_id = issue["issue_id"]
         base_ref = proj["base_ref"]
-        expected = f"factory/issue-{issue['gh_issue_number']}"
+        expected = issue_branch(issue["gh_issue_number"])
         active = [r for r in await self._store.list_worktrees(issue_id)
                   if r.get("state") in ACTIVE_STATES]
         if len(active) != 1:
@@ -117,7 +117,7 @@ class RebaseController:
                 issue, "no-single-worktree", f"active={len(active)}")
         rec = active[0]
         branch = str(rec.get("branch") or "")
-        if _BRANCH_RE.fullmatch(branch) is None or branch != expected:
+        if ISSUE_BRANCH_RE.fullmatch(branch) is None or branch != expected:
             return await self._refuse(
                 issue, "unsafe-branch",
                 f"branch={branch};expected={expected}")

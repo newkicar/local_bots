@@ -16,6 +16,7 @@ import pytest
 
 from app.factory.github import GhError, GitHubGateway
 from app.factory.recovery import RecoveryOrchestrator
+from app.factory.routing import BlockedIssueRouter
 from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore, IllegalTransition
 from app.factory.unblock import UnblockConflictError, UnblockService
@@ -193,7 +194,9 @@ async def env37():
     worktrees = WorktreeManager(instance, fake_git)
     scheduler = FactoryScheduler(instance, gateway, worktrees, tasks, git_runner=fake_git, submission=make_submission(tasks),
     )
-    unblock = UnblockService(instance, scheduler)
+    # #89：路由表共享注入（编排器经命名接口消费；人工解阻同一张表）
+    router = BlockedIssueRouter(instance, scheduler)
+    unblock = UnblockService(instance, scheduler, router=router)
     probe = FakeGatewayProbe()
     verify_gateway = FakeGateway37()
     merges = FakeMerges()
@@ -201,7 +204,7 @@ async def env37():
     orchestrator = RecoveryOrchestrator(
         instance,
         scheduler,
-        unblock=unblock,
+        router=router,
         gateway_probe=probe,
         gateway=verify_gateway,
         merges=merges,
@@ -219,6 +222,7 @@ async def env37():
         git=fake_git,
         wtm=worktrees,
         sched=scheduler,
+        router=router,
         unblock=unblock,
         probe=probe,
         gateway=verify_gateway,
@@ -245,12 +249,14 @@ async def env37_nogw():
     worktrees = WorktreeManager(instance, fake_git)
     scheduler = FactoryScheduler(instance, gateway, worktrees, tasks, git_runner=fake_git, submission=make_submission(tasks),
     )
-    unblock = UnblockService(instance, scheduler)
+    # #89：路由表命名注入（无网关环境同样经公共接口）
+    router = BlockedIssueRouter(instance, scheduler)
+    unblock = UnblockService(instance, scheduler, router=router)
     reporter = FakeReporter37()
     orchestrator = RecoveryOrchestrator(
         instance,
         scheduler,
-        unblock=unblock,
+        router=router,
         gateway_probe=FakeGatewayProbe(),
         attempts_total=3,
         concurrency_cap=2,
@@ -266,6 +272,7 @@ async def env37_nogw():
         git=fake_git,
         wtm=worktrees,
         sched=scheduler,
+        router=router,
         unblock=unblock,
         reporter=reporter,
         orch=orchestrator,
@@ -658,7 +665,7 @@ async def test_restart_reconcile_does_not_repeat_attempt_or_exceed_budget(env37)
     orch2 = RecoveryOrchestrator(
         env37.store,
         env37.sched,
-        unblock=env37.unblock,
+        router=env37.router,
         gateway_probe=env37.probe,
         gateway=env37.gateway,
         merges=env37.merges,

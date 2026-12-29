@@ -2,7 +2,8 @@
 
 默认 dry-run（零写库、零 git 写命令）；confirm=True 才执行非 force 删除
 （git worktree remove/prune；branch -D 仅在 delete_branches 显式 flag 且
-分支名为 factory/issue-<n> 时执行）。九项安全条件逐项 fail-closed：
+分支名为 issue 分支（branch_names.issue_branch 构造，#89 单一 owner）时
+执行）。九项安全条件逐项 fail-closed：
 任何 unknown 一律保守保留（unknown-keep 元规则）。删除失败不 force、
 不清理现场，写 cleanup-pending 台账 + retry_at（Windows 锁场景）。
 
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from app.factory.branch_names import issue_branch
 from app.factory.store import (
     ConcurrentModificationError,
     FactoryStore,
@@ -334,9 +336,9 @@ class Janitor:
         if not pr.ok:
             cand["note"] = "prune-failed"
 
-        # ③ 分支删除（仅显式 flag 且分支名为 factory/issue-<n>）
+        # ③ 分支删除（仅显式 flag 且分支为 issue 分支——构造归 branch_names）
         branch_flag = "kept"
-        if delete_branches and branch == f"factory/issue-{gh}":
+        if delete_branches and branch == issue_branch(gh):
             bd = await self._runner.run(["-C", clone, "branch", "-D", branch])
             if bd.ok:
                 await self._store.append_event(
