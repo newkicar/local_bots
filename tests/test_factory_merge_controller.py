@@ -279,6 +279,13 @@ class TestArgvShape:
         mrg = await store.list_merges(REPO)
         assert len(mrg) == 1 and mrg[0]["head_sha"] == HEAD
         assert mrg[0]["state"] == "merged"
+        # #75 Q8：merge 结果唯一 owner——issue_id 归属 + 合并提交 sha 落台账
+        assert mrg[0]["issue_id"] == i1
+        assert mrg[0]["merged_sha"] == "merged-" + HEAD
+        # merged 事件退回纯迁移证据：不带类型化列（ADR-0009 Q8）
+        evs = await store.events("merged", i1)
+        assert evs[-1]["pr_number"] is None
+        assert evs[-1]["head_sha"] is None
 
     async def test_squash_method_changes_flag(self, store):
         i1 = await _make_mergeable_issue(store, gh_no=104, pr_number=PR_NUM)
@@ -556,6 +563,10 @@ class TestAutoMergeFailurePaths:
         assert (await store.get_issue(i1))["state"] == "BLOCKED"
         mrg = await store.list_merges(REPO)
         assert len(mrg) == 1 and mrg[0]["state"] == "uncertain"
+        # #75：merge_uncertain 事件写类型化 Fact 列（prose 证据不变）
+        evs = await store.events("merge_uncertain", i1)
+        assert evs[-1]["pr_number"] == PR_NUM
+        assert evs[-1]["head_sha"] == HEAD
 
     async def test_post_merge_reread_failure_blocks_issue(self, store):
         i1 = await _make_mergeable_issue(store, gh_no=125, pr_number=PR_NUM)

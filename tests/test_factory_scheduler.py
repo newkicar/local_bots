@@ -381,6 +381,15 @@ class TestReadyFullChain:
         assert "Closes #40" in pr_body
         push_calls = [c for c in git.calls if c[2] == "push"]
         assert len(push_calls) == 1
+        # #75：producer 写类型化 Fact 列（result prose 证据不变）
+        evs = await store.events("task_created", issue_id)
+        assert evs[0]["task_id"] == task_id
+        assert evs[0]["run_id"].startswith("R")
+        evs = await store.events("pr_open", issue_id)
+        assert evs[0]["pr_number"] == 99
+        evs = await store.events("review_task_created", issue_id)
+        assert evs[0]["pr_number"] == 99
+        assert evs[0]["head_sha"] == REVIEWER_SHA
         await tm2.close()
 
     async def test_task_failure_marks_blocked(self, store, tm, catalog, tmp_dir):
@@ -1295,6 +1304,10 @@ class TestT11VerdictStructure:
             assert await tm2.transition_task(review_task, "completed", result=REVIEW_PASS_TEXT)
             got = await store.get_issue(i99)
             assert got["state"] == "WAITING_CI"
+            # #75：verdict 事件写类型化 Fact 列（pr_number/head_sha）
+            evs = await store.events("review_passed", i99)
+            assert evs[0]["pr_number"] == 505
+            assert evs[0]["head_sha"] == REVIEWER_SHA
         finally:
             await tm2.close()
 

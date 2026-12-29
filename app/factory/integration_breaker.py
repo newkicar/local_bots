@@ -145,7 +145,8 @@ class IntegrationBreaker:
             "integration_failed", issue_id, "VERIFYING_BASE",
             "INTEGRATION_FAILED",
             idem_key=f"integration-failed-event:{issue_id}:{check_ref}",
-            result=detail)
+            result=detail,
+            pr_number=pr, head_sha=check_ref)
         await self._set_breaker(repo, detail, check_ref)
         await self._release(issue_id)
         # 票 22：红链终态 INTEGRATION_FAILED 回推（fail 隔离）
