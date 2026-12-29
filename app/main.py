@@ -40,11 +40,7 @@ from app.auto_approve import MODES, AutoApprover
 from app.cli_validator import CliValidationError, validate_cli
 from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
-from app.factory.dashboard import (
-    RECOVERY_EVENT_KINDS,
-    FactoryDashboard,
-    recovery_view,
-)
+from app.factory.dashboard import FactoryDashboard
 from app.factory.dependency import DependencyGate
 from app.factory.gateway_probe import GatewayProbe
 from app.factory.github import GhError, GitHubGateway
@@ -250,26 +246,20 @@ class FactoryRepoAutonomy(BaseModel):
     max_parallel: int | None = None
 
 
-def _default_engines(settings: Settings,
-                     mcp_tiering: McpTiering | None = None,
+def _default_engines(ctx: EngineContext,
                      registry: EngineRegistry | None = None) -> dict[str, EngineAdapter]:
     """#47: 经引擎注册表探测驱动装配——装了 → 注册；没装 → warning、不注册（不抛）。
 
-    探测输入来自 Settings（钉选 CLI 路径 / checkpoints.db / 任务级 CODEX_HOME 根）；
-    探测结果在单次启动周期内缓存。测试经 engines 参数注入假引擎，或经 registry
-    注入自定义规格表 / 探测缝（which / find_spec）。
+    #82: 探测输入改为外部构建的 EngineContext（create_app 单一来源，与
+    /api/engines 探测共用，消除双处构建漂移）；探测结果在单次启动周期内
+    缓存。测试经 engines 参数注入假引擎，或经 registry 注入自定义规格表 /
+    探测缝（which / find_spec）。
     """
     reg = registry if registry is not None else EngineRegistry()
-    ctx = EngineContext(
-        codex_cli=settings.ld_codex_cli,
-        checkpoints_db=settings.checkpoints_db_path,
-        codex_home_root=settings.ld_data_dir / "codex-home",
-        mcp_tiering=mcp_tiering,
-    )
     return reg.assemble(ctx)
 
 
-def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#82 正改 main 卫生，拆分归该单
+def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已移出 status 聚合，余路由体拆分不归本单）
     settings: Settings | None = None,
     engines: dict[str, EngineAdapter] | None = None,
     engine_registry: EngineRegistry | None = None,
@@ -322,8 +312,16 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
     # #47：探测驱动装配——装了 → 注册；没装 → warning、不注册（全链路不抛错）
     # #51：registry 实例对 /api/engines 可见（与装配同一实例 → 共享探测缓存）
     reg = engine_registry if engine_registry is not None else EngineRegistry()
+    # #82: EngineContext 单一来源——同一 Settings 构建一次，引擎装配与
+    # /api/engines 探测共用（此前装配与路由各构建一次，存在漂移隐患）
+    engine_ctx = EngineContext(
+        codex_cli=settings.ld_codex_cli,
+        checkpoints_db=settings.checkpoints_db_path,
+        codex_home_root=settings.ld_data_dir / "codex-home",
+        mcp_tiering=mcp_tiering,
+    )
     resolved_engines = (
-        _default_engines(settings, mcp_tiering, reg)
+        _default_engines(engine_ctx, reg)
         if engines is None else engines
     )
     # #47：缺省路由兜底——缺省引擎（LD_DEFAULT_ENGINE，缺省 jarvis）未挂载时
@@ -414,6 +412,15 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
         gateway=gateway, merges=mc, triage=triage)
     scheduler.attach_recovery(recovery)
     dashboard = FactoryDashboard(factory_store, tm, gate, gateway)
+    # #82: janitor / 集成熔断器单实例接线——周期循环（lifespan）与 web 路由
+    # 共用同一实例（此前 web 路由按请求重建第二个 Janitor（holder=
+    # "janitor-web"）与 IntegrationBreaker）。janitor 租约 holder 归一
+    # "janitor"：与调度器（holder="scheduler"）的租约互斥不变；清理幂等由
+    # 九项门禁 + 非 force remove + 幂等事件键保证，web 手动清理与周期循环
+    # 并发命中同一 issue 时不再经租约互斥（同名租约=续期），收敛语义不变。
+    janitor = Janitor(factory_store, SubprocessGitRunner(),
+                      task_manager=tm, holder="janitor")
+    breaker = IntegrationBreaker(factory_store, None)
     # 票 20：intake 统一入口——Secretary 自然语言对话与 /api/factory/intake
     # 共用同一 IntakeService（工厂面板仅监控/控制，非唯一入口）
     intake = IntakeService(
@@ -435,7 +442,7 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
     # 注入统一放在 create_app 尾部（见 app.state.factory_scheduler 段）
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI):  # noqa: C901  启停编排聚合体，拆分归各重构单
+    async def lifespan(app: FastAPI):  # noqa: C901  启停编排聚合体（实测 33>10；#82 仅移出 Janitor 构建，拆分归各重构单）
         # #47：#22 CLI 校验降级为信息性元数据（仅 codex 引擎已注册/安装时执行）：
         # 版本读取失败 → warning + cli_metadata 保持空，不再阻断启动（原 fail-fast）。
         if cli_validation_required:
@@ -501,9 +508,7 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
         janitor_stop = asyncio.Event()
         app.state.janitor_stop = janitor_stop
         if settings.ld_factory_janitor_enabled:
-            janitor = Janitor(factory_store, SubprocessGitRunner(),
-                              task_manager=tm, holder="janitor")
-
+            # #82: janitor 单实例（create_app 接线段已构建，web 路由共用）
             async def _janitor_loop() -> None:
                 for project in await factory_store.list_projects():
                     if not (await factory_store.get_feature_flags(
@@ -670,6 +675,8 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
     app.state.factory_testing = testing          # #70
     app.state.factory_recovery = recovery  # #36
     app.state.factory_dashboard = dashboard  # 票 14
+    app.state.factory_janitor = janitor      # #82 单实例接线（lifespan 循环 + web 路由共用）
+    app.state.factory_breaker = breaker      # #82 单实例接线（breaker-clear 路由）
 
     async def _auth(request: Request) -> None:
         header = request.headers.get("authorization", "")
@@ -976,15 +983,10 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
           任何失败 → null（绝不阻断、绝不抛错）；
         - jarvis（Python 包型）→ cli_path / cli_version 恒 null。
         """
-        ctx = EngineContext(
-            codex_cli=settings.ld_codex_cli,
-            checkpoints_db=settings.checkpoints_db_path,
-            codex_home_root=settings.ld_data_dir / "codex-home",
-            mcp_tiering=mcp_tiering,
-        )
+        # #82: 复用 create_app 单一 EngineContext（与装配同源，不再按请求重建）
         items: list[dict[str, Any]] = []
         for spec in reg.specs:
-            installed = reg.probe(spec.name, ctx)
+            installed = reg.probe(spec.name, engine_ctx)
             cli_path: str | None = None
             cli_version: str | None = None
             if installed and spec.kind == KIND_CLI:
@@ -993,7 +995,7 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
                     cli_path = cli_metadata["cli_path"]
                     cli_version = cli_metadata.get("cli_version") or None
                 else:
-                    cli_path = spec.target(ctx)
+                    cli_path = spec.target(engine_ctx)
                     cli_version = await _cli_version_best_effort(cli_path)
             items.append({
                 "name": spec.name,
@@ -1012,62 +1014,14 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
     @app.get("/api/factory/status", dependencies=[auth])
     async def factory_status(
             conversation_id: str | None = None) -> dict[str, Any]:
-        """工厂面板状态；可选 conversation_id 将 issue 统计圈定到该对话。
+        """工厂面板状态（#82：聚合移入 FactoryDashboard.status，路由为薄壳）。
 
-        带 conversation_id 的对话视图只返回该对话名下至少 1 个 issue
-        的项目（breaker_active 随可见行聚合）；仓库 / 熔断 / feature flag
-        字段本身仍是全局值；发现类 issue（request_id=None）只出现在不带
-        conversation_id 的全量视图，全量视图统计口径不变。
+        可选 conversation_id 将 issue 统计圈定到该对话；对话视图圈定语义与
+        全量视图统计口径见该方法 docstring。
         """
-        conv_issues: dict[str, list[dict[str, Any]]] = {}
-        if conversation_id is not None:
-            for iss in await factory_store.list_issues_by_conversation(
-                    conversation_id):
-                conv_issues.setdefault(iss["repo_id"], []).append(iss)
-        rows = []
-        for p in await factory_store.list_projects():
-            repo = p["repo_id"]
-            flags = p["feature_flags"]
-            counts: dict[str, int] = {}
-            if conversation_id is not None:
-                pool = conv_issues.get(repo)
-                if pool is None:
-                    # 对话视图：只保留该对话名下至少 1 个 issue 的项目
-                    continue
-            else:
-                pool = await factory_store.list_issues(repo)
-            for iss in pool:
-                counts[iss["state"]] = counts.get(iss["state"], 0) + 1
-            # #38 子单 D：BLOCKED 卡片带机器诊断（恢复子态 + 预算 + attempt
-            # 历史 + 建议动作）；recovery_view 纯呈现，脱敏纪律见其 docstring
-            blocked: list[dict[str, Any]] = []
-            for i in pool:
-                if i["state"] != "BLOCKED":
-                    continue
-                evs = await factory_store.list_events(
-                    object_ids=[i["issue_id"]],
-                    kinds=sorted(RECOVERY_EVENT_KINDS), limit=200)
-                blocked.append({
-                    "issue_id": i["issue_id"],
-                    "gh_issue_number": i["gh_issue_number"],
-                    "recovery_state": i.get("recovery_state"),
-                    "recovery": recovery_view(i, evs),
-                })
-            rows.append({
-                "repo_id": repo,
-                "base_ref": p["base_ref"],
-                "enabled": bool(flags.get("enabled")),
-                "auto_merge": bool(flags.get("auto_merge")),
-                "auto_clean": bool(flags.get("auto_clean")),
-                "integration_breaker": bool(flags.get("integration_breaker")),
-                "required_checks": p["required_checks"],
-                "issue_counts": counts,
-                "blocked_issues": blocked,
-            })
-        return {"conversation": conversation_id,
-                "breaker_active": any(r["integration_breaker"] for r in rows),
-                "rolling_limit": scheduler.rolling_limit,
-                "projects": rows}
+        return await dashboard.status(
+            rolling_limit=scheduler.rolling_limit,
+            conversation_id=conversation_id)
 
     @app.get("/api/factory/dashboard", dependencies=[auth])
     async def factory_dashboard(
@@ -1105,8 +1059,8 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
     async def factory_breaker_clear(body: FactoryBreakerClear) -> dict[str, Any]:
         if await factory_store.get_project(body.repo_id) is None:
             raise HTTPException(status_code=404, detail="project not registered")
-        cleared = await IntegrationBreaker(
-            factory_store, None).clear_breaker(body.repo_id, actor="web-ui")
+        # #82: 复用 create_app 接线的单实例（不再按请求重建）
+        cleared = await breaker.clear_breaker(body.repo_id, actor="web-ui")
         return {
             "repo_id": body.repo_id,
             "cleared": cleared,
@@ -1140,8 +1094,8 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
     async def factory_janitor(body: FactoryJanitorRequest) -> dict[str, Any]:
         if await factory_store.get_project(body.repo_id) is None:
             raise HTTPException(status_code=404, detail="project not registered")
-        janitor = Janitor(factory_store, SubprocessGitRunner(),
-                          task_manager=tm, holder="janitor-web")
+        # #82: 复用 create_app 接线的单实例（不再按请求重建；holder 归一
+        # "janitor"，与周期循环共用——取舍见接线段注释）
         return await janitor.clean(body.repo_id, confirm=body.confirm,
                                    delete_branches=body.delete_branches)
 

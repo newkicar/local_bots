@@ -12,7 +12,9 @@ gh/git 子进程一律 fake。
 3. ld_factory_scheduler_enabled=False：READY 保持停放、不派发；
 4. 启动期 gh 瞬断（ensure_ready 首轮失败）：lifespan 记 warning 不阻断，
    周期循环存活，后续 PR 创建成功；
-5. app.state.factory_* 组件暴露（对象随服务生命周期构造）。
+5. app.state.factory_* 组件暴露（对象随服务生命周期构造）；
+6. #82：janitor / breaker 单实例接线（路由消费 app.state 既有实例，
+   spy 证明零按请求构造）。
 """
 from __future__ import annotations
 
@@ -24,6 +26,8 @@ import time
 from fastapi.testclient import TestClient
 
 from app.factory.github import GhResult, GitHubGateway
+from app.factory.integration_breaker import IntegrationBreaker
+from app.factory.janitor import Janitor
 from app.factory.merge_controller import MergeController
 from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore
@@ -275,6 +279,52 @@ def test_factory_components_constructed_before_app():
     assert isinstance(app.state.factory_worktrees, WorktreeManager)
     assert isinstance(app.state.factory_merge_controller, MergeController)
     assert isinstance(app.state.factory_stop, asyncio.Event)
+
+
+def test_janitor_and_breaker_single_instance_wiring():
+    """#82：janitor / breaker 单实例接线——路由消费既有实例，不按请求重建。
+
+    经 app.state 取出唯一实例并打 spy：若路由仍自行构造（旧 janitor-web /
+    breaker-clear 行为），spy 不会命中 → 用例红。janitor 路由与 breaker-clear
+    路由必须落在同一对实例上（lifespan 周期循环共用同一 janitor）。
+    """
+    settings = _settings("t82_single_instance",
+                         ld_factory_scheduler_enabled=False,
+                         ld_factory_janitor_enabled=False)
+    _seed(settings, "READY")
+    app = create_app(settings, engines={"codex": FakeEngine()})
+    janitor = app.state.factory_janitor
+    breaker = app.state.factory_breaker
+    assert isinstance(janitor, Janitor)
+    assert isinstance(breaker, IntegrationBreaker)
+
+    jan_calls: list[dict] = []
+    breaker_calls: list[dict] = []
+    real_clean, real_clear = janitor.clean, breaker.clear_breaker
+
+    async def spy_clean(repo_id, *, confirm=False, delete_branches=False):
+        jan_calls.append({"repo_id": repo_id, "confirm": confirm,
+                          "delete_branches": delete_branches})
+        return await real_clean(repo_id, confirm=confirm,
+                                delete_branches=delete_branches)
+
+    async def spy_clear(repo_id, *, actor="manual"):
+        breaker_calls.append({"repo_id": repo_id, "actor": actor})
+        return await real_clear(repo_id, actor=actor)
+
+    janitor.clean = spy_clean
+    breaker.clear_breaker = spy_clear
+
+    h = {"Authorization": "Bearer test-token"}
+    with TestClient(app) as c:
+        r = c.post("/api/factory/janitor", json={"repo_id": REPO}, headers=h)
+        assert r.status_code == 200
+        assert jan_calls == [{"repo_id": REPO, "confirm": False,
+                              "delete_branches": False}]
+        r2 = c.post("/api/factory/breaker/clear",
+                    json={"repo_id": REPO}, headers=h)
+        assert r2.status_code == 200
+        assert breaker_calls == [{"repo_id": REPO, "actor": "web-ui"}]
 
 
 def test_required_checks_api_endpoints():
