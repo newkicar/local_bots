@@ -1,236 +1,394 @@
 # Local Dots V1.0 — 从手机给本机安排任务
 
-> 给小白用户的使用指南：安装一次 → 每天只要“开服务 + 登网页”。
+> 安装一次，之后每天只需启动服务并打开网页。
 > 设计方案文档：`###LocalDots｜Wi.txt`（仓库根目录）。
 
-别怕，全部操作都在本机回环（127.0.0.1），服务不会被外部网络直接访问。
+全部操作都在本机回环地址（127.0.0.1）上完成。外部网络无法直接访问服务。
 
 ---
 
 ## 1. 这是什么
 
-它住在你的 Windows 电脑里：
-- 你在手机上发任务（比如“把 D 盘某个多媒体目录打包”），电脑在后台干活、自动回复结果；
-- 任务由两个“引擎”完成：**codex**（命令行 CLI）和 **jarvis**（agent 框架）；
-- 还有个“秘书”：可以和它闲聊，它能帮你查文件（只读）、帮你发任务。
+Local Dots 住在你的 Windows 电脑里，由 3 部分组成：
 
-## 2. 一次性安装（只做一次）
+- **秘书**：聊天入口。它可以读取授权目录里的文件（只读），帮你发任务。
+- **引擎**：执行任务的后端。有 2 种：codex（命令行工具）和 jarvis（agent 框架）。
+- **软件工厂**：自动完成 GitHub 仓库开发任务的后台流程。用法见第 9 节。
 
-## ① 安装本项目（需 Python 3.12+，终端里 `python` 命令可用）
+你在手机或网页上发任务。电脑在后台干活，自动回复结果。
+
+## 2. 一次性安装
+
+只执行一次。前置条件：
+
+- Python 3.12 或更高版本
+- 终端里 `python` 命令可用
+
+### ① 安装本项目
 
 ```powershell
 cd <local_dots 仓库所在目录>
 pip install -e .
 ```
 
-## ② 安装 Jarvis 依赖（codex 引擎不需要这一步）
+### ② 安装 Jarvis 依赖
+
+codex 引擎不需要这一步。Jarvis 是独立仓库 `newkicar/truly-jarvis`，直接从 GitHub 安装：
 
 ```powershell
 pip install "https://github.com/newkicar/truly-jarvis/archive/refs/heads/main.zip"
 ```
-（Jarvis 是独立仓库 `newkicar/truly-jarvis`，直接从 GitHub 安装，无需自行 clone；前提是该仓库为公开仓库。）
 
-**本地已经装过 Jarvis 的话**（比如克隆过 `truly-jarvis` 并跑过 `pip install -e .`，或之前已装过上面那个 zip）不用重复安装，先确认两点：
+以前装过 Jarvis 时，不要重复安装。先确认以下内容：
 
-1. **jarvis 和 local_dots 在同一个 Python 环境里吗**：
-   ```powershell
-   python -c "import jarvis; print(jarvis.__file__)"
-   ```
-   能打印出路径 → 当前环境就有 jarvis，直接跳过本步即可。
-2. **别用 zip 再装一份覆盖可编辑安装**：如果你用的是本地克隆 + `pip install -e .`，再跑一遍 zip 安装会堅进一份冻结的远程副本，冲抵你本地正在改的那份 jarvis，local_dots 也用不上你的本地改动。
-3. **jarvis 装在别的环境里的话**（另一个 venv / 另一个解释器）：改用那个环境当中的 pip 安装 local_dots，保证两者同环境：
+1. 运行 `python -c "import jarvis; print(jarvis.__file__)"`。输出路径说明当前环境已有 jarvis，可跳过本步。
+2. 用本地克隆加 `pip install -e .` 安装过 jarvis 时，不要再执行 zip 安装。zip 安装会写入一份固定的远程副本，本地修改将失效。
+3. jarvis 装在别的环境时，用那个环境的 pip 安装 local_dots。两个包必须在同一个 Python 环境里：
+
    ```powershell
    D:\path\to\venv\Scripts\python -m pip install -e .
    ```
 
+### ③ 创建配置文件
 
-## ③ 创建配置文件
+把 `.env.example` 复制为同目录的 `.env`，用任意编辑器打开：
 
-把 `.env.example` 复制为 `.env` （同目录），用任何编辑器打开：
-- **必改**：`LD_API_TOKEN` — 访问网页/接口的“密码”，换成一个够长的随机字符串；
-- 秘书模型三行（`LD_SECRETARY_MODEL` / `LD_SECRETARY_BASE_URL` / `LD_SECRETARY_API_KEY`）改成你自己模型网关的值；
-- 其他项保持默认即可（并发上限、审批超时等），`LD_SECRETARY_AUTHORIZED_DIRS` 按你本机实际放文件的目录调整。
+- 必改 `LD_API_TOKEN`。这是网页和接口的访问口令，换成你生成的随机字符串。
+- 必改秘书模型 3 行：`LD_SECRETARY_MODEL`、`LD_SECRETARY_BASE_URL`、`LD_SECRETARY_API_KEY`。改成你自己模型网关的值。
+- `LD_SECRETARY_AUTHORIZED_DIRS` 改成本机实际存放文件的目录。
+- 其余选项保留默认值。
 
-## ④ 检查两个“引擎”是否就位
+### ④ 检查 2 个引擎
 
-在 **cmd** 里分别输入：
-```
-codex --version
-```
-- 输出版本号 → codex 就位（此外还要跑着一个可给它用的 OpenAI 兼容模型网关；作者机器上是 mimo2codex @ 127.0.0.1:8788）；
-- jarvis 需要它的模型服务（vLLM 或你自建的 OpenAI 兼容端点）可达；不可达时 jarvis 任务会失败，检查跑模型的那台机器开机且网络通畅即可（或暂时改用 codex 引擎）。
+在 cmd 里输入 `codex --version`。
 
-一次性安装完了。
+- 输出版本号，说明 codex 就位。codex 还需要一个可用的 OpenAI 兼容模型网关。作者机器上是 mimo2codex，地址 127.0.0.1:8788。
+- jarvis 已在第 ② 步用导入命令验证。它还需要模型服务可达。服务不可达时，jarvis 任务会失败。检查跑模型的机器已开机且网络通畅，或暂时改用 codex 引擎。
+
+一次性安装完成。
 
 ## 3. 每天怎么启动
 
-### 方式 A：手动启动（一次开一个终端窗口）
+### 方式 A：手动启动
+
+打开一个终端窗口，运行：
 
 ```powershell
 cd <local_dots 仓库所在目录>
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
-看到 `Uvicorn running on http://127.0.0.1:8000` 就是启动好了。这个窗口不能关；关了就是停服务。
 
-### 方式 B：登录自启（推荐，只需注册一次）
+看到 `Uvicorn running on http://127.0.0.1:8000` 说明启动成功。保持窗口打开，关闭窗口会停止服务。
+
+### 方式 B：登录时自动启动（推荐）
+
+注册一次，之后每次登录 Windows 都会自动启动服务。8000 端口被占用时，自动启动会跳过。
 
 ```powershell
 powershell -File scripts\localdots_autostart.ps1 register
 ```
-之后每次登录 Windows 都会自动起服务（启动时若 8000 已被占用则自动跳过）。管理命令：
+
+管理命令：
+
 ```powershell
-powershell -File scripts\localdots_autostart.ps1 status   # 看自启及服务是否在跑
-powershell -File scripts\localdots_autostart.ps1 remove   # 移除自启功能
+powershell -File scripts\localdots_autostart.ps1 status   # 查看自启配置和服务状态
+powershell -File scripts\localdots_autostart.ps1 remove   # 移除自动启动
 ```
-注意：自启脚本找 Python 的顺序是 脚本 `-Python` 参数 > `LD_PYTHON` 环境变量 > PATH 上的 `python`。如果你电脑上直接敲 `python` 能进 Python，无需任何配置；否则注册时显式传参：
+
+自动启动脚本按这个顺序查找 Python：脚本 `-Python` 参数 > `LD_PYTHON` 环境变量 > PATH 中的 `python`。
+
+电脑里直接输入 `python` 就能启动 Python 时，不需要任何配置。否则注册时用 `-Python` 参数指定路径：
+
 ```powershell
 powershell -File scripts\localdots_autostart.ps1 register -Python "C:\你的路径\python.exe"
 ```
 
-检测服务是否在跑（任何终端）：
+检测服务是否在运行（任意终端）：
+
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/api/health -Headers @{ Authorization = "Bearer <你的LD_API_TOKEN>" }
 ```
-返回 `ok` 就行。
 
-**想把隧道也登录自启**（手机远程用，见第 7 节）：把仓库的 `scripts\cloudflare_quick_autostart.bat`
-复制进启动文件夹（`Win+R` → `shell:startup`），改名 `localdots_tunnel_autostart.bat`。
-每次登录即自动起 quick 隧道（免账号免凭据）：URL 写进仓库根 `cf_quick_url.txt`，
-并经 ntfy 自动推送到手机（主题 `local_dots-thomas8717`，见第 7 节），过程记 `cf_autostart.log`；QUIC 被网络拦时脚本自动降级 HTTP/2（TCP/443）重试一次。
-注意 bat 里写死了仓库绝对路径，仓库搬家要先改 bat 再重新复制。
+返回 `ok` 说明服务正常。
 
-开机没网也没事：脚本会多盯 10 分钟，cloudflared 自动重连后补写 `cf_quick_url.txt`（并经 ntfy 推送地址给手机）。
+想把隧道也设为登录时自动启动，见第 7 节。把仓库的 `scripts\cloudflare_quick_autostart.bat` 复制进启动文件夹。启动文件夹用 `Win+R` 打开，输入 `shell:startup`。把文件改名为 `localdots_tunnel_autostart.bat`。
+
+每次登录会自动启动 quick 隧道，免账号免凭据。地址写入仓库根目录的 `cf_quick_url.txt`，并经 ntfy 推送到手机（主题 `local_dots-thomas8717`，见第 7 节）。启动过程记录在 `cf_autostart.log`。QUIC 被网络拦截时，脚本自动降级 HTTP/2（TCP/443）并重试 1 次。
+
+注意：bat 文件写死了仓库绝对路径。仓库搬家时，先修改 bat，再重新复制。
+
+开机时没有网络，脚本会持续等待 10 分钟。cloudflared 自动重连后，脚本补写 `cf_quick_url.txt` 并推送地址给手机。
 
 ## 4. 网页怎么用
 
-浏览器打开 **http://127.0.0.1:8000/** → 输入 Token （就是 `.env` 里的 `LD_API_TOKEN` ）→ 进去。页面上就是全部功能：
+浏览器打开 **http://127.0.0.1:8000/**。登录页输入 API Token，点击「进入」。Token 的值是 `.env` 里的 `LD_API_TOKEN`。
 
-| 功能 | 怎么用 |
+页面顶部显示引擎状态条，列出各引擎的安装与版本状态。左侧是对话列表，点击「＋ 新对话」开始新对话。底部标签栏有 6 个标签：聊天、任务、审批、结果、Agent、工厂。
+
+| 标签 | 你能做什么 |
 | --- | --- |
-| **秘书闲聊** | 直接输入问题，它只读你授权的目录，会查文件、帮你发任务 |
-| **新建任务** | 写指令（中文就行）、选引擎（codex / jarvis），需要写文件时勾选“授权修改” |
-| **任务列表 / 详情** | 看状态、结果、完整副作用台账 |
-| **追问** | 任务完成后可在同一会话里继续聊，上下文会被记住 |
-| **取消** | 对运行中的任务点“取消” |
-| **审批** | 任务触发敏感操作会挂在“等待审批”，你批了才继续；也可驳回并给出理由 |
+| 聊天 | 给秘书发任务、提问题、追问、取消任务。秘书只读授权目录，会查文件 |
+| 任务 | 查看任务列表和详情：状态、结果、副作用清单。运行中的任务可点击「取消任务」 |
+| 审批 | 处理等待审批的任务。也可切换代审模式：手动、有限代审、YOLO 全放行 |
+| 结果 | 查看已完成任务的输出 |
+| Agent | 查看 Agent 目录：审批、拒绝、启动、停止 |
+| 工厂 | 软件工厂的监控与控制。用法见第 9 节 |
 
-状态刷新是自动的（前台会推送状态），不需要手动刷新。
+发任务的方法：在秘书输入框里用中文写指令，可以指定引擎（codex 或 jarvis）。默认引擎是 jarvis。要用 codex，必须在消息里写明。
+
+状态自动刷新，不需要手动刷新页面。
 
 ## 5. 任务从提交到完成：你会看到的状态
 
-```
+```text
 queued → running → reported（成功）/ failed（失败）/ cancelled（你取消）
-                     └→ waiting-approval（等你审批，超时自动中断）
+                     └→ waiting-approval（等你审批，超时自动拒绝）
 ```
-- 任务输出写在 `workspace\<任务号>\` 里，结果在网页详情的 `result` 里看；
-- 所有任务/运行记录存在 `data\` 里（tasks.db 等），删掉也不影响服务运行；
-- 同一任务在 jarvis 引擎里会在重启后从断点恢复；codex 引擎的子进程跨重启不存活，重启后会标为 `interrupted`，可以追问继续。
 
-## 6. 常见问题（按顺序对症）
+- 任务输出写在 `workspace\<任务号>\` 里。结果在任务详情里查看。
+- 任务与运行记录保存在 `data\`（tasks.db 等）。删除这些文件不影响服务运行，只清空历史记录。
+- jarvis 引擎的任务在重启后从断点恢复。codex 引擎的子进程跨重启不存活，重启后标为 `interrupted`。你可以追问继续。
 
-1. **网页说“连接失败”** → 服务没在跑：看第 3 节把服务起好，或 `status` 命令看 8000 是否被占用。
-2. **输入了 Token 但说“Token 失效”（401）** → 你输入的和 `.env` 里的 `LD_API_TOKEN` 不一样，重新复制。
-3. **codex 任务报“系统找不到路径 / os error 3”** → 已修复的路径 bug：保持 `18e97f4` 以后的代码，重启服务即可；或检查本机 codex CLI 是否存在。
-4. **jarvis 任务失败（超时/连不上模型）** → jarvis 指向的模型服务不可达：检查跑模型的那台机器开机且网络通畅，或暂时改用 codex 引擎。
-5. **登录出现黑色 cmd 窗口** → 自启的已知小限制，服务正常运行就可以留着，不想看就直接关窗（服务会随窗关掉，下次登录会重新起）。
+## 6. 常见问题
+
+1. **网页提示「连接失败」** → 服务没有运行。按第 3 节启动服务。也可以用 `status` 命令检查 8000 端口是否占用。
+2. **网页提示「Token 失效」（401）** → 输入的 Token 与 `.env` 里的 `LD_API_TOKEN` 不一致。重新复制后再输入。
+3. **codex 任务显示「系统找不到路径 / os error 3」** → 路径缺陷已修复。保持 `18e97f4` 之后的代码，重启服务。也可以检查本机是否存在 codex 命令行工具。
+4. **jarvis 任务失败（超时 / 连不上模型）** → jarvis 指向的模型服务不可达。检查跑模型的机器已开机且网络通畅，或暂时改用 codex 引擎。
+5. **登录时出现黑色 cmd 窗口** → 这是自动启动脚本的已知限制。保留窗口，服务正常运行。关闭窗口会停止服务，下次登录会重新启动。
 
 ## 7. 手机远程使用（Cloudflare 隧道）
 
-背景：服务只监听本机回环（`127.0.0.1:8000`），公网打不进来。想用手机操作，就走
-Cloudflare 隧道：手机 → Cloudflare 网络 → 本机的 `127.0.0.1:8000`。**本机不开任何新端口**，
-正式使用只有被 Access 放行的人能进。
+服务只监听 `127.0.0.1:8000`，公网无法直接访问。想用手机操作，就走 Cloudflare 隧道：手机 → Cloudflare 网络 → 本机的 `127.0.0.1:8000`。本机不开放任何新端口。
 
-两步走：
-
-**第 1 步（临时/验证连通）：一次性链接 quick**
+### 7.1 quick 隧道（临时验证）
 
 ```powershell
 powershell -File scripts\cloudflare_tunnel.ps1 quick
 ```
 
-窗口里会出现一个 `https://xxxx.trycloudflare.com` 链接：手机浏览器打开它，
-在网页输入框填入 `.env` 里的 Token，就能用了。**注意：这个链接没有身份核验、
-谁拿到谁都能访问，且你一停命令（Ctrl+C / 关窗）就失效——只用于开发验证，用完即停。**
+窗口里出现 `https://xxxx.trycloudflare.com` 链接。手机浏览器打开它，在网页输入 Token，就能使用。
 
-**第 1 步的免手工版：quick 开机自启（日常推荐）**
+警告：quick 链接没有身份核验，拿到链接的人都能访问。停止命令（Ctrl+C 或关闭窗口）后链接失效。只用于开发验证，验证完成即停止。
 
-按第 3 节注册过 `localdots_tunnel_autostart.bat` 的话，登录后隧道自动起好，不用再手动敲命令：
+### 7.2 quick 隧道随登录自动启动（日常推荐）
 
-- 手机用的地址直接读仓库根 `cf_quick_url.txt`；`cf_autostart.log` 记录当天启动过程；
-- 同时经 ntfy 把地址自动推送到手机：手机装 ntfy 并订阅 `https://ntfy.sh/local_dots-thomas8717`，开机收到通知点开即当天地址，不用再读文件；ntfy 不可用时读文件兜底；
-- QUIC/UDP 被拦的日子脚本自动降级 `--protocol http2`（TCP/443）再试，全程无人值守；
-- 记住：quick 的 URL **每次启动都会换**、旧的立即作废——别存手机书签当长期入口，每次用之前读一次 `cf_quick_url.txt` 即可。
-- 开机没网（Wi-Fi 没连上等）：脚本多盯 10 分钟，cloudflared 自动重连后补写 `cf_quick_url.txt`（并补 ntfy 推送）；仍没有就在网络恢复后手动补跑一次 bat；
+按第 3 节注册过 `localdots_tunnel_autostart.bat` 后，登录后隧道自动启动，不用再手动敲命令：
 
-**第 2 步（正式使用）：命名隧道 + Access 身份核验（MFA）**
+- 手机用的地址直接读仓库根目录的 `cf_quick_url.txt`。`cf_autostart.log` 记录当天启动过程。
+- 地址同时经 ntfy 推送到手机：手机安装 ntfy 并订阅 `https://ntfy.sh/local_dots-thomas8717`。电脑开机后收到通知，点开即当天地址。ntfy 不可用时改读文件。
+- quick 的 URL 每次启动都会更换，旧地址立即作废。不要存为手机书签，每次使用前读一次 `cf_quick_url.txt`。
+- 开机时没有网络（例如 Wi-Fi 未连接），脚本会持续等待 10 分钟。cloudflared 自动重连后补写文件并补推地址。仍没有网络时，在网络恢复后手动再运行一次 bat。
+
+### 7.3 命名隧道 + Access 身份核验（正式使用）
 
 ```powershell
 powershell -File scripts\cloudflare_tunnel.ps1 setup
 ```
 
-`setup` 会打印：一次性三步命令（`login` / `create` / `route dns`，按提示做）+
-Cloudflare Zero Trust 控制台的 Access 配置步骤（放行指定身份、强制 MFA）。
-配好后前台运行隧道：
+`setup` 打印一次性 3 步命令：`login`、`create`、`route dns`，按提示操作。它还打印 Cloudflare Zero Trust 控制台的 Access 配置步骤：放行指定身份、强制多因素认证（MFA）。
+
+配置完成后，前台运行隧道：
 
 ```powershell
 powershell -File scripts\cloudflare_tunnel.ps1 run
 ```
 
-手机访问 `https://<host>.<你的域名>`；不在放行名单或没做 MFA 的人进不来，
-进来了后端还照旧校验 Token（双保险）。想开机常驻就 `register`
-（默认不注册，保留与否你决定）。
+手机访问 `https://<host>.<你的域名>`。不在放行名单或未做 MFA 的人进不来。进入后，后端照常校验 Token（双保险）。想开机常驻就运行 `register`（默认不注册，保留与否由你决定）。
 
 随时体检：`powershell -File scripts\cloudflare_tunnel.ps1 status`（只读，无副作用）。
 
-## 8. 安全须知（了解即可）
+## 8. 安全须知
 
-- 服务**只监听 127.0.0.1:8000**，外网打不进来；Token 泄了也只在本机可用。
-  远程访问走第 7 节的 Cloudflare 通道；
-  **Access 策略（指定身份 + MFA）启用之前，quick 链接不得用于正式工作**。
-- **不要手动改 `~/.codex/config.toml`**：codex 的配置由 CLI 自己管，我们只是它的“调用方”。
-- 任务默认沙箱是 **只读**，只有你勾选“授权修改”或在审批环节批准后才会写文件；审批可以忽略，但它是最后一道保险，别疏忽了。
-
+- 服务**只监听 127.0.0.1:8000**，外部网络无法直接访问。Token 泄露也只在本机可用。远程访问走第 7 节的 Cloudflare 通道。
+- 警告：Access 策略（指定身份 + MFA）启用之前，禁止把 quick 链接用于正式工作。quick 链接没有身份核验。
+- 不要手动修改 `~/.codex/config.toml`。codex 的配置由 CLI 自己管理，Local Dots 只是它的调用方。
+- 任务默认只读。触发敏感操作时，任务停在等待审批状态。审批通过后任务才继续执行。审批是最后一道保险，不要跳过。
 
 ## 9. 软件工厂
 
-软件工厂把 GitHub 仓库里的开发任务交给本机自动完成。
+软件工厂自动完成 GitHub 仓库的开发任务。你对秘书说一句需求，它分析、拆单、开发、评审、合并，最后把结果送回对话。
 
-### 怎么用
+工厂面板只做监控和控制，不是任务入口。任务入口是秘书对话。
 
-1. 你对秘书说一句自然语言，写清仓库名和现象。
-   例：“newkicar/truly-jarvis 有个 bug：……”。
-2. 后面自动完成：分析问题 → 建 Issue → 开发 → 独立评审 → CI →
-   合并 → 主分支验证 → 清理工作区。
-3. 结果回到你和秘书的对话里。
+### 9.1 工作流程
 
-### 你要知道的
+```text
+提交需求 → Planner 分析 → 创建 Issue → 独立开发 → 独立评审 → 持续集成（CI）
+    → 合并 → 主分支验证 → 结果回对话 → 清理工作区
+```
 
-- 工厂面板用于监控和控制（看状态、解除熔断、确认清理），不是任务入口。
-- 工厂默认关闭。按仓库的自动合并、自动清理开关也默认关闭。
-- 清理器（janitor）默认只列清单，不删东西。
-  打开自动清理后，也要 9 项安全条件全过才删。
+合并一步只在仓库的 `auto_merge` 为 `true` 时由系统执行（见 9.9）。
 
-### 质量门禁（最小质量配置）
+- Planner 是只读任务：不写文件、不改代码。它把请求拆成 1 至 12 个 Issue。
+- 每个 Issue 使用独立工作区（git worktree）和独立分支。分支名格式：`factory/issue-<编号>`。
+- 评审任务另起线程运行，不在开发线程里自查。评审结论与代码版本（head SHA）绑定，代码更新后要重新评审。
+- 合并要求必需检查全部通过。未配置必需检查时，系统拒绝判定通过，不会合并。
+- 主分支验证失败时，系统触发熔断，停止派发该仓库的新任务。解除方法见 9.8。
+- 经秘书提交的请求，终态结果回推来源对话。其余请求只记录，不回推。
+- 清理器定期扫描已完成的工作区。默认只列出可删除项，实删要 9 项安全条件全部通过。
 
-- 判绿（允许合并 / 主分支验证）按仓库的"必需检查"配置执行；
-  未配置 = fail-closed，拒绝判绿。
-- 配置用 `POST /api/factory/required-checks`：
-  - 字符串条目（如 `"ci"`）= 未声明可信来源，该检查项永久拒判（fail-closed）；
-  - 字典条目 `{"name": "ci", "app_id": 43}` 声明可信 CI 应用来源，
-    只认携带该 app id 的 check-run；来源不符或缺失都拒。
-  - 校验失败（如非法 app_id）整次拒绝，原配置不变。
-- `GET /api/factory/status` 查生效配置（每个项目行的 `required_checks`）。
-- 合并租约已持久化：键为 repo + base 分支，服务重启后串行约束仍然生效。
-- **单实例运行约束**：租约持有者写死为 "factory"，多个服务实例会互抢租约，
-  本版本只支持单实例运行。
+### 9.2 前置条件
 
-### 验收状态（2026-12-17）
+- gh 命令行工具已安装并登录。运行 `gh auth status` 检查。工厂调用 gh 访问 GitHub，凭据只保存在本机 gh 中。
+- codex 引擎可用。工厂引擎读取 `LD_FACTORY_ENGINE` 配置，默认 `codex`。
+- 模型网关在运行。codex 引擎依赖它。
+- Local Dots 服务已启动。
 
-完整闭环在真实仓库 newkicar/truly-jarvis 跑通：
-issue #227 → PR #232 → 合并 → 主分支 CI 通过 → 结果回对话 → 清理完毕。
-证据：evidence/e2e-02/（19 个文件，INDEX.md 是入口）。
-其中操作员协助 3 项（含 GitHub 网页合并）、数据修正 1 项，
-全部如实记录在 INDEX.md。
+工厂引擎指向未安装的引擎时，任务滞留原状态，系统记录原因。系统不会自动改用其他引擎。
 
-开发和维护细节见 `docs/factory-dev-guide.md`（写给开发者和 Agent 的文档）。
+### 9.3 配置选项
 
+`.env` 中与工厂有关的选项。全部可以保留默认值：
+
+| 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `LD_FACTORY_ENGINE` | `codex` | 工厂引擎。开发、评审、规划、分诊 4 个角色都跟随此配置 |
+| `LD_FACTORY_GH_BIN` | 空 | gh 完整路径。空值表示从 PATH 查找 |
+| `LD_FACTORY_SCHEDULER_ENABLED` | `true` | 是否启用工厂调度循环 |
+| `LD_FACTORY_SCHEDULER_INTERVAL_S` | `300` | 调度循环间隔，单位秒 |
+| `LD_FACTORY_ROLLING_LIMIT` | `2` | 工厂同时执行的任务数上限（跨仓库合计） |
+| `LD_FACTORY_JANITOR_ENABLED` | `true` | 是否启用清理器循环 |
+| `LD_FACTORY_JANITOR_INTERVAL_S` | `3600` | 清理器循环间隔，单位秒 |
+| `LD_FACTORY_GATEWAY_PROBE_ENABLED` | `true` | 派发前探测模型网关健康状态 |
+
+工厂并发还受 `LD_MAX_CONCURRENT_RUNS` 限制，有效并发取两者的交集。
+
+工厂状态和事件记录保存在 `data\factory.db`。升级前建议备份这个文件。
+
+### 9.4 第 1 步：接入仓库
+
+前置条件：gh 已登录；目标仓库在 GitHub 上可访问。
+
+1. 打开网页。
+2. 点击「工厂」标签。
+3. 点击「接入仓库」。
+4. 在「仓库全名」输入 `owner/repo` 格式的仓库全名。
+5. 「基线分支」留空时，系统自动探测仓库默认分支。
+6. 点击「注册并克隆」。
+
+系统把仓库克隆到 `data\repos\<owner>__<repo>`。同名目录已存在时直接复用。克隆或探测失败时，页面显示错误，系统不写入登记记录。仓库已登记时，系统返回冲突提示。
+
+新接入的仓库默认不启用工厂跟进。
+
+### 9.5 第 2 步：启用工厂跟进
+
+「工厂跟进」复选框决定工厂是否处理该仓库。关闭时，发现、派发与合并都跳过该仓库。
+
+1. 在工厂面板找到目标仓库。
+2. 勾选「工厂跟进」。
+3. 阅读确认框中的自治档位提示。
+4. 点击「确认开启」。
+
+系统恢复该仓库的任务派发。自动合并仍受该仓库的 `auto_merge` 配置约束（见 9.9）。
+
+取消勾选「工厂跟进」即停止跟进。停止时确认框提供 3 种处理方式：
+
+- A：只停止新派发与新合并，执行中的任务跑完。
+- B：停止新派发，并暂停执行中的 Issue（默认）。
+- C：在 B 的基础上取消执行中的任务（全停）。
+
+停止只暂停新工作，登记记录与工作区保留。停止不等于删除。重新勾选「工厂跟进」后，暂停的 Issue 按暂停前状态恢复。
+
+### 9.6 第 3 步：提交任务
+
+对秘书说一句自然语言，写明仓库全名和现象。示例：「newkicar/truly-jarvis 有个 bug：……」。秘书调用 intake 工具异步提交请求。
+
+也可以直接调用接口：`POST /api/factory/intake`，参数为 `repo_id`（仓库全名）和 `description`（需求描述）。接口返回 202，表示请求已受理。
+
+仓库必须已接入（见 9.4）。仓库未接入时，秘书返回已接入仓库的清单。
+
+重复提交同一仓库的相同描述时，系统不会重复建单。幂等键按仓库和描述内容计算。
+
+Planner 分析失败时，请求进入 `plan_failed` 状态，系统不创建 Issue。失败原因记录在请求里。
+
+### 9.7 自治档位
+
+档位决定故障恢复时机器和人的分工。每个仓库单独设置，修改后立即生效。
+
+| 档位 | 名称 | 行为 |
+| --- | --- | --- |
+| `full` | 全托管 | 失败的 Issue 自主终止：系统记录原因并终止 Issue。零人工决策点 |
+| `ai-first` | AI 先判 | AI 分诊：高置信度自动处置，低置信度升级人工 |
+| `human` | 人决策 | 一切升级人工 |
+
+默认档位是 `full`。`full` 档下，系统自主终止失败的 Issue。启用工厂前确认你能接受这一点。
+
+点击仓库行的「自治」按钮打开配置框。你可以修改档位和每仓库并行度。并行度取值 1 至 16（含）。留空时继承全局并发上限 `LD_FACTORY_ROLLING_LIMIT`。
+
+「自治」对话框里还有「审计查看」按钮。它显示最近 50 条自主处置事件。
+
+### 9.8 监控与干预
+
+| 操作 | 入口 | 说明 |
+| --- | --- | --- |
+| 查看仓库状态 | 工厂面板列表 | 显示跟进选项、档位徽章、熔断状态 |
+| 查看 Issue 全貌 | 工厂面板监控台 | 简报、项目、工作区、最近事件 |
+| 查看事件流水 | 工厂面板监控台 | 可按 Issue、仓库、对话过滤 |
+| 解除阻塞 | BLOCKED 卡片 | 填写解除理由（必填），可勾选「解除后重新派发」，点击「解除阻塞」 |
+| 清除熔断 | 「清除熔断」按钮 | 主分支验证失败后出现。清除后该仓库恢复派发 |
+| 测试战役 | 「手动触发战役」按钮 | 对指定提交运行测试战役，查看缺陷计数与结论 |
+
+Issue 进入 BLOCKED 状态时，系统暂停该 Issue 并记录原因。你在 BLOCKED 卡片上决定是否解除阻塞。解除后，Issue 回到阻塞前状态，随原有流程重新派发。
+
+### 9.9 合并与质量门禁
+
+- 必需检查按仓库配置。配置接口：`POST /api/factory/required-checks`，字段为 `pre_merge` 与 `post_merge`。
+- 未配置必需检查时，系统按保守策略处理：拒绝判定检查通过，不会合并。
+- 字符串条目（如 `"ci"`）没有声明可信来源，系统对该检查项永久拒判。
+- 字典条目 `{"name": "ci", "app_id": 43}` 声明可信来源。系统只认携带该 app id 的检查。
+- 来源不符或缺失时，系统拒绝判定。配置非法时整次拒绝，原配置保持不变。
+- 合并租约按（仓库 + 基线分支）持久化。服务重启后，串行约束仍然生效。
+- 仓库的 `auto_merge` 为 `true` 时，系统才尝试合并。`auto_merge` 默认 `false`，此时系统不合并 PR，你可以在 GitHub 上手动合并。
+- `auto_merge` 与 `auto_clean` 目前没有网页入口。启用方法属于开发配置，见 `docs/factory-dev-guide.md`。
+- 本版本只支持单实例运行。租约持有者固定为 "factory"，多个服务实例会互抢租约。
+
+### 9.10 清理器
+
+清理器（janitor）定期回收已完成的工作区。默认间隔 3600 秒。
+
+- 默认只扫描并列出可删除项（dry-run），不删除任何内容。
+- 实删要 9 项安全条件全部通过。任一条件缺失或未知时，系统保留目录。
+- `auto_clean` 为 `true` 时，周期循环执行实删。9 项条件不变。
+- 手动触发：`POST /api/factory/janitor`。`confirm=true` 时实删，否则只扫描。
+- 删除失败时，系统记录事件，等待下一次周期重试。
+
+9 项安全条件与审计细节见 `docs/factory-dev-guide.md`。
+
+### 9.11 接口速查
+
+全部接口需要 Bearer Token 认证。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/factory/status` | 工厂面板状态 |
+| `GET /api/factory/dashboard` | 端到端监控台 |
+| `GET /api/factory/dashboard/issues/{issue_id}` | 单个 Issue 全貌 |
+| `GET /api/factory/dashboard/timeline` | 事件流水 |
+| `POST /api/factory/intake` | 提交任务 |
+| `POST /api/factory/repos` | 接入仓库 |
+| `GET /api/factory/repo/issues` | 仓库 Issue 清单 |
+| `POST /api/factory/repo/toggle` | 启用或停止工厂跟进 |
+| `GET /api/factory/repo/autonomy` | 读取自治档位与并行度 |
+| `POST /api/factory/repo/autonomy` | 写入自治档位与并行度 |
+| `POST /api/factory/required-checks` | 配置必需检查 |
+| `POST /api/factory/issues/{issue_id}/unblock` | 解除阻塞 |
+| `POST /api/factory/breaker/clear` | 清除熔断 |
+| `POST /api/factory/janitor` | 手动清理 |
+| `GET /api/factory/audit` | 自主处置审计 |
+| `POST /api/factory/campaigns` | 触发测试战役 |
+| `GET /api/factory/campaigns` | 战役列表 |
+| `GET /api/factory/testing/config` | 读取每仓库测试配置 |
+| `POST /api/factory/testing/config` | 写入每仓库测试配置 |
+
+### 9.12 验收状态（2026-12-17）
+
+完整流程已在真实仓库 newkicar/truly-jarvis 验证：issue #227 → PR #232 → 合并 → 主分支 CI 通过 → 结果回到对话 → 清理完毕。
+
+证据：`evidence/e2e-02/`，共 19 个文件，入口是 `INDEX.md`。机器完成 9 项自动能力。4 项操作员桥接与 1 项数据修正如实记录在 `INDEX.md`。
+
+### 参考文档
+
+- `docs/factory-dev-guide.md`：写给开发者和 Agent 的工厂指南。
+- 设计基线：仓库根 `Local_Dots_Software_Factory_Implementation_Handoff_V1.0.md`。
+- 领域术语表：`CONTEXT.md`。
