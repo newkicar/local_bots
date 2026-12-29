@@ -17,8 +17,8 @@
 - 探测缝（which / find_spec）可注入：测试模拟任意引擎子集缺席，
   不依赖宿主机真实安装状态；
 - 构造器延迟导入真实适配器（同 jarvis.py 纪律：模块加载不依赖引擎安装状态）；
-- opencode / cline 适配器尚未实现（build=None）：只登记探测，已安装状态记
-  info 日志，后续票可插拔接入。
+- cline 适配器尚未实现（build=None）：只登记探测，已安装状态记
+  info 日志，后续票可插拔接入；opencode 已于 #49 接线。
 """
 from __future__ import annotations
 
@@ -87,12 +87,20 @@ def _build_jarvis(ctx: EngineContext) -> EngineAdapter:
     return JarvisAdapter(ctx.checkpoints_db)
 
 
+def _build_opencode(ctx: EngineContext) -> EngineAdapter:
+    from app.adapters.opencode import OpenCodeAdapter  # 延迟导入：加载不依赖 CLI 在位
+
+    # cli 缺省 "opencode" 与规格表探测目标 _const("opencode") 一致；
+    # 如需钉选路径（同 LD_CODEX_CLI），后续经 EngineContext 扩展
+    return OpenCodeAdapter()
+
+
 DEFAULT_ENGINE_SPECS: tuple[EngineSpec, ...] = (
     EngineSpec("codex", KIND_CLI, lambda ctx: ctx.codex_cli, _build_codex),
     EngineSpec("jarvis", KIND_PYTHON, _const("jarvis"), _build_jarvis),
-    # opencode / cline：适配器未实现——只登记探测（安装状态在位判定统一入口），
-    # build=None → assemble 不注册，仅 info 日志
-    EngineSpec("opencode", KIND_CLI, _const("opencode"), None),
+    # opencode：#49 已接线（CLI 探测在位 → 构造 OpenCodeAdapter）；
+    # cline：适配器未实现——只登记探测，build=None → assemble 不注册，仅 info 日志
+    EngineSpec("opencode", KIND_CLI, _const("opencode"), _build_opencode),
     EngineSpec("cline", KIND_CLI, _const("cline"), None),
 )
 

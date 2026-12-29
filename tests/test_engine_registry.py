@@ -5,7 +5,7 @@
 
 验收对照：
 - ① 任意子集缺席 → 服务正常启动 + warning 日志 + engines 只含已安装引擎；
-- ② 四个全装 → codex + jarvis 注册（opencode/cline 无适配器不注册）、#22 校验通过；
+- ② 四个全装 → codex + jarvis 注册（cline 无适配器不注册；opencode 已于 #49 接线）、#22 校验通过；
 - ③ 缺省引擎缺席且提交不指定 engine → 路由到优先级最高的已安装引擎并执行成功；
 - ④ 显式指定未挂载引擎 → 422（现有行为不变，绝不静默回退）；
 - ⑤ LD_DEFAULT_ENGINE 覆盖 + settings/.env.example 同步。
@@ -188,12 +188,12 @@ class TestAssemble:
         assert sum(1 for m in warnings if "未安装" in m) == 4
 
     def test_default_specs_shape(self):
-        """默认规格表：四引擎齐备；codex=cli 探测、jarvis=python 探测；opencode/cline 暂无适配器。"""
+        """默认规格表：四引擎齐备；codex/jarvis/opencode 有构造器；cline 暂无适配器。"""
         specs = {s.name: s for s in DEFAULT_ENGINE_SPECS}
         assert ENGINE_PRIORITY == ("jarvis", "codex", "opencode", "cline")
         assert specs["codex"].kind == "cli" and specs["codex"].build is not None
         assert specs["jarvis"].kind == "python" and specs["jarvis"].build is not None
-        assert specs["opencode"].kind == "cli" and specs["opencode"].build is None
+        assert specs["opencode"].kind == "cli" and specs["opencode"].build is not None  # #49 接线
         assert specs["cline"].kind == "cli" and specs["cline"].build is None
 
 
@@ -270,13 +270,14 @@ class TestAppAssembly:
             assert r.json()["engine"] == "codex"
 
     def test_all_four_installed_behavior_unchanged(self):
-        """验收②：四个全装 → codex + jarvis 注册（真实适配器），#22 校验通过写元数据。"""
+        """验收②：四个全装 → codex + jarvis + opencode 注册（真实适配器；
+        cline 仍未实现不注册），#22 校验通过写元数据。"""
         settings = _settings("reg_all4")
         spy = _spy_for(settings, {"codex", "jarvis", "opencode", "cline"})
         app = create_app(settings, engine_registry=spy.registry(DEFAULT_ENGINE_SPECS))
         with TestClient(app) as c:
             assert c.get("/api/health", headers=_headers()).status_code == 200
-        assert set(app.state.dispatcher._engines) == {"codex", "jarvis"}
+        assert set(app.state.dispatcher._engines) == {"codex", "jarvis", "opencode"}
         # #22 校验通过（fake CLI）→ cli_metadata 照旧写入
         assert app.state.cli_metadata == {
             "cli_path": settings.ld_codex_cli, "cli_version": "0.178.0",
