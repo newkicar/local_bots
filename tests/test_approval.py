@@ -10,8 +10,9 @@ from app.adapters.base import EngineAdapter, RunSuspended
 from app.adapters.codex import CodexAdapter
 from app.main import create_app
 from app.permissions import Blacklist
+from tests.fake_proc import FakeSpawn
 from tests.test_api_skeleton import _headers, _settings, _wait_terminal
-from tests.test_codex_adapter import FakeSpawn, _codex_events, _wait_status
+from tests.test_codex_adapter import _codex_events, _wait_status
 
 
 def _client(settings, spawn, instruction: str = "写公司目录"):

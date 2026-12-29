@@ -28,73 +28,10 @@ from fastapi.testclient import TestClient
 from app.adapters.base import EngineError, RunHooks
 from app.adapters.cline import ClineAdapter, _shim_safe_prompt
 from app.main import create_app
+from tests.fake_proc import FakeProc, FakeSpawn
 from tests.test_api_skeleton import _headers, _settings, _wait_terminal
 
 CONV = "conv_1798501128501_tv38gcn"  # 实测会话标识形态（conv_<ts>_<rand>）
-
-
-class FakeStderr:
-    def __init__(self, data: bytes) -> None:
-        self._d = data
-
-    async def read(self, n: int = -1) -> bytes:
-        if n < 0:
-            out, self._d = self._d, b""
-            return out
-        out = self._d[:n]
-        self._d = self._d[n:]
-        return out
-
-
-class FakeProc:
-    """模拟 cline 子进程（duck-typed）：JSONL 事件流 + 可注入退出码/阻塞 stdout。"""
-
-    def __init__(self, events: list[str], rc: int = 0, stderr: str = "",
-                 block_stdout: bool = False) -> None:
-        self._lines = [e.encode("utf-8") + b"\n" for e in events]
-        self.returncode = rc
-        self._block = block_stdout
-        self._block_event = asyncio.Event()
-        self.killed = False
-        self.stdout = self
-        self.stderr = FakeStderr(stderr.encode("utf-8"))
-        self.pid = 42424
-
-    async def read(self, n: int = -1) -> bytes:
-        """分块 read 兼容（适配器自组行缓冲，免疫 64 KiB 行长按制，同 codex 票 11）。"""
-        if self._block:
-            await self._block_event.wait()  # 永不返回，直到任务被取消
-        if not self._lines:
-            return b""
-        data = self._lines.pop(0)
-        if 0 <= n < len(data):
-            self._lines.insert(0, data[n:])
-            return data[:n]
-        return data
-
-    async def wait(self) -> int:
-        return self.returncode
-
-    def kill(self) -> None:
-        self.killed = True
-
-
-class FakeSpawn:
-    def __init__(self, *, events: list[str] | None = None, rc: int = 0,
-                 stderr: str = "", block_stdout: bool = False) -> None:
-        self.events = events or []
-        self.rc = rc
-        self.stderr = stderr
-        self.block_stdout = block_stdout
-        self.calls: list[dict] = []
-        self.last_proc: FakeProc | None = None
-
-    async def __call__(self, cmd: list[str], cwd: str,
-                       env: dict[str, str] | None = None) -> FakeProc:
-        self.calls.append({"cmd": list(cmd), "cwd": cwd, "env": env})
-        self.last_proc = FakeProc(self.events, rc=self.rc, stderr=self.stderr,
-                                  block_stdout=self.block_stdout)
-        return self.last_proc
 
 
 def _cline_events(thread: str = CONV, result: str = "done cline") -> list[str]:

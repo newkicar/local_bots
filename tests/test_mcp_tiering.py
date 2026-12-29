@@ -25,9 +25,10 @@ from app.adapters.codex_mcp import (
     parse_required_servers,
 )
 from app.main import create_app
+from tests.fake_proc import FakeSpawn
 from tests.fakes import FakeEngine
 from tests.test_api_skeleton import _headers, _settings
-from tests.test_codex_adapter import FakeSpawn, _codex_events
+from tests.test_codex_adapter import _codex_events
 
 # 实测样例行（任务 T228d8f8a0327）：WARN 前双空格（regex \s+ 已兼容）
 MCP_WARN_LINE = ("2026-12-16T19:17:56.607321Z  WARN codex_mcp_startup: "

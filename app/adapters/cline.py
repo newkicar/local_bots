@@ -53,18 +53,20 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from app.adapters._runtime import (
+    SpawnFn,
+    _kill_tree,
+    _PopenBridge,
+    pump_lines,
+    read_stderr,
+)
 from app.adapters.base import EngineAdapter, EngineError, RunHooks
 
 logger = logging.getLogger(__name__)
-
-# 鸭子类型 spawn（同 codex）：spawn(cmd, cwd, env) -> async proc
-# （proc：stdout.read(n) 分块读（自组行缓冲） / stderr.read() / wait() / kill() / pid）
-SpawnFn = Callable[[list[str], str, dict[str, str] | None], Awaitable[Any]]
 
 # 副作用台账不记的工具：submit_and_exit 是 cline 完成信号（其 summary 即
 # run_result.text 最终回复），再记一遍纯噪声。
@@ -80,51 +82,6 @@ def _shim_safe_prompt(text: str) -> str:
     到达 CLI）。折叠为单空格（内容保留、行结构丢失）；node 直解 resolver
     传输不经本函数（换行完好）。"""
     return _NEWLINE_RUN.sub(" ", text)
-
-
-class _PopenPipe:
-    """单根 Popen 管道：阻塞 read 经线程池执行（同 codex）。
-
-    os.read 有数据即返回（短读，至多 n 字节）；read(-1) 读到 EOF 为止。
-    """
-
-    def __init__(self, raw: Any) -> None:
-        self._fd = raw.fileno()
-
-    async def read(self, n: int = -1) -> bytes:
-        return await asyncio.get_running_loop().run_in_executor(None, self._read_sync, n)
-
-    def _read_sync(self, n: int) -> bytes:
-        if n < 0:
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(self._fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        return os.read(self._fd, n)
-
-
-class _PopenBridge:
-    """同步 subprocess.Popen 的异步进程面（无 stdin：cline stdin=DEVNULL）。
-
-    背景同 codex：Python 3.14 Windows proactor 下 asyncio.create_subprocess_exec
-    报 WinError 5，改线程池 + 同步 Popen。注入的 spawner（测试）不走本桥。
-    """
-
-    def __init__(self, proc: subprocess.Popen) -> None:
-        self._proc = proc
-        self.stdout = _PopenPipe(proc.stdout) if proc.stdout is not None else None
-        self.stderr = _PopenPipe(proc.stderr) if proc.stderr is not None else None
-        self.pid = proc.pid
-
-    def kill(self) -> None:
-        self._proc.kill()
-
-    async def wait(self) -> int:
-        rc = await asyncio.get_running_loop().run_in_executor(None, self._proc.wait)
-        return rc if rc is not None else 0
 
 
 class _EventSink:
@@ -237,15 +194,16 @@ class ClineAdapter(EngineAdapter):
         try:
             proc = await self._start(cmd, ws, env)
             sink = _EventSink(hooks)
-            await self._drain_stdout(proc, sink)
+            # 分块 read + 自组行缓冲（_runtime.pump_lines）：免疫 64 KiB 行长限制（票 11）
+            await pump_lines(proc.stdout, sink.feed)
             return await self._finalize(proc, sink)
         except asyncio.CancelledError:
             # 取消/关停：终止子进程树后原样抛出（Dispatcher 落 cancelled/interrupted）
-            self._kill_tree(proc, injected=self._spawn is not None)
+            _kill_tree(proc, injected=self._spawn is not None)
             raise
         except BaseException:
             # 其他崩溃路径（EngineError / 解析异常等）：同样终止子进程树，防孤儿残留
-            self._kill_tree(proc, injected=self._spawn is not None)
+            _kill_tree(proc, injected=self._spawn is not None)
             raise
 
     async def reconcile_running(self, task: dict[str, Any], run: dict[str, Any],
@@ -342,25 +300,10 @@ class ClineAdapter(EngineAdapter):
         return await asyncio.to_thread(_spawn)
 
     @staticmethod
-    async def _drain_stdout(proc: Any, sink: _EventSink) -> None:
-        """分块 read + 自组行缓冲：免疫 StreamReader 默认 64 KiB 行长限制（同 codex 票 11）。"""
-        linebuf = b""
-        while True:
-            chunk = await proc.stdout.read(65536)
-            if not chunk:
-                break
-            linebuf += chunk
-            while b"\n" in linebuf:
-                raw_line, linebuf = linebuf.split(b"\n", 1)
-                await sink.feed(raw_line)
-        if linebuf:
-            await sink.feed(linebuf)  # EOF 后残留行可能不以换行结尾
-
-    @staticmethod
     async def _finalize(proc: Any, sink: _EventSink) -> str:
         """收尾判定：error 事件（stdout/stderr）→ 非零退出 → 最终回复。"""
         rc = await proc.wait()
-        stderr_full = await ClineAdapter._read_stderr(proc)
+        stderr_full = await read_stderr(proc)
         err_tail = stderr_full[-500:].strip()
         failures = sink.err_messages + ClineAdapter._scan_stderr_errors(stderr_full)
         if failures:
@@ -371,13 +314,6 @@ class ClineAdapter(EngineAdapter):
         if rc != 0:
             raise EngineError(f"cline 退出码 {rc}（{err_tail or '无 stderr'}）")
         return sink.final_text or sink.done_text or "（cline 未产出最终回复）"
-
-    @staticmethod
-    async def _read_stderr(proc: Any) -> str:
-        if proc.stderr is None:
-            return ""
-        raw = await proc.stderr.read()
-        return raw.decode("utf-8", errors="replace") if raw else ""
 
     @staticmethod
     def _scan_stderr_errors(raw: str) -> list[str]:
@@ -395,21 +331,3 @@ class ClineAdapter(EngineAdapter):
             if event.get("type") == "error":
                 msgs.append(str(event.get("message") or line[:300]))
         return msgs
-
-    @staticmethod
-    def _kill_tree(proc: Any, *, injected: bool) -> None:
-        if proc is None:
-            return
-        with suppress(ProcessLookupError):
-            proc.kill()
-        if injected:
-            return  # 测试注入的 fake proc 无真实 PID，不 taskkill
-        pid = getattr(proc, "pid", None)
-        if not pid:
-            return
-        kw: dict[str, Any] = {"capture_output": True, "timeout": 5}
-        cfn = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if cfn:
-            kw["creationflags"] = cfn
-        with suppress(Exception):
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False, **kw)
