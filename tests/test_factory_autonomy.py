@@ -57,6 +57,7 @@ from app.factory.worktrees import WorktreeManager
 from app.main import create_app
 from app.settings import Settings
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.fakes import FakeEngine
 
 BASE = Path(__file__).resolve().parent / "tmp_workspace" / "factory_autonomy"
@@ -104,12 +105,18 @@ class GhRunner:
 
 
 class FakeTriageTM:
-    """EngineTriage 视角的 TaskManager 替身：状态 / 结果可编排。"""
+    """EngineTriage 视角的 TaskManager 替身：状态 / 结果可编排。
+
+    #87：任务创建改走提交接缝——替身补齐接缝契约面（create_task 回传
+    workspace/engine；transition_task / set_task_workspace 记录不生效）。
+    """
 
     def __init__(self, *, status: str = "completed",
                  result: str | None = None,
                  create_fail: bool = False) -> None:
         self.calls: list[dict] = []
+        self.transitions: list[dict] = []
+        self.workspace_updates: list[tuple] = []
         self.status = status
         self.result = result
         self.create_fail = create_fail
@@ -118,11 +125,21 @@ class FakeTriageTM:
         self.calls.append(kw)
         if self.create_fail:
             raise RuntimeError("create boom")
-        return {"task_id": "Ttriage0000001"}
+        return {"task_id": "Ttriage0000001",
+                "workspace": kw.get("workspace"),
+                "engine": kw.get("engine")}
+
+    async def transition_task(self, task_id: str, to: str,
+                              **kw) -> bool:
+        self.transitions.append({"task_id": task_id, "to": to, **kw})
+        return True
+
+    async def set_task_workspace(self, task_id: str, workspace: str) -> None:
+        self.workspace_updates.append((task_id, workspace))
 
     async def get_task(self, task_id: str) -> dict:
         return {"task_id": task_id, "status": self.status,
-                "result": self.result}
+                "result": self.result, "engine": "codex"}
 
 
 class FakeTriage:
@@ -190,7 +207,8 @@ async def orch_env():
     reporter = FakeReporter()
     triage = FakeTriage()
     sched = FactoryScheduler(s, gw, WorktreeManager(s, GhRunner()), t,
-                             git_runner=GhRunner())
+                             git_runner=GhRunner(),
+                             submission=make_submission(t))
     orch = RecoveryOrchestrator(
         s, sched, gateway_probe=probe, attempts_total=3, concurrency_cap=2,
         cooldown_s=0, gateway_window_s=0, reporter=reporter,
@@ -566,7 +584,7 @@ async def test_engine_triage_reads_task_result():
     tm = FakeTriageTM(status="completed", result=json.dumps(
         {"root_cause": "transient-network", "confidence": 0.9,
          "action": "retry", "reason": "瞬时"}))
-    tri = EngineTriage(tm, engine="codex", timeout_s=5, poll_s=0.05)
+    tri = EngineTriage(tm, submission=make_submission(tm), engine="codex", timeout_s=5, poll_s=0.05)
     v = await tri.classify(repo_id=REPO, gh_issue_number=1,
                            entry_kind="task_failed", cause="unknown",
                            error_text="x", workspace=WTS)
@@ -581,7 +599,7 @@ async def test_engine_triage_reads_task_result():
 async def test_engine_triage_parse_failure_is_low_confidence():
     """#99 对照：AI 有产出但解析失败 → 仍低置信 None（既有标记语义不变）。"""
     tm = FakeTriageTM(status="completed", result="非 JSON 输出")
-    tri = EngineTriage(tm, engine="codex", timeout_s=5, poll_s=0.05)
+    tri = EngineTriage(tm, submission=make_submission(tm), engine="codex", timeout_s=5, poll_s=0.05)
     assert await tri.classify(repo_id=REPO, gh_issue_number=2,
                               entry_kind="task_failed", cause="unknown",
                               error_text=None) is None
@@ -597,7 +615,7 @@ async def test_engine_triage_infrastructure_failures_raise_unavailable(
     """#99：任务创建失败 / 任务非成功终态 → TriageUnavailable（与解析失败
     低置信显式区分；调用方 recovery 审计标记 triage-unavailable）。"""
     tm = FakeTriageTM(**tm_kwargs)
-    tri = EngineTriage(tm, engine="codex", timeout_s=5, poll_s=0.05)
+    tri = EngineTriage(tm, submission=make_submission(tm), engine="codex", timeout_s=5, poll_s=0.05)
     with pytest.raises(TriageUnavailable, match=re.escape(token)):
         await tri.classify(repo_id=REPO, gh_issue_number=2,
                            entry_kind="task_failed", cause="unknown",
@@ -608,7 +626,7 @@ async def test_engine_triage_timeout_raises_unavailable():
     """#99：有界等待超时 → TriageUnavailable（task-not-success: timeout；
     任务留待自然结束的既有语义不变）。"""
     tm = FakeTriageTM(status="queued")
-    tri = EngineTriage(tm, engine="codex", timeout_s=0.2, poll_s=0.05)
+    tri = EngineTriage(tm, submission=make_submission(tm), engine="codex", timeout_s=0.2, poll_s=0.05)
     with pytest.raises(TriageUnavailable, match=re.escape("timeout")):
         await tri.classify(repo_id=REPO, gh_issue_number=3,
                            entry_kind="task_failed", cause="unknown",

@@ -14,6 +14,7 @@ from app.factory.scheduler import FactoryScheduler, blocked_recovery_action
 from app.factory.store import FactoryStore
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.test_factory_scheduler import REPO, FakeGh, FakeGit, _make_ready_issue
 
 HEAD_SHA = "b" * 40
@@ -54,7 +55,7 @@ def _sched(store, tm, *, gh=None, git=None, **kw: Any) -> FactoryScheduler:
     git = git or FakeGit()
     gw = GitHubGateway(runner=gh)
     wtm = WorktreeManager(store, git)
-    return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw)
+    return FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm), **kw)
 
 
 async def _dispatch_to_developing(store, tm, gh_no, *, rolling_limit=2):

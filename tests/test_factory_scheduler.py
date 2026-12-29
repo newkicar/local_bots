@@ -37,6 +37,7 @@ from app.factory.store import FactoryStore
 from app.factory.unblock import UnblockService
 from app.factory.worktrees import GitResult, WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.fakes import FakeEngine
 
 REPO = "newkicar/local-dots-factory-test"
@@ -242,7 +243,7 @@ async def _make_flag_off_issue(store: FactoryStore, gh_no: int = 10) -> str:
     return issue["issue_id"]
 
 def _scheduler(store, gw, wtm, tm, git, **kw):
-    return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw)
+    return FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm), **kw)
 
 
 # ============================================================
@@ -270,7 +271,7 @@ class TestNonReadyNotDispatched:
         gw = GitHubGateway(runner=gh)
         git = FakeGit()
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched.dispatch(issue_id)
         assert result["dispatched"] is False
         assert "PLANNING" in result["reason"]
@@ -285,7 +286,7 @@ class TestNonReadyNotDispatched:
         gw = GitHubGateway(runner=gh)
         git = FakeGit()
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched.dispatch(issue_id)
         assert result["dispatched"] is False
         assert "failure=1" in result["reason"]
@@ -299,7 +300,7 @@ class TestNonReadyNotDispatched:
         gw = GitHubGateway(runner=gh)
         git = FakeGit()
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched.dispatch(issue_id)
         assert result["dispatched"] is False
         assert "pending=1" in result["reason"]
@@ -328,7 +329,7 @@ class TestNonReadyNotDispatched:
         gw = GitHubGateway(runner=gh)
         git = FakeGit()
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git,
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm),
                                  dependency_check=_dep_check)
         result = await sched.dispatch(issue_id)
         assert result["dispatched"] is False
@@ -364,7 +365,7 @@ class TestReadyFullChain:
 
         tm2 = TaskManager(tmp_dir / "tasks2.db", notify=_notify)
         await tm2.open()
-        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
         sched_holder["sched"] = sched
 
         result = await sched.dispatch(issue_id)
@@ -411,7 +412,7 @@ class TestReadyFullChain:
 
         tm2 = TaskManager(tmp_dir / "tasks3.db", notify=_notify)
         await tm2.open()
-        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
         sched_holder["sched"] = sched
 
         result = await sched.dispatch(issue_id)
@@ -437,7 +438,7 @@ class TestThreeLayerIds:
         git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
                        "worktree add": [GitResult(True, 0, "", "")]})
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched.dispatch(issue_id)
 
         task_id = result["task_id"]
@@ -488,7 +489,7 @@ class TestOneIssueOnePr:
 
         tm2 = TaskManager(tmp_dir / "tasks4.db", notify=_notify)
         await tm2.open()
-        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
         sched_holder["sched"] = sched
 
         r1 = await sched.dispatch(issue1)
@@ -523,7 +524,7 @@ class TestSandboxConservative:
         git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
                        "worktree add": [GitResult(True, 0, "", "")]})
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched.dispatch(issue_id)
         got = await tm.get_task(result["task_id"])
         assert got["writes_authorized"] == 1
@@ -547,7 +548,7 @@ class TestCodexAdapterUnchanged:
         git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
                        "worktree add": [GitResult(True, 0, "", "")]})
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched.dispatch(issue_id)
         got = await tm.get_task(result["task_id"])
         assert got["agent_id"] == "codex:captain"
@@ -568,7 +569,7 @@ class TestIdempotencyAndEdges:
         git = FakeGit({"worktree list": [GitResult(True, 0, "", "")] * 2,
                        "worktree add": [GitResult(True, 0, "", "")]})
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
 
         r1 = await sched.dispatch(issue_id)
         assert r1["dispatched"] is True
@@ -584,7 +585,7 @@ class TestIdempotencyAndEdges:
                        "worktree add": [GitResult(True, 0, "", "")],
                        "push -u": [GitResult(False, 128, "", "fatal: unable to push")]})
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
 
         result = await sched.dispatch(issue_id)
         task_id = result["task_id"]
@@ -601,7 +602,7 @@ class TestIdempotencyAndEdges:
                        "worktree add": [GitResult(True, 0, "", "")],
                        "push -u": [GitResult(True, 0, "", "")]})
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
 
         result = await sched.dispatch(issue_id)
         task_id = result["task_id"]
@@ -626,7 +627,7 @@ class TestIdempotencyAndEdges:
                        "worktree add": [GitResult(True, 0, "", "")],
                        "push -u": [GitResult(True, 0, "", "")]})
         wtm = WorktreeManager(store, git)
-        sched1 = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched1 = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched1.dispatch(issue_id)
         task_id = result["task_id"]
 
@@ -636,7 +637,7 @@ class TestIdempotencyAndEdges:
         gw2 = GitHubGateway(runner=gh2)
         git2 = FakeGit({"push -u": [GitResult(True, 0, "", "")]})
         wtm2 = WorktreeManager(store, git2)
-        sched2 = FactoryScheduler(store, gw2, wtm2, tm, git_runner=git2)
+        sched2 = FactoryScheduler(store, gw2, wtm2, tm, git_runner=git2, submission=make_submission(tm))
 
         class _FailingGit:
             async def run(self, args, *, timeout=120.0):
@@ -1744,7 +1745,7 @@ class TestT18SandboxRoot:
         git = FakeGit({"worktree list": [GitResult(True, 0, "", "")],
                        "worktree add": [GitResult(True, 0, "", "")]})
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         result = await sched.dispatch(issue_id)
         got = await tm.get_task(result["task_id"])
         assert got["sandbox_root"] == compute_sandbox_root(CLONE, WTS)
@@ -1769,7 +1770,7 @@ class TestT23PlanningPromotion:
         git = FakeGit()
         wtm = WorktreeManager(store, git)
         kw = {"dependency_check": gate} if gate is not None else {}
-        return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw), gh
+        return FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm), **kw), gh
 
     async def test_planning_no_deps_promotes_ready(self, store, tm, catalog, tmp_dir):
         """无依赖 + 闸门已接：poll() 晋级 PLANNING → READY；base_ci 红则不派发。"""
@@ -2282,7 +2283,7 @@ class TestIssueDiscovery:
         git = FakeGit()
         wtm = WorktreeManager(store, git)
         kw = {"dependency_check": gate} if gate is not None else {}
-        return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw), gh
+        return FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm), **kw), gh
 
     async def _seed_project(self, store, *, enabled=True, discover=None):
         await store.upsert_project(REPO, name="test-repo", default_branch="main",
@@ -2510,7 +2511,7 @@ class TestPrOpenReentry:
 
         tm2 = TaskManager(tmp_dir / f"{db_suffix}.db", notify=_notify)
         await tm2.open()
-        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
         holder["sched"] = sched
         await ensure_reviewer_identity(catalog)
         r = await sched.dispatch(i)
@@ -2571,7 +2572,7 @@ class TestPrOpenReentry:
         tm2 = TaskManager(tmp_dir / "i55c.db")
         await tm2.open()
         try:
-            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
             await store.human_transition(
                 i, "PR_OPEN", actor="test", reason="#55 无任务史播种")
             out = await sched.redispatch_review(i)
@@ -2593,7 +2594,7 @@ class TestPrOpenReentry:
         tm2 = TaskManager(tmp_dir / "i55d.db")
         await tm2.open()
         try:
-            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
             await store.human_transition(
                 i, "PR_OPEN", actor="test", reason="#55 no-op 播种")
             await store.append_event(
@@ -2661,7 +2662,7 @@ class TestNeedsFixCycle:
 
         tm2 = TaskManager(tmp_dir / f"{db_suffix}.db", notify=_notify)
         await tm2.open()
-        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
         holder["sched"] = sched
         await ensure_captain_identity(catalog)
         await ensure_reviewer_identity(catalog)
@@ -2715,7 +2716,7 @@ class TestNeedsFixCycle:
         tm2 = TaskManager(tmp_dir / "i58b.db")
         await tm2.open()
         try:
-            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git,
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2),
                                      retry_cap=3)
             await store.human_transition(
                 i, "NEEDS_FIX", actor="test", reason="#58 耗尽播种")
@@ -2747,7 +2748,7 @@ class TestNeedsFixCycle:
         tm2 = TaskManager(tmp_dir / "i58c.db")
         await tm2.open()
         try:
-            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git,
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2),
                                      rolling_limit=1)
             ra = await sched.dispatch(a)
             assert ra["dispatched"] is True
@@ -2835,7 +2836,7 @@ class TestCycleTokenReentry:
         tm2 = TaskManager(tmp_dir / "i60a.db", notify=_notify)
         await tm2.open()
         try:
-            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
             holder["sched"] = sched
             await ensure_captain_identity(catalog)
             await ensure_reviewer_identity(catalog)
@@ -2896,7 +2897,7 @@ class TestCycleTokenReentry:
         tm2 = TaskManager(tmp_dir / "i60b.db", notify=_notify)
         await tm2.open()
         try:
-            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
             holder["sched"] = sched
             await ensure_captain_identity(catalog)
             await ensure_reviewer_identity(catalog)

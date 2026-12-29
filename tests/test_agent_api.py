@@ -50,12 +50,13 @@ def test_agent_api_auth_and_builtins():
         assert r.status_code == 200, r.text
         agents = {a["agent_id"]: a for a in r.json()["agents"]}
         # 票 19/20：服务 lifespan 幂等登记工厂内建身份（codex:captain / codex:reviewer / codex:planner），
-        # 票 70：+coordinator / 7 维度 tester；API 级可见 6 个目录内建
-        # （#51：+opencode/cline）+ 3 个工厂内建 + 8 个测试战役内建 = 17
+        # 票 70：+coordinator / 7 维度 tester；#87：+triage（分诊身份播种）；
+        # API 级可见 6 个目录内建（#51：+opencode/cline）+ 4 个工厂内建
+        # + 8 个测试战役内建 = 18
         assert set(agents) == {"jarvis:default", "codex:default", "codex:worker",
                                "codex:explorer", "opencode:default", "cline:default",
                                "codex:captain", "codex:reviewer", "codex:planner",
-                               "codex:coordinator",
+                               "codex:triage", "codex:coordinator",
                                "codex:tester:functional", "codex:tester:boundary",
                                "codex:tester:exception", "codex:tester:regression",
                                "codex:tester:concurrency", "codex:tester:integration",

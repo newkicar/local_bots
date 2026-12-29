@@ -35,17 +35,22 @@ from app.agents.catalog import (
     PLANNER_DESCRIPTOR,
     REVIEWER_AGENT_ID,
     REVIEWER_DESCRIPTOR,
+    TRIAGE_AGENT_ID,
+    TRIAGE_DESCRIPTOR,
     AgentCatalog,
     build_captain_descriptor,
     build_planner_descriptor,
     build_reviewer_descriptor,
+    build_triage_descriptor,
     captain_agent_id,
     ensure_captain_identity,
     ensure_planner_identity,
     ensure_reviewer_identity,
+    ensure_triage_identity,
     planner_agent_id,
     resolve_factory_engine,
     reviewer_agent_id,
+    triage_agent_id,
 )
 from app.factory.github import GitHubGateway
 from app.factory.intake import IntakeService
@@ -53,6 +58,7 @@ from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.test_factory_scheduler import (
     CLONE,
     REPO,
@@ -97,13 +103,16 @@ async def catalog(tmp_dir):
     await c.close()
 
 
-def _sched(store, tm, *, gh=None, git=None, **kw) -> FactoryScheduler:
+def _sched(store, tm, *, gh=None, git=None, engine_probe=None, **kw) -> FactoryScheduler:
     gh = gh or FakeGh()
     gh.pr_head_sha = REVIEWER_SHA
     git = git or FakeGit()
     gw = GitHubGateway(runner=gh)
     wtm = WorktreeManager(store, git)
-    return FactoryScheduler(store, gw, wtm, tm, git_runner=git, **kw)
+    # #87：探针经提交接缝注入（scheduler 不再持有探测缝）；缺省恒挂载
+    submission = make_submission(tm, engine_probe=engine_probe)
+    return FactoryScheduler(store, gw, wtm, tm, git_runner=git,
+                            submission=submission, **kw)
 
 
 def _settings(engine: str) -> SimpleNamespace:
@@ -154,6 +163,8 @@ class TestIdentityGeneralization:
         assert reviewer_agent_id("OpenCode") == "opencode:reviewer"  # 规范化
         assert planner_agent_id("") == "codex:planner"               # 空值回落
         assert captain_agent_id(None) == "codex:captain"             # None 回落
+        assert triage_agent_id("opencode") == "opencode:triage"      # #87
+        assert triage_agent_id(None) == "codex:triage"               # None 回落
 
     def test_codex_descriptors_unchanged(self):
         # 验收①：codex 描述符与 #50 前常量逐字段一致（行为不变）
@@ -163,6 +174,9 @@ class TestIdentityGeneralization:
         assert CAPTAIN_AGENT_ID == "codex:captain"
         assert REVIEWER_AGENT_ID == "codex:reviewer"
         assert PLANNER_AGENT_ID == "codex:planner"
+        # #87：triage 描述符同构造契约（builtin → trusted+available）
+        assert build_triage_descriptor("codex") == TRIAGE_DESCRIPTOR
+        assert TRIAGE_AGENT_ID == "codex:triage"
 
     def test_engine_parameterized_descriptors(self):
         # 验收②：非 codex 引擎描述符——engine/agent_id/name 跟随，其余语义不变
@@ -178,29 +192,39 @@ class TestIdentityGeneralization:
         assert build_reviewer_descriptor("jarvis")["name"] == "Jarvis Reviewer"
         # 未登记引擎按 capitalize 兜底，不抛错
         assert build_captain_descriptor("weird-engine")["name"] == "Weird-engine Captain"
+        # #87：triage 描述符引擎跟随
+        t = build_triage_descriptor("opencode")
+        assert t["agent_id"] == "opencode:triage"
+        assert t["name"] == "OpenCode Triage"
+        assert t["metadata"] == {"role": "triage"}
 
     async def test_ensure_identities_follow_engine_arg(self, catalog):
-        # 验收②：显式 engine → <engine>:<role> 三身份登记（builtin → trusted+available）
+        # 验收②：显式 engine → <engine>:<role> 四身份登记（builtin → trusted+available）
         await ensure_captain_identity(catalog, "opencode")
         await ensure_reviewer_identity(catalog, "opencode")
         await ensure_planner_identity(catalog, "opencode")
+        await ensure_triage_identity(catalog, "opencode")
         cap = await catalog.get_agent("opencode:captain")
         rev = await catalog.get_agent("opencode:reviewer")
         pla = await catalog.get_agent("opencode:planner")
-        for a in (cap, rev, pla):
+        tri = await catalog.get_agent("opencode:triage")
+        for a in (cap, rev, pla, tri):
             assert a is not None
             assert a["discovery_status"] == "available"
             assert a["trust_state"] == "trusted"
         assert cap["metadata"]["role"] == "captain"
         assert rev["metadata"]["role"] == "reviewer"
         assert pla["metadata"]["role"] == "planner"
+        assert tri["metadata"]["role"] == "triage"
 
     async def test_ensure_identities_default_unchanged(self, catalog):
         # 验收①：无参调用（main.py 现状）→ codex 身份，行为不变
         await ensure_captain_identity(catalog)
         await ensure_reviewer_identity(catalog)
         await ensure_planner_identity(catalog)
-        for agent_id in (CAPTAIN_AGENT_ID, REVIEWER_AGENT_ID, PLANNER_AGENT_ID):
+        await ensure_triage_identity(catalog)
+        for agent_id in (CAPTAIN_AGENT_ID, REVIEWER_AGENT_ID, PLANNER_AGENT_ID,
+                         TRIAGE_AGENT_ID):
             a = await catalog.get_agent(agent_id)
             assert a is not None, agent_id
             assert a["trust_state"] == "trusted"
@@ -460,15 +484,15 @@ class TestResumeCapability:
 class TestDefaultProbeRegistryBacked:
     def test_cli_absent_means_unmounted(self, monkeypatch, real_default_engine_probe):
         # CLI 缺席（which 未命中）+ Python 包缺席 → 未挂载；未登记引擎 → 未挂载不抛错
+        # #87：缺省探针归接缝（_registry_engine_probe(settings) 显式收 settings，
+        # 不再内部 get_settings()——用例直接传入，无需 monkeypatch settings 源）
         monkeypatch.setattr(shutil, "which", lambda name: None)
         monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-        monkeypatch.setattr(
-            "app.factory.scheduler.get_settings",
-            lambda: SimpleNamespace(
-                ld_codex_cli="codex",
-                checkpoints_db_path=Path("data/checkpoints.db"),
-                ld_data_dir=Path("data")))
-        probe = real_default_engine_probe()
+        settings = SimpleNamespace(
+            ld_codex_cli="codex",
+            checkpoints_db_path=Path("data/checkpoints.db"),
+            ld_data_dir=Path("data"))
+        probe = real_default_engine_probe(settings)
         assert probe("codex") is False
         assert probe("jarvis") is False
         assert probe("opencode") is False
@@ -478,13 +502,11 @@ class TestDefaultProbeRegistryBacked:
         # which 命中 → codex 挂载（探测目标随 LD_CODEX_CLI 钉选）
         monkeypatch.setattr(shutil, "which", lambda name: f"C:/bin/{name}")
         monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-        monkeypatch.setattr(
-            "app.factory.scheduler.get_settings",
-            lambda: SimpleNamespace(
-                ld_codex_cli="codex",
-                checkpoints_db_path=Path("data/checkpoints.db"),
-                ld_data_dir=Path("data")))
-        probe = real_default_engine_probe()
+        settings = SimpleNamespace(
+            ld_codex_cli="codex",
+            checkpoints_db_path=Path("data/checkpoints.db"),
+            ld_data_dir=Path("data"))
+        probe = real_default_engine_probe(settings)
         assert probe("codex") is True
         assert probe("opencode") is True
         # probe 只看安装态（which/find_spec 命中）；构造器在位与否由 assemble 决定
@@ -521,6 +543,7 @@ async def _attach_planner(store, tm, *, engine_kw: dict[str, Any]) -> dict:
     svc = IntakeService(store=store, gateway=_FakeGateway(),
                         task_manager=tm,
                         dispatcher=_FakeDispatcher(),
+                        submission=make_submission(tm),
                         **engine_kw)
     proj = {"local_clone_path": CLONE}
     fresh = await svc._ensure_planner_attached(row, proj, REPO, "验收描述", [])

@@ -35,6 +35,7 @@ from app.factory.store import FactoryStore, IllegalTransition
 from app.factory.unblock import UnblockService
 from app.factory.worktrees import WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.test_factory_scheduler import CLONE, WTS, FakeGh, FakeGit
 
 REPO = "newkicar/local-dots-factory-test"
@@ -283,7 +284,7 @@ async def env36():
     gw = GitHubGateway(runner=gh)
     git = FakeGit()
     wtm = WorktreeManager(s, git)
-    sched = FactoryScheduler(s, gw, wtm, t, git_runner=git)
+    sched = FactoryScheduler(s, gw, wtm, t, git_runner=git, submission=make_submission(t))
     unblock = UnblockService(s, sched)
     probe = FakeGatewayProbe()
     reporter = FakeReporter()

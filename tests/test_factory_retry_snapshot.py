@@ -26,6 +26,7 @@ from app.factory.scheduler import (
 from app.factory.store import FactoryStore
 from app.factory.worktrees import GitResult, WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 from tests.test_factory_reconcile import _dispatch_to_developing
 from tests.test_factory_scheduler import (
     REPO,
@@ -199,7 +200,7 @@ class TestRetrySnapshotScheduler:
         gh.pr_head_sha = REVIEWER_SHA
         gw = GitHubGateway(runner=gh)
         wtm = WorktreeManager(store, git)
-        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git)
+        sched = FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm))
         return sched, issue_id
 
     async def test_fail_soft_degrades_to_plain_retry(self, store, tm, catalog):
@@ -266,7 +267,7 @@ class TestNoDuplicatePr:
         tm2 = TaskManager(tmp_dir / "tasks_i18.db", notify=_notify)
         await tm2.open()
         try:
-            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git)
+            sched = FactoryScheduler(store, gw, wtm, tm2, git_runner=git, submission=make_submission(tm2))
             holder["sched"] = sched
             await ensure_captain_identity(catalog)
             await ensure_reviewer_identity(catalog)

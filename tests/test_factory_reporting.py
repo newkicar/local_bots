@@ -29,6 +29,7 @@ from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.merge_controller import MergeController
 from app.factory.reporting import FactoryReporter
 from app.factory.store import FactoryStore
+from tests.factory_seam import make_submission
 from tests.test_factory_merge_controller import (
     GREEN,
     HEAD,
@@ -68,13 +69,27 @@ class FakeHub:
 
 
 class FakeTM:
-    """TaskManager 假件：create_task 恒定返回 task-x（不建真任务）。"""
+    """TaskManager 假件：create_task 恒定返回 task-x（不建真任务）。
+
+    #87：planner 创建改走提交接缝——补齐接缝契约面（workspace/engine 回传、
+    transition_task 记录、get_task 带 engine）。
+    """
+
+    def __init__(self) -> None:
+        self.transitions: list[dict] = []
 
     async def create_task(self, **kwargs: Any) -> dict[str, Any]:
-        return {"task_id": "task-x"}
+        return {"task_id": "task-x", "workspace": r"C:\fake\ws",
+                "engine": kwargs.get("engine")}
+
+    async def transition_task(self, task_id: str, to: str,
+                              **kwargs: Any) -> bool:
+        self.transitions.append({"task_id": task_id, "to": to, **kwargs})
+        return True
 
     async def get_task(self, task_id: str) -> dict[str, Any]:
-        return {"task_id": task_id, "status": "completed", "result": None}
+        return {"task_id": task_id, "status": "completed", "result": None,
+                "engine": "codex"}
 
 
 class FakeDispatcher:
@@ -319,9 +334,11 @@ class TestBlockedWithoutUncertain:
 class TestIntakePassthrough:
     async def test_submit_conversation_id_stored_on_request(self, store):
         await _register_project(store, REPO, CLONE, WTS)
+        ftm = FakeTM()
         svc = IntakeService(
             store=store, gateway=GitHubGateway(runner=FakeGh()),
-            task_manager=FakeTM(), dispatcher=FakeDispatcher())
+            task_manager=ftm, dispatcher=FakeDispatcher(),
+            submission=make_submission(ftm))
         res = await svc.submit(REPO, "修一下首页崩溃",
                                conversation_id=CID)
 

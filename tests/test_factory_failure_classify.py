@@ -37,6 +37,7 @@ from app.factory.scheduler import FactoryScheduler
 from app.factory.store import FactoryStore
 from app.factory.worktrees import GitResult, WorktreeManager
 from app.task_manager import TaskManager
+from tests.factory_seam import make_submission
 
 REPO = "newkicar/local-dots-factory-test"
 CLONE = r"C:\clones\test"
@@ -120,6 +121,7 @@ def _scheduler(store, tm: TaskManager, **kw) -> FactoryScheduler:
         WorktreeManager(store, FakeGit()),
         tm,
         git_runner=FakeGit(),
+        submission=make_submission(tm),
         **kw,
     )
 

@@ -34,6 +34,7 @@ from app.factory.store import FactoryStore
 from app.factory.worktrees import WorktreeManager
 from app.main import create_app
 from app.settings import Settings
+from tests.factory_seam import make_submission
 from tests.fakes import FakeEngine
 
 BASE = os.path.join(
@@ -359,7 +360,8 @@ class TestSchedulerGates:
         git = RecordingGitRunner()
         sched = FactoryScheduler(
             store, GitHubGateway(runner=gh), WorktreeManager(store, git),
-            FakeTM({}), git_runner=git)
+            FakeTM({}), git_runner=git,
+            submission=make_submission(FakeTM({})))
         results = await sched.poll()
         assert results == []
         assert gh.calls == []  # 发现跳过：零 gh 调用
@@ -375,7 +377,8 @@ class TestSchedulerGates:
         git = RecordingGitRunner()
         sched = FactoryScheduler(
             store, GitHubGateway(runner=gh), WorktreeManager(store, git),
-            FakeTM({}), git_runner=git)
+            FakeTM({}), git_runner=git,
+            submission=make_submission(FakeTM({})))
         res = await sched.finish_dev_task(dev, TASK_ID)
         assert res["finished"] is False
         assert "跳过" in res["reason"]
