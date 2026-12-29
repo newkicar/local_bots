@@ -145,11 +145,13 @@ async def _seed_failed_dev_task(store: FactoryStore, tm: TaskManager,
     task_id = task["task_id"]
     assert await tm.transition_task(task_id, "running")
     assert await tm.transition_task(task_id, "failed", error=error)
+    # #76：类型化列与生产 producer 同形（_last_dev_task 已切 facts_for）
     await store.append_event(
         "task_created", issue_id, "DEVELOPING", "DEVELOPING",
         idem_key=f"task-created-seed:{issue_id}",
         result=(f"task_id={task_id};run_id={task['runs'][0]['run_id']};"
-                f"branch=factory/issue-1;worktree=issue-1"))
+                f"branch=factory/issue-1;worktree=issue-1"),
+        task_id=task_id, run_id=task["runs"][0]["run_id"])
     return task_id
 
 

@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 REPORT_STATES: frozenset[str] = frozenset(
     {"DONE", "INTEGRATION_FAILED", "BLOCKED"})
 
+# 旧 result prose 正则（#76 起无使用方：_compose/_merged_facts/
+# _integration_facts 已切台账 + 类型化列）；死代码待 #77 删除。
 _MERGED_RE = re.compile(r"sha=([^;\s]+);pr=(\d+)")
 _INTEG_RE = re.compile(r"pr=(\d+|None);sha=([^;\s]+);failure=(\d+)")
 _UNCERTAIN_RE = re.compile(r"pr=(\d+);head=([^;\s]+)")
@@ -145,12 +147,13 @@ class FactoryReporter:
             checks = (f"验证：主分支 CI 全绿（{n} 项检查）"
                       if n else "验证：主分支 CI 全绿")
             pr_line = (f"合并：PR #{pr}（head {sha[:12]}）"
-                       if pr else "合并：已进入主分支")
+                       if pr and sha else "合并：已进入主分支")
             return (f"工厂结果：{name} 的 issue #{no} 已完成并合入。\n"
                     f"- {pr_line}\n- {checks}")
         if state == "INTEGRATION_FAILED":
             pr, sha, n = await self._integration_facts(issue["issue_id"])
-            pr_part = f"PR #{pr}（{sha[:12]}）" if pr else "触发合并提交"
+            pr_part = (f"PR #{pr}（{sha[:12]}）"
+                       if pr and sha else "触发合并提交")
             return (f"工厂结果：{name} 的 issue #{no} 合并后主分支 CI 未通过，"
                     f"工厂已暂停该仓库（库级熔断激活，停派发）。"
                     f"\n- 触发：{pr_part}，失败 {n} 项检查"
@@ -159,24 +162,27 @@ class FactoryReporter:
         evs = await self._store.events("merge_uncertain", issue["issue_id"])
         if not evs:
             return None
-        m = _UNCERTAIN_RE.search(evs[-1].get("result") or "")
+        # #76：现场 PR / head 经事件类型化列读取（非 prose 正则）
+        ev = evs[-1]
+        pr, head = ev.get("pr_number"), ev.get("head_sha")
         detail = ""
-        if m:
-            detail = f"\n- 现场：PR #{m.group(1)}（head {m.group(2)[:12]}）"
+        if pr is not None and head:
+            detail = f"\n- 现场：PR #{pr}（head {head[:12]}）"
         return (f"工厂状态：{name} 的 issue #{no} 合并结果不确定，"
                 f"已 BLOCKED（不自动重试）。{detail}"
                 "\n- 请人工核对 PR 实际状态后再续处理")
 
     async def _merged_facts(self, issue_id: str
                             ) -> tuple[int | None, str | None, int | None]:
-        """近一条 merged / base_verified 事件的（pr, sha, checks数）；缺失为 None。"""
-        pr: int | None = None
-        sha: str | None = None
-        for ev in reversed(await self._store.events("merged", issue_id)):
-            m = _MERGED_RE.search(ev.get("result") or "")
-            if m:
-                sha, pr = m.group(1), int(m.group(2))
-                break
+        """合并事实（pr, merged_sha, checks数）；#76 经 factory_merge 台账
+        读取（facts_for），checks 数仍取 base_verified 事件 prose（非四族）。
+
+        pr 与 merged_sha 同取同舍（台账未确认合并 → 两者皆 None，
+        呈现层回退「已进入主分支」文案，与旧 merged 事件缺失行为一致）。
+        """
+        facts = await self._store.facts_for(issue_id)
+        sha = facts["merged_sha"]
+        pr: int | None = facts["pr_number"] if sha else None
         n: int | None = None
         for ev in reversed(await self._store.events("base_verified", issue_id)):
             m = re.search(r"checks=(\d+)", ev.get("result") or "")
@@ -187,10 +193,12 @@ class FactoryReporter:
 
     async def _integration_facts(self, issue_id: str
                                  ) -> tuple[int | None, str | None, int | None]:
+        """熔断事实（pr, head, 失败检查数）；#76 pr/head 经 integration_failed
+        事件类型化列读取，failure 数仍取 prose（非四族）。"""
         for ev in reversed(await self._store.events(
                 "integration_failed", issue_id)):
-            m = _INTEG_RE.search(ev.get("result") or "")
-            if m:
-                pr = None if m.group(1) == "None" else int(m.group(1))
-                return pr, m.group(2), int(m.group(3))
+            m = re.search(r"failure=(\d+)", ev.get("result") or "")
+            if m is None:
+                continue
+            return ev.get("pr_number"), ev.get("head_sha"), int(m.group(1))
         return None, None, None

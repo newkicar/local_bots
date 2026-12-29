@@ -134,8 +134,11 @@ async def _seed(store, *, gh=42, done=True, merged=True, rec_state="ready",
             break
         await store.transition_issue(issue["issue_id"], st, idem_key=f"seed-{gh}-{i}")
     if merged:
+        # #76：台账行携带 issue_id（与生产 producer record_merge 同形）——
+        # janitor merged-verified 条件已切 facts_for 台账直读
         mg = await store.record_merge(
-            REPO, "master", gh, HEAD_SHA, idem_key=f"seed-{gh}-merge")
+            REPO, "master", gh, HEAD_SHA, issue_id=issue["issue_id"],
+            idem_key=f"seed-{gh}-merge")
         await store.set_merge_state(mg["merge_id"], "merged",
                                     idem_key=f"seed-{gh}-merged")
         await store.append_event(

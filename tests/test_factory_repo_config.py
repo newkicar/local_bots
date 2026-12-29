@@ -272,10 +272,13 @@ class TestToggle:
         await _register_project(store)
         dev = await _mk_issue(store, 1, *DEV_CHAIN)
         done = await _mk_issue(store, 2, *DEV_CHAIN)
+        # #76：类型化 task_id 列（_last_task_id 已切 facts_for 读取）
         await store.append_event(
-            "task_created", dev, None, "created", result=f"task_id={TASK_ID}")
+            "task_created", dev, None, "created", result=f"task_id={TASK_ID}",
+            task_id=TASK_ID)
         await store.append_event(
-            "task_created", done, None, "created", result="task_id=Tfedcba987654")
+            "task_created", done, None, "created",
+            result="task_id=Tfedcba987654", task_id="Tfedcba987654")
         tm = FakeTM({TASK_ID: "running", "Tfedcba987654": "failed"})
         dsp = FakeDispatcher()
         svc = RepoConfigService(store, gateway=FakeGateway(), repos_root=root,
@@ -291,8 +294,10 @@ class TestToggle:
         store, root, _svc, _gw = env
         await _register_project(store)
         dev = await _mk_issue(store, 1, *DEV_CHAIN)
+        # #76：类型化 task_id 列（_last_task_id 已切 facts_for 读取）
         await store.append_event(
-            "task_created", dev, None, "created", result=f"task_id={TASK_ID}")
+            "task_created", dev, None, "created", result=f"task_id={TASK_ID}",
+            task_id=TASK_ID)
         dsp = FakeDispatcher()
         svc = RepoConfigService(
             store, gateway=FakeGateway(), repos_root=root,

@@ -201,10 +201,13 @@ class TestRetryCap:
         """框2/4：事件流指向不可读任务 → BLOCKED + task_missing。"""
         issue_id = await _make_ready_issue(store, gh_no=61)
         assert await store.transition_issue(issue_id, "CLAIMED")
+        # #76：类型化列与生产 producer 同形——事件指向的任务在任务库
+        # 不可读（task_missing 路径的原本意图，不因 reader 切换而失真）
         await store.append_event(
             "task_created", issue_id, "CLAIMED", "DEVELOPING",
             idem_key=f"task-created:{issue_id}",
-            result=f"task_id=T{'f' * 12};run_id=R{'e' * 12};branch=factory/issue-61")
+            result=f"task_id=T{'f' * 12};run_id=R{'e' * 12};branch=factory/issue-61",
+            task_id=f"T{'f' * 12}", run_id=f"R{'e' * 12}")
         assert await store.transition_issue(issue_id, "DEVELOPING")
         s = _sched(store, tm)
         rep = await s.reconcile_on_restart()
@@ -328,10 +331,12 @@ class TestBlockedRecoveryReconcile:
         """gh 92：task-missing BLOCKED + RECOVERING 预算耗尽 → 机器升级 WAITING_HUMAN。"""
         issue_id = await _make_ready_issue(store, gh_no=92)
         assert await store.transition_issue(issue_id, "CLAIMED")
+        # #76：类型化列与生产 producer 同形（_last_dev_task 已切 facts_for）
         await store.append_event(
             "task_created", issue_id, "CLAIMED", "DEVELOPING",
             idem_key=f"task-created:{issue_id}",
-            result=f"task_id=T{'e' * 12};run_id=R{'e' * 12};branch=factory/issue-92")
+            result=f"task_id=T{'e' * 12};run_id=R{'e' * 12};branch=factory/issue-92",
+            task_id=f"T{'e' * 12}", run_id=f"R{'e' * 12}")
         assert await store.transition_issue(issue_id, "DEVELOPING")
         rep0 = await _sched(store, tm).reconcile_on_restart()
         assert rep0["actions"].get("blocked") == 1, rep0

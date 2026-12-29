@@ -78,10 +78,12 @@ async def _seed_blocked_recovering(store: FactoryStore, *, gh: int) -> dict:
         "recovery_attempt", iid, "BLOCKED", "BLOCKED",
         idem_key=f"recovery-attempt:{iid}:ev1:n1",
         result="cause=transient-network;n=1")
+    # #76：关联 ID 经事件类型化列读取（_linked_ids 已切类型化列）
     await store.append_event(
         "task_retry", iid, "BLOCKED", "BLOCKED",
         idem_key=f"retry:{iid}:1",
-        result="task_id=T-seed;run_id=R-seed;branch=feature/x")
+        result="task_id=T-seed;run_id=R-seed;branch=feature/x",
+        task_id="T-seed", run_id="R-seed")
     return issue
 
 
@@ -141,7 +143,7 @@ async def test_issue_status_blocked_recovering(store) -> None:
     assert lanes["recovery_attempt"] == "recovery"
     assert lanes["machine_transition"] == "recovery"
     assert lanes["task_retry"] is None
-    # 关联 run/task ID（来自事件 result 白名单键）
+    # 关联 run/task ID（#76：来自事件类型化列，非 result 白名单键解析）
     assert row["linked"]["task_ids"] == ["T-seed"]
     assert row["linked"]["run_ids"] == ["R-seed"]
     assert row["linked"]["pr_numbers"] == []

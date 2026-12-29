@@ -235,20 +235,19 @@ def _waiting_view(pool: list[dict], now: datetime,
 
 
 def _linked_ids(pool: list[dict]) -> dict[str, list[Any]]:
-    """关联台账 ID（task / run / PR）：事件 result 仅取白名单键，
-    去重保序（最新在前），每类上限 10 条。
+    """关联台账 ID（task / run / PR）：#76 起读事件类型化列
+    （task_id / run_id / pr_number），去重保序（最新在前），每类上限 10 条。
 
     脱敏纪律 §6：result 原文永不进视图——只输出 ID，不输出错误文本。
     """
     seen: dict[str, list[Any]] = {"task_ids": [], "run_ids": [],
                                   "pr_numbers": []}
     for ev in pool:
-        parsed = _parse_result(ev.get("result"))
         for key, bucket in (("task_id", "task_ids"), ("run_id", "run_ids")):
-            value = parsed.get(key)
+            value = ev.get(key)
             if value and value not in seen[bucket]:
                 seen[bucket].append(value)
-        pr = _to_int(parsed.get("pr_number"))
+        pr = ev.get("pr_number")
         if pr is not None and pr not in seen["pr_numbers"]:
             seen["pr_numbers"].append(pr)
     return {k: v[:10] for k, v in seen.items()}
@@ -791,30 +790,31 @@ class FactoryDashboard:
 
     async def _dev_fields(self, pool: list[dict],
                           cache: dict) -> dict[str, Any]:
-        """开发任务字段：最新 task_retry（带 task_id）优先，
-        task_created 兜底；retry 事件不携带 run / branch / worktree；
+        """开发任务字段：最新 task_retry（带类型化 task_id）优先，
+        task_created 兜底（#76：task_id / run_id 经类型化列读取；
+        branch / worktree 非四族事实，仍取事件 prose）；
         任务缺失（orphan）→ unknown 字段。"""
         retry_count = sum(1 for ev in pool if ev["kind"] == "task_retry")
-        picked: dict[str, str] = {}
+        picked: dict[str, Any] | None = None
         for ev in pool:
-            if ev["kind"] == "task_retry":
-                r = _parse_result(ev["result"])
-                if r.get("task_id"):
-                    picked = r
-                    break
-        if not picked:
+            if ev["kind"] == "task_retry" and ev.get("task_id"):
+                picked = ev
+                break
+        if picked is None:
             for ev in pool:
-                if ev["kind"] == "task_created":
-                    picked = _parse_result(ev["result"])
+                if ev["kind"] == "task_created" and ev.get("task_id"):
+                    picked = ev
                     break
         out = dict(_unknown_task_fields())
         out["retry_count"] = retry_count
-        if picked.get("task_id"):
-            out["task_id"] = picked["task_id"]
+        if picked is not None:
+            task_id = picked["task_id"]
+            out["task_id"] = task_id
             out["run_id"] = picked.get("run_id")
-            out["branch"] = picked.get("branch")
-            out["worktree"] = picked.get("worktree")
-            task = await self._load_task(picked["task_id"], cache)
+            prose = _parse_result(picked.get("result"))
+            out["branch"] = prose.get("branch")
+            out["worktree"] = prose.get("worktree")
+            task = await self._load_task(task_id, cache)
             if task is not None:
                 status = task.get("status") or "unknown"
                 out["status"] = status
@@ -825,14 +825,14 @@ class FactoryDashboard:
         return out
 
     def _review_fields(self, pool: list[dict]) -> dict[str, Any]:
-        """评审任务字段：最新 review_task_created（pr_number / head_sha）。"""
+        """评审任务字段：最新 review_task_created（#76：rid / pr_number /
+        head_sha 经类型化列读取，不再解析 result prose）。"""
         out = {"task_id": None, "pr_number": None, "head_sha": None}
         for ev in pool:
             if ev["kind"] == "review_task_created":
-                r = _parse_result(ev["result"])
-                out = {"task_id": r.get("review_task_id"),
-                       "pr_number": _to_int(r.get("pr_number")),
-                       "head_sha": r.get("head_sha")}
+                out = {"task_id": ev.get("task_id"),
+                       "pr_number": ev.get("pr_number"),
+                       "head_sha": ev.get("head_sha")}
                 break
         return out
 

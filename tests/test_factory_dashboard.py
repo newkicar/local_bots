@@ -43,10 +43,17 @@ def _run_sync(coro: Any) -> Any:
 # ---------- 世界数据（行键契约见 checkpoint §4） ----------
 
 def _ev(eid: int, kind: str, obj: str, result: str, ts: str,
-        frm: str | None = None, to: str | None = None) -> dict[str, Any]:
+        frm: str | None = None, to: str | None = None, *,
+        task_id: str | None = None, run_id: str | None = None,
+        pr_number: int | None = None,
+        head_sha: str | None = None) -> dict[str, Any]:
+    # #76：行键契约对齐 FactoryStore._EVENT_COLS——四族事实带类型化列
+    # （reader 已切类型化列读取，prose 仅余展示解析）
     return {"event_id": eid, "kind": kind, "object_id": obj,
             "from_state": frm, "to_state": to, "idem_key": f"idem-{eid}",
-            "result": result, "retry_at": None, "ts": ts}
+            "result": result, "retry_at": None, "ts": ts,
+            "task_id": task_id, "run_id": run_id,
+            "pr_number": pr_number, "head_sha": head_sha}
 
 
 def _pend(run: str, task: str | None, wait: str,
@@ -131,25 +138,28 @@ def make_world() -> dict[str, Any]:
         _ev(1, "task_created", "i1",
             "task_id=T-dev-1; run_id=R1; branch=fix/issue-14; "
             "worktree=WT-1",
-            "2026-12-21T00:00:00Z", None, "DEVELOPING"),
+            "2026-12-21T00:00:00Z", None, "DEVELOPING",
+            task_id="T-dev-1", run_id="R1"),
         _ev(2, "task_retry", "i1", "task_id=T-dev-2; reason=cli_timeout",
-            "2026-12-21T00:10:00Z"),
+            "2026-12-21T00:10:00Z", task_id="T-dev-2"),
         _ev(3, "task_created", "i2",
             "task_id=T-dev-3; run_id=R3; branch=fix/issue-19; "
             "worktree=WT-9",
-            "2026-12-21T00:30:00Z"),
+            "2026-12-21T00:30:00Z", task_id="T-dev-3", run_id="R3"),
         _ev(4, "review_task_created", "i2",
             "review_task_id=T-rev-1; pr_number=7; head_sha=abc123",
-            "2026-12-21T01:40:00Z"),
+            "2026-12-21T01:40:00Z",
+            task_id="T-rev-1", pr_number=7, head_sha="abc123"),
         _ev(5, "human_transition", "i3", "reason=ci_red",
             "2026-12-21T01:30:00Z", "DEVELOPING", "BLOCKED"),
         _ev(6, "task_created", "WT-1",
             "task_id=T-dev-1; run_id=R1; branch=fix/issue-14; "
             "worktree=WT-1",
-            "2026-12-21T00:35:00Z"),
+            "2026-12-21T00:35:00Z", task_id="T-dev-1", run_id="R1"),
         _ev(7, "review_task_created", "i1",
             "review_task_id=T-rev-9; pr_number=9; head_sha=def456",
-            "2026-12-21T01:55:00Z"),
+            "2026-12-21T01:55:00Z",
+            task_id="T-rev-9", pr_number=9, head_sha="def456"),
     ]
     return {
         "projects": projects, "issues": issues, "requests": requests,

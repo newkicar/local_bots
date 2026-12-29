@@ -1,8 +1,7 @@
 """#70 测试战役身份：coordinator / tester（带维度参数），仿 captain/reviewer/planner 模式。
 
 描述符构造与引擎解析复用 scheduler 的 #50 身份泛化设施
-（_identity_descriptor / resolve_factory_engine；工厂包内私有复用，
-先例见 janitor 引用 integration_breaker._MERGED_RE）：
+（_identity_descriptor / resolve_factory_engine；工厂包内私有复用）：
 - agent_id 形态：<engine>:coordinator / <engine>:tester:<dimension>
 - builtin → 初始 trusted+available，幂等登记（upsert_agent change_kind=metadata）
 - 启动登记入口：ensure_coordinator_identity / ensure_tester_identities
