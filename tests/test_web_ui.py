@@ -347,7 +347,7 @@ const _STATIC_IDS = new Set([
   "result-list", "badge-tasks", "badge-approvals", "badge-results", "scroll-arrows",
   "to-top", "to-bottom", "login", "login-form", "login-token", "login-err",
   "btn-conv-toggle", "conv-sidebar", "btn-new-conv", "conv-list", "conv-backdrop",
-  "panel-factory", "btn-refresh-factory", "factory-list",
+  "panel-factory", "btn-refresh-factory", "factory-list", "engine-strip",
 ]);
 const _createdEls = [];
 const _staticEls = {};
@@ -368,6 +368,9 @@ globalThis.fetch = async (path) => {
   _fetchCalls.push(String(path));
   if (String(path) === "/api/tasks") {
     return { ok: true, status: 200, json: async () => TASKS };
+  }
+  if (String(path) === "/api/engines") {
+    return { ok: true, status: 200, json: async () => ENGINES };
   }
   const m = String(path).match(/^\/api\/tasks\/([^/]+)$/);
   if (m) {
@@ -394,6 +397,15 @@ const DETAIL_EXTRA = {
   writes_authorized: false,
   workspace: "D:\\ws",
   runs: [{ state: "reported", attempt: 1, origin: "chat", side_effects: [] }],
+};
+// #51：四引擎可见性 fixture（就绪带版本 / 就绪无版本 / 已装未挂载 / 未安装）
+const ENGINES = {
+  engines: [
+    { name: "jarvis", installed: true, mounted: true, cli_path: null, cli_version: null },
+    { name: "codex", installed: true, mounted: true, cli_path: "C:\\x\\codex.cmd", cli_version: "0.178.0" },
+    { name: "opencode", installed: true, mounted: false, cli_path: "opencode", cli_version: "2.6.7" },
+    { name: "cline", installed: false, mounted: false, cli_path: null, cli_version: null },
+  ],
 };"""
 
 _DOM_DRIVER_JS = r"""(async () => {
@@ -636,3 +648,56 @@ def test_results_jump_to_task_item():
     assert rep["landed"], "must scrollIntoView res-T9 (exact task_id match): " + out
     assert rep["flash"], "located card must get res-flash highlight: " + out
     assert rep["anchor"], "card must carry data-task-id anchor: " + out
+
+
+# ---------- #51：引擎可见性状态条（静态标记 + DOM 桩回归） ----------
+
+def test_engine_strip_static_markers():
+    """#51：index.html 容器 + app.js 拉取/置灰标记 + style.css chips 样式齐备。"""
+    with TestClient(create_app(_settings("web51strip"))) as c:
+        html = c.get("/").text
+        assert 'id="engine-strip"' in html
+        js = c.get("/app.js").text
+        for marker in ('"/api/engines"', "refreshEngines", "未安装", "未挂载", "engine-chip"):
+            assert marker in js, marker
+        css = c.get("/style.css").text
+        for marker in (".engine-strip", ".engine-chip", ".engine-chip.off", ".engine-chip.idle"):
+            assert marker in css, marker
+
+
+_ENGINES_DRIVER_JS = r"""(async () => {
+  await refreshEngines();
+  const strip = document.getElementById("engine-strip");
+  const chips = (strip.children || []).map((c) => ({ text: c.textContent, cls: c.className }));
+  const by = (n) => chips.find((c) => c.text.indexOf(n + " ") === 0);
+  const jarvis = by("jarvis"), codex = by("codex"), opencode = by("opencode"), cline = by("cline");
+  const ok = chips.length === 4
+    && !!jarvis && jarvis.cls.indexOf("off") < 0 && jarvis.text.indexOf("就绪") >= 0
+    && !!codex && codex.text.indexOf("0.178.0") >= 0 && codex.cls.indexOf("off") < 0
+    && !!opencode && opencode.cls.indexOf("idle") >= 0 && opencode.text.indexOf("未挂载") >= 0
+    && !!cline && cline.cls.indexOf("off") >= 0 && cline.text.indexOf("未安装") >= 0;
+  process.stdout.write(JSON.stringify({ ok, chips }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e)); process.exit(2); });"""
+
+
+def test_engine_strip_renders_states_with_uninstalled_grayed():
+    """#51（DOM 桩 driver）：四态渲染——就绪带版本 / 就绪无版本 / 已装未挂载 idle /
+    未安装 off 置灰 + 「未安装」标签（非错误展示）。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    d = os.path.join(BASE, "dom-engines")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _ENGINES_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, (
+        f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    )
+    rep = json.loads(out)
+    assert rep["ok"], "engine strip state rendering wrong: " + out

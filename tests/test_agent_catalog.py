@@ -34,18 +34,20 @@ def _desc(agent_id: str, scope: str = "user", *, hash_: str = "h1", version: str
     }
 
 
-async def test_new_db_seeds_four_builtins_and_idempotent():
+async def test_new_db_seeds_six_builtins_and_idempotent():
     db = _db("cat_seed")
     cat = AgentCatalog(db)
     await cat.open()
     agents = await cat.list_agents()
-    assert len(agents) == 4
+    assert len(agents) == 6  # #51：jarvis/codex×3 + opencode/cline 各一
     modes = {a["agent_id"]: a["invocation_mode"] for a in agents}
     assert modes == {
         "jarvis:default": "direct",
         "codex:default": "direct",
         "codex:worker": "delegated_only",
         "codex:explorer": "delegated_only",
+        "opencode:default": "direct",
+        "cline:default": "direct",
     }
     for a in agents:
         assert a["discovery_status"] == "available" and a["trust_state"] == "trusted"
@@ -53,7 +55,30 @@ async def test_new_db_seeds_four_builtins_and_idempotent():
     await cat.close()
     c2 = AgentCatalog(db)
     await c2.open()  # 重复 open 幂等（含内建种子重复 upsert）
-    assert len(await c2.list_agents()) == 4
+    assert len(await c2.list_agents()) == 6
+    await c2.close()
+
+
+async def test_opencode_cline_builtin_seeds_on_old_db_upgrade():
+    """#51：旧库（仅 4 内建时代）升级 → 新种子 add-only 插入，旧行不动。"""
+    db = _db("cat_seed_upgrade")
+    cat = AgentCatalog(db)
+    await cat.open()
+    # 模拟旧库：删掉 #51 新增的两行后关闭
+    await cat.db.execute(
+        "DELETE FROM agent_catalog WHERE agent_id IN "
+        "('opencode:default', 'cline:default')"
+    )
+    await cat.db.commit()
+    await cat.close()
+
+    c2 = AgentCatalog(db)
+    await c2.open()  # 升级：新增种子 insert，旧种子幂等 upsert
+    ids = {a["agent_id"] for a in await c2.list_agents()}
+    assert ids == {"jarvis:default", "codex:default", "codex:worker",
+                   "codex:explorer", "opencode:default", "cline:default"}
+    o = await c2.get_agent("opencode:default")
+    assert o["discovery_status"] == "available" and o["source_scope"] == "builtin"
     await c2.close()
 
 

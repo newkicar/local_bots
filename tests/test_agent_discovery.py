@@ -13,9 +13,13 @@ from app.adapters.base import EngineAdapter
 from app.adapters.jarvis import JarvisAdapter
 from app.agents.catalog import AgentCatalog
 from app.agents.discovery import (
+    CLINE_MINIMAL_API_ASK,
     JARVIS_MINIMAL_API_ASK,
+    OPENCODE_MINIMAL_API_ASK,
     AgentDiscoveryService,
+    ClineDiscoveryProvider,
     DiscoveryResult,
+    OpenCodeDiscoveryProvider,
     build_default_discovery,
 )
 from tests.fakes import FakeEngine
@@ -80,7 +84,7 @@ async def test_discovery_service_upserts_metadata_and_initial_status():
     assert prov.calls == ["user"]
     a = await cat.get_agent("codex:alpha")
     assert a["discovery_status"] == "pending_review"  # user scope 初态（auto 默认关）
-    assert len(await cat.list_agents()) == 6  # 4 内建 + 2 新发现
+    assert len(await cat.list_agents()) == 8  # 6 内建（#51）+ 2 新发现
     await cat.close()
 
 
@@ -107,6 +111,28 @@ async def test_jarvis_provider_reports_unsupported_and_builtins_preserved():
     assert report["unsupported"] == [{"engine": "jarvis", "detail": JARVIS_MINIMAL_API_ASK, "errors": []}]
     b = await cat.get_agent("jarvis:default")
     assert b is not None and b["discovery_status"] == "available"
+    await cat.close()
+
+
+async def test_opencode_cline_providers_unsupported_and_builtins_preserved():
+    """#51：opencode / cline 无公开清单 API → 如实上报 unsupported（不抛、不弃种子）。"""
+    db = _db("disc_51")
+    cat = AgentCatalog(db)
+    await cat.open()
+    svc = AgentDiscoveryService(cat)
+    svc.register_provider(OpenCodeDiscoveryProvider())
+    svc.register_provider(ClineDiscoveryProvider())
+    report = await svc.discover("user")
+    assert report["upserted"] == 0 and report["errors"] == []
+    assert {(u["engine"], u["detail"]) for u in report["unsupported"]} == {
+        ("opencode", OPENCODE_MINIMAL_API_ASK),
+        ("cline", CLINE_MINIMAL_API_ASK),
+    }
+    statuses = {e["engine"]: e["status"] for e in report["engines"]}
+    assert statuses == {"opencode": "discovery_unsupported", "cline": "discovery_unsupported"}
+    for aid in ("opencode:default", "cline:default"):
+        a = await cat.get_agent(aid)
+        assert a is not None and a["discovery_status"] == "available", aid
     await cat.close()
 
 

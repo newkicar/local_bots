@@ -111,6 +111,27 @@ body {
   border-radius: 999px; background: rgba(76, 194, 255, .1);
   border: 1px solid rgba(76, 194, 255, .3); color: var(--accent); cursor: pointer;
 }
+
+/* #51：引擎可见性状态条（顶栏下方 chips；未安装 → 置灰 + 「未安装」，非错误展示） */
+.engine-strip {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 7px 16px; background: var(--bg-deep);
+  border-bottom: 1px solid #1a2028;
+}
+.engine-chip {
+  display: inline-block; font-family: var(--mono); font-size: 12px;
+  padding: 2px 10px; border-radius: 999px; white-space: nowrap;
+  background: rgba(63, 185, 111, .1); border: 1px solid rgba(63, 185, 111, .3);
+  color: var(--ok);
+}
+.engine-chip.idle {
+  background: rgba(139, 152, 168, .1); border-color: var(--border-bright);
+  color: var(--muted);
+}
+.engine-chip.off {
+  background: rgba(139, 152, 168, .06); border-color: var(--border);
+  color: var(--muted); opacity: .6;
+}
 .chat-form {
   position: sticky; bottom: 0; z-index: 4; /* 钉底：消息多时输入条+发送按钮不随消息滚走 */
   display: flex; gap: 6px;

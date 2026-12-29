@@ -50,12 +50,17 @@ def test_agent_api_auth_and_builtins():
         assert r.status_code == 200, r.text
         agents = {a["agent_id"]: a for a in r.json()["agents"]}
         # 票 19/20：服务 lifespan 幂等登记工厂内建身份（codex:captain / codex:reviewer / codex:planner），
-        # API 级可见 4 个目录内建 + 3 个工厂内建 = 7
+        # API 级可见 6 个目录内建（#51：+opencode/cline）+ 3 个工厂内建 = 9
         assert set(agents) == {"jarvis:default", "codex:default", "codex:worker",
-                               "codex:explorer", "codex:captain", "codex:reviewer",
-                               "codex:planner"}
+                               "codex:explorer", "opencode:default", "cline:default",
+                               "codex:captain", "codex:reviewer", "codex:planner"}
         assert agents["codex:worker"]["invocation_mode"] == "delegated_only"
         assert agents["jarvis:default"]["discovery_status"] == "available"
+        # #51：opencode / cline 内建种子 API 级可见（available + direct）
+        for aid in ("opencode:default", "cline:default"):
+            assert agents[aid]["discovery_status"] == "available", aid
+            assert agents[aid]["invocation_mode"] == "direct", aid
+            assert agents[aid]["source_scope"] == "builtin", aid
         got = c.get("/api/agents/codex:default", headers=_headers())
         assert got.status_code == 200 and got.json()["agent_id"] == "codex:default"
         assert c.get("/api/agents/ghost", headers=_headers()).status_code == 404
