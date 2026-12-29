@@ -27,6 +27,7 @@ from app.factory.store import (
     FactoryStore,
     IllegalTransition,
 )
+from app.task_manager import TASK_TERMINAL_STATES
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +39,6 @@ DISPOSITIONS: frozenset[str] = frozenset({"A", "B", "C"})
 
 #: 任务事件流水中 task_id 的承载形态（与调度器 _TASK_CREATED_RESULT 同构）
 _TASK_ID_RE = re.compile(r"task_id=(T[0-9a-f]{12})")
-
-#: 在飞任务判定外的全部任务终态（task_manager.TASK_TERMINAL_STATES 同源）
-_TASK_TERMINAL = frozenset({"reported", "failed", "cancelled", "rejected"})
 
 
 class RepoValidationError(ValueError):
@@ -220,7 +218,8 @@ class RepoConfigService:
             if task_id is None:
                 continue
             task = await self._tm.get_task(task_id)
-            if task is None or task["status"] in _TASK_TERMINAL:
+            # #83：终态集归一——直引 task_manager.TASK_TERMINAL_STATES 单一来源
+            if task is None or task["status"] in TASK_TERMINAL_STATES:
                 continue
             try:
                 await self._dispatcher.cancel_task(task_id)

@@ -16,7 +16,7 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from app.task_manager import InvalidTransition, TaskManager, _now
+from app.task_manager import InvalidTransition, ResultApplier, TaskManager, _now
 
 if TYPE_CHECKING:
     from app.auto_approve import AutoApprover
@@ -53,6 +53,8 @@ class ApprovalGate:
         self.sweep_interval = float(sweep_interval)
         # 可注入时钟（ISO-8601 UTC 字符串，与 task_manager._now 一致）
         self._clock = clock or _now
+        # #83：拒绝路径三件套归应用器；finished_at 与门禁超时共用同一时钟
+        self._applier = ResultApplier(tm, clock=self._clock)
         self._auto = auto_approver
         self._sweeper: asyncio.Task | None = None
 
@@ -136,7 +138,12 @@ class ApprovalGate:
         }
 
     async def reject(self, run_id: str, reason: str) -> dict[str, Any]:
-        """拒绝：当前 Run/Task 即停（rejected），Ledger 随通知输出，副作用不回滚。"""
+        """拒绝：当前 Run/Task 即停（rejected），Ledger 随通知输出，副作用不回滚。
+
+        #83：run/task 迁移 + 通知三件套归 ResultApplier.apply_rejected；
+        run 迁移失败（并发决策胜出）上抛 InvalidTransition，路由映 409、
+        超时清扫循环跳过。
+        """
         run = await self._tm.get_run(run_id)
         if run is None:
             raise KeyError(run_id)
@@ -148,13 +155,10 @@ class ApprovalGate:
             "wait_reason": run.get("wait_reason"),
             "side_effects": run["side_effects"],
         }
-        if not await self._tm.transition_run(
-            run_id, "rejected", error=f"已拒绝：{reason}", finished_at=self._clock()
-        ):
-            raise InvalidTransition(f"Run {run_id} 已不处于 waiting-approval（并发决策胜出）")
-        task_id = run["task_id"]
-        if await self._tm.transition_task(task_id, "rejected", reject_reason=reason):
-            await self._tm.add_notification(task_id, "task_rejected", payload)
+        await self._applier.apply_rejected(
+            run_id, run["task_id"], reason=reason,
+            wait_reason=payload["wait_reason"], side_effects=payload["side_effects"],
+        )
         return {"run_id": run_id, "status": "rejected", **payload}
 
     # ---------- 超时清扫 ----------

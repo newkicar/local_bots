@@ -91,7 +91,7 @@ from app.reconcile import reconcile_on_startup
 from app.secretary import Secretary
 from app.settings import Settings, get_settings
 from app.submission import SubmissionService, TaskSubmissionError
-from app.task_manager import InvalidTransition, TaskManager
+from app.task_manager import InvalidTransition, ResultApplier, TaskManager
 from app.vocabulary import vocabulary_manifest
 
 logger = logging.getLogger(__name__)
@@ -309,6 +309,8 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
             logger.exception("#70 战役 run 终态路由失败（不阻断任务回调链）")
 
     tm = TaskManager(settings.tasks_db_path, notify=_notify)
+    # #83：结果应用器——GET completed→reported 兜底的显式路径（主路径仍 followup）
+    applier = ResultApplier(tm)
     catalog = AgentCatalog(settings.tasks_db_path,
                            auto_enable_user_profiles=settings.ld_agent_auto_enable_user_profiles,
                            auto_enable_project_profiles=settings.ld_agent_auto_enable_project_profiles)
@@ -708,7 +710,9 @@ def create_app(  # noqa: C901  路由注册聚合体（issue 正文允许），#
         task = await tm.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="task not found")
-        if task["status"] == "completed" and await tm.transition_task(task_id, "reported"):
+        # #83：completed→reported 兜底搬入结果应用器（followup 推送失败时的安全网；
+        # 主路径在 followup.handle_task_event）——路由只调用，不手搓状态迁移
+        if task["status"] == "completed" and await applier.fallback_report(task_id):
             task["status"] = "reported"
         return task
 
