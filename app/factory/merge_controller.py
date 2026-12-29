@@ -17,13 +17,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.factory.checks_gate import evaluate_checks, required_app_map
 from app.factory.github import GhError, GitHubGateway
 from app.factory.rebase import RebaseController
 from app.factory.store import ConcurrentModificationError, IllegalTransition
+
+logger = logging.getLogger(__name__)
 
 _HEAD_RE = re.compile(r"head_sha=([0-9a-fA-F]+)")
 _PR_NUM_RE = re.compile(r"number=(\d+)")
@@ -47,7 +51,9 @@ class MergeController:
     def __init__(self, store: Any, gateway: GitHubGateway,
                  merge_method: str = "merge", *,
                  rebase: RebaseController | None = None,
-                 reporter: Any = None) -> None:
+                 reporter: Any = None,
+                 post_merge_hook: Callable[[str, str], Awaitable[None]] | None = None,
+                 campaign_gate: Any = None) -> None:
         self._store = store
         self._gw = gateway
         self._merge_method = merge_method
@@ -55,6 +61,10 @@ class MergeController:
         # T23b: 可选 rebase 控制器（maybe_rebase 使用；None=未接）
         self._rebase = rebase
         self._reporter = reporter
+        # #70：合并后审计钩子 (repo_id, head_sha) → awaitable（异常隔离，
+        # 永不影响合并主链）；合并前测试战役门禁（gate_verdict 协议对象）
+        self._post_merge_hook = post_merge_hook
+        self._campaign_gate = campaign_gate
         # (repo, base_ref) 串行合并锁（FIFO）；_held = 合并后验证期（T13 消费）
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._held: set[tuple[str, str]] = set()
@@ -85,29 +95,81 @@ class MergeController:
         if await self._store.is_integration_breaker_active(repo):
             return await self._refuse(issue, "breaker-set")
         async with self._lock_for(repo, base_ref):
-            if (repo, base_ref) in self._held:
-                return await self._refuse(issue, "prior-base-in-progress")
-            # #7 Part 2：租约层（跨重启）：重启后内存层空，DB 持久租约
-            # 仍保持 (repo, base) 串行——仅持租者可释放。
-            holder = await self._store.lease_holder(
-                _lease_resource(repo, base_ref))
-            if holder is not None:
-                return await self._refuse(
-                    issue, "prior-base-in-progress",
-                    detail=f"lease-holder={holder}")
-            for other in await self._store.list_issues(repo, state="MERGING"):
-                if other["issue_id"] != issue_id:
-                    return await self._refuse(issue, "prior-merge-in-progress")
-            if issue["state"] != "WAITING_CI":
-                return await self._refuse(
-                    issue, f"state-{issue['state'].lower()}")
+            refusal = await self._serialization_refusal(issue, repo, base_ref)
+            if refusal is not None:
+                return refusal
             pr_number, head, refused = await self._eligibility(
                 issue, base_ref, required, app_ids=app_map)
             if refused is not None:
                 code, detail = refused
                 return await self._refuse(issue, code, detail)
+            # #70 合并前门禁：确认 CRITICAL 阻断；确认 HIGH 只记警告放行；
+            # 门禁自身异常 fail-open（记审计事件，不停合并主链）
+            refused_gate = await self._campaign_gate_check(issue, head)
+            if refused_gate is not None:
+                return await self._refuse(
+                    issue, "campaign-gate-critical",
+                    detail=(f"campaign={refused_gate.get('campaign_id')};"
+                            f"blocking={len(refused_gate['blocking'])}"))
             return await self._perform_merge(
                 issue, base_ref, pr_number, head, dry_run)
+
+    async def _serialization_refusal(self, issue: dict[str, Any],
+                                     repo: str,
+                                     base_ref: str) -> dict[str, Any] | None:
+        """合并串行化预检：内存锁 / DB 租约 / 他单 MERGING / 状态门。
+
+        全部通过返回 None；否则返回拒绝结果 dict（已记 merge_refused 事件）。
+        """
+        if (repo, base_ref) in self._held:
+            return await self._refuse(issue, "prior-base-in-progress")
+        # #7 Part 2：租约层（跨重启）：重启后内存层空，DB 持久租约
+        # 仍保持 (repo, base) 串行——仅持租者可释放。
+        holder = await self._store.lease_holder(
+            _lease_resource(repo, base_ref))
+        if holder is not None:
+            return await self._refuse(
+                issue, "prior-base-in-progress",
+                detail=f"lease-holder={holder}")
+        for other in await self._store.list_issues(repo, state="MERGING"):
+            if other["issue_id"] != issue["issue_id"]:
+                return await self._refuse(issue, "prior-merge-in-progress")
+        if issue["state"] != "WAITING_CI":
+            return await self._refuse(
+                issue, f"state-{issue['state'].lower()}")
+        return None
+
+    async def _campaign_gate_check(self, issue: dict[str, Any],
+                                   head: str) -> dict[str, Any] | None:
+        """跑测试战役门禁；返回 blocking 字典（需阻断）或 None（放行）。"""
+        if self._campaign_gate is None:
+            return None
+        repo = issue["repo_id"]
+        gate = None
+        try:
+            gate = await self._campaign_gate.gate_verdict(repo, head)
+        except Exception as exc:
+            logger.exception("campaign gate failed for %s@%s", repo, head)
+            await self._store.append_event(
+                "merge_refused", issue["issue_id"], issue["state"],
+                issue["state"],
+                idem_key=(f"campaign-gate-error:"
+                          f"{issue['issue_id']}:{head}"),
+                result=f"campaign-gate-error;{str(exc)[-120:]}")
+        if gate is None:
+            return None
+        if gate.get("warning"):
+            await self._store.append_event(
+                "merge_warning", issue["issue_id"],
+                issue["state"], issue["state"],
+                idem_key=(f"merge-warning:{issue['issue_id']}:"
+                          f"{head}"),
+                result=("campaign-gate-warning;"
+                        f"campaign={gate.get('campaign_id')};"
+                        f"warning={len(gate['warning'])}"))
+        if gate.get("blocking"):
+            return gate
+        return None
 
     async def release_after_verify(self, issue_id: str) -> bool:
         """T13 base 验证完成钩子：释放该 issue 所属 (repo, base) 的合并锁。"""
@@ -360,6 +422,13 @@ class MergeController:
         # 直到 release_after_verify 释放；uncertain/failed 路径不持租。
         await self._store.acquire_lease(
             _lease_resource(repo, base_ref), LEASE_HOLDER, LEASE_TTL_S)
+        # #70 合并后审计：异步派发测试战役（钩子内部已兜底，永不影响合并链）
+        if self._post_merge_hook is not None:
+            try:
+                await self._post_merge_hook(repo, head)
+            except Exception:
+                logger.exception("post-merge hook failed for %s@%s",
+                                 repo, head)
         return {"merged": True, "head_sha": head,
                 "merge_commit_sha": merged_sha}
 

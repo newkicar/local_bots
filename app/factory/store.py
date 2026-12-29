@@ -1,6 +1,6 @@
 """Factory 状态层：独立 SQLite 库（aiosqlite），工厂全部状态的事实来源。
 
-八张表：
+十二张表：
 - factory_project  仓库注册 + 功能开关（默认关闭：关闭时不发生任何派发/合并行为）
 - factory_request  批次请求（幂等键去重）
 - factory_issue    issue 状态机；每次迁移写事件流水
@@ -9,6 +9,10 @@
 - factory_merge    合并台账（(repo, pr_number, head_sha) 唯一）
 - factory_event    事件流水（幂等键 + ts + 前后状态 + 结果/重试时间，可回放可审计）
 - factory_lease    资源租约（仅持租者可释放/续期；超时可抢）
+- factory_testing_config #70 每仓库测试战役配置（JSON；缺省合并后热生效）
+- factory_campaign #70 测试战役（目标 SHA 钉死；trigger_source 记录触发来源）
+- factory_campaign_run   #70 战役维度 run（独立 worktree/分支/任务/报告/判定）
+- factory_defect   #70 缺陷台账（三分类；(campaign, dedup_key) 唯一防重）
 
 issue 状态机（交接文档 §6.3）：
 PLANNING → WAITING_DEPENDENCY / READY
@@ -39,9 +43,26 @@ from typing import Any
 import aiosqlite
 
 from app.factory.checks_gate import _coerce_app_id
+from app.factory.testing.models import (
+    default_testing_config,
+    merge_testing_config,
+    validate_config_patch,
+)
 
 DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
                                  "auto_clean": False, "issue_discovery": True}
+
+# #70 测试战役状态集合（campaign / 维度 run / 缺陷三分类）
+CAMPAIGN_STATES: frozenset[str] = frozenset(
+    {"running", "summarizing", "done", "failed"})
+CAMPAIGN_ACTIVE_STATES: frozenset[str] = frozenset({"running", "summarizing"})
+CAMPAIGN_RUN_STATES: frozenset[str] = frozenset(
+    {"pending", "running", "reported", "invalid", "failed"})
+CAMPAIGN_RUN_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"reported", "invalid", "failed"})
+
+#: set_campaign_state / update_campaign_run 的「未提供」哨兵（区分 None 显式清空）
+_UNSET: Any = object()
 
 # #2 P0：必需检查集合（显式声明判绿依据；未配置 → 判绿门禁拒绝，不靠猜）
 DEFAULT_REQUIRED_CHECKS: dict[str, list[str | dict[str, Any]]] = (
@@ -289,6 +310,66 @@ CREATE TABLE IF NOT EXISTS factory_lease(
     holder TEXT NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS factory_testing_config(
+    repo_id TEXT PRIMARY KEY,
+    config_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS factory_campaign(
+    campaign_id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    target_sha TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    trigger_source TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'running',
+    summary_json TEXT,
+    pr_number INTEGER,
+    pr_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_factory_campaign_repo
+    ON factory_campaign(repo_id, created_at);
+CREATE TABLE IF NOT EXISTS factory_campaign_run(
+    run_id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    verdict TEXT,
+    task_id TEXT,
+    branch TEXT,
+    worktree_path TEXT,
+    report_json TEXT,
+    test_files TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_factory_campaign_run_campaign
+    ON factory_campaign_run(campaign_id);
+CREATE INDEX IF NOT EXISTS idx_factory_campaign_run_repo
+    ON factory_campaign_run(repo_id);
+CREATE TABLE IF NOT EXISTS factory_defect(
+    defect_id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    run_id TEXT,
+    dimension TEXT,
+    severity TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    title TEXT NOT NULL,
+    root_cause TEXT,
+    dedup_key TEXT,
+    gh_issue_number INTEGER,
+    gh_issue_url TEXT,
+    detail_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(campaign_id, dedup_key)
+);
+CREATE INDEX IF NOT EXISTS idx_factory_defect_repo
+    ON factory_defect(repo_id, dedup_key);
 """
 
 
@@ -1396,3 +1477,319 @@ class FactoryStore:
         ) as cur:
             row = await cur.fetchone()
         return row[0] if row else None
+
+    # ---------- #70 测试战役（配置 / campaign / 维度 run / 缺陷台账） ----------
+
+    _TESTING_CONFIG_COLS = ("repo_id", "config_json", "created_at", "updated_at")
+    _CAMPAIGN_COLS = (
+        "campaign_id", "repo_id", "target_sha", "mode", "trigger_source",
+        "state", "summary_json", "pr_number", "pr_url", "created_at",
+        "updated_at",
+    )
+    _CAMPAIGN_RUN_COLS = (
+        "run_id", "campaign_id", "repo_id", "dimension", "state", "verdict",
+        "task_id", "branch", "worktree_path", "report_json", "test_files",
+        "created_at", "updated_at",
+    )
+    _DEFECT_COLS = (
+        "defect_id", "campaign_id", "repo_id", "run_id", "dimension",
+        "severity", "classification", "title", "root_cause", "dedup_key",
+        "gh_issue_number", "gh_issue_url", "detail_json", "created_at",
+        "updated_at",
+    )
+    #: update_campaign_run 可写字段白名单（未知键拒绝，防列名注入）
+    _RUN_UPDATABLE_COLS = frozenset({
+        "state", "verdict", "task_id", "branch", "worktree_path",
+        "report_json", "test_files",
+    })
+
+    async def get_testing_config(self, repo_id: str) -> dict[str, Any]:
+        """每仓库测试配置（与缺省深合并；未注册仓库抛 KeyError）。"""
+        if await self.get_project(repo_id) is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        async with self.db.execute(
+            "SELECT config_json FROM factory_testing_config WHERE repo_id=?",
+            (repo_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return default_testing_config()
+        try:
+            stored = json.loads(row[0])
+        except json.JSONDecodeError:
+            stored = None  # 损坏配置回落缺省（fail-safe，不阻断战役）
+        return merge_testing_config(stored if isinstance(stored, dict) else None)
+
+    async def set_testing_config(self, repo_id: str,
+                                 patch: dict[str, Any]) -> dict[str, Any]:
+        """合并写入测试配置（补丁先经 validate_config_patch 校验；热生效）。"""
+        if await self.get_project(repo_id) is None:
+            raise KeyError(f"project not registered: {repo_id}")
+        clean = validate_config_patch(patch)
+        current = await self.get_testing_config(repo_id)
+        base = dict(current)
+        base.update(clean)
+        # dimensions 逐维深合并（补丁只写部分维度时不丢其余维度现值）
+        base["dimensions"] = {**current["dimensions"],
+                              **clean.get("dimensions", {})}
+        merged = merge_testing_config(base)
+        ts = _now()
+        async with self.db.execute(
+            "SELECT repo_id FROM factory_testing_config WHERE repo_id=?",
+            (repo_id,),
+        ) as cur:
+            exists = await cur.fetchone() is not None
+        if exists:
+            await self.db.execute(
+                "UPDATE factory_testing_config SET config_json=?, updated_at=?"
+                " WHERE repo_id=?",
+                (json.dumps(merged, sort_keys=True), ts, repo_id),
+            )
+        else:
+            await self.db.execute(
+                "INSERT INTO factory_testing_config(repo_id, config_json,"
+                " created_at, updated_at) VALUES(?,?,?,?)",
+                (repo_id, json.dumps(merged, sort_keys=True), ts, ts),
+            )
+        await self.db.commit()
+        return merged
+
+    async def create_campaign(self, repo_id: str, target_sha: str, mode: str,
+                              trigger_source: str) -> dict[str, Any]:
+        campaign_id = "CAM-" + uuid.uuid4().hex[:12]
+        ts = _now()
+        await self.db.execute(
+            "INSERT INTO factory_campaign(campaign_id, repo_id, target_sha,"
+            " mode, trigger_source, state, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,'running',?,?)",
+            (campaign_id, repo_id, target_sha, mode, trigger_source, ts, ts),
+        )
+        await self.db.commit()
+        row = await self.get_campaign(campaign_id)
+        assert row is not None
+        return row
+
+    async def get_campaign(self, campaign_id: str) -> dict[str, Any] | None:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._CAMPAIGN_COLS)} FROM factory_campaign"
+            " WHERE campaign_id=?",
+            (campaign_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._CAMPAIGN_COLS, row)) if row else None
+
+    async def list_campaigns(self, repo_id: str | None = None, *,
+                             state: str | None = None,
+                             limit: int = 50) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if repo_id is not None:
+            clauses.append("repo_id=?")
+            params.append(repo_id)
+        if state is not None:
+            clauses.append("state=?")
+            params.append(state)
+        sql = (
+            f"SELECT {', '.join(self._CAMPAIGN_COLS)} FROM factory_campaign"
+            + ((" WHERE " + " AND ".join(clauses)) if clauses else "")
+            + " ORDER BY created_at DESC, campaign_id DESC LIMIT ?"
+        )
+        params.append(max(1, min(500, int(limit))))
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._CAMPAIGN_COLS, r)) for r in rows]
+
+    async def set_campaign_state(
+            self, campaign_id: str, state: str | None = None, *,
+            summary_json: Any = _UNSET, pr_number: Any = _UNSET,
+            pr_url: Any = _UNSET) -> dict[str, Any] | None:
+        """更新战役行（只写提供的字段；state 缺失 = 不迁移）。"""
+        sets: list[str] = []
+        params: list[Any] = []
+        if state is not None:
+            sets.append("state=?")
+            params.append(state)
+        if summary_json is not _UNSET:
+            sets.append("summary_json=?")
+            params.append(summary_json)
+        if pr_number is not _UNSET:
+            sets.append("pr_number=?")
+            params.append(pr_number)
+        if pr_url is not _UNSET:
+            sets.append("pr_url=?")
+            params.append(pr_url)
+        if not sets:
+            return await self.get_campaign(campaign_id)
+        sets.append("updated_at=?")
+        params.append(_now())
+        params.append(campaign_id)
+        await self.db.execute(
+            f"UPDATE factory_campaign SET {', '.join(sets)}"
+            " WHERE campaign_id=?", tuple(params))
+        await self.db.commit()
+        return await self.get_campaign(campaign_id)
+
+    async def create_campaign_run(self, campaign_id: str, repo_id: str,
+                                  dimension: str) -> dict[str, Any]:
+        run_id = "CR-" + uuid.uuid4().hex[:12]
+        ts = _now()
+        await self.db.execute(
+            "INSERT INTO factory_campaign_run(run_id, campaign_id, repo_id,"
+            " dimension, state, created_at, updated_at)"
+            " VALUES(?,?,?,?, 'pending', ?, ?)",
+            (run_id, campaign_id, repo_id, dimension, ts, ts),
+        )
+        await self.db.commit()
+        row = await self.get_campaign_run(run_id)
+        assert row is not None
+        return row
+
+    async def get_campaign_run(self, run_id: str) -> dict[str, Any] | None:
+        async with self.db.execute(
+            f"SELECT {', '.join(self._CAMPAIGN_RUN_COLS)}"
+            " FROM factory_campaign_run WHERE run_id=?",
+            (run_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._CAMPAIGN_RUN_COLS, row)) if row else None
+
+    async def list_campaign_runs(self, campaign_id: str | None = None, *,
+                                 repo_id: str | None = None,
+                                 limit: int = 500) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if campaign_id is not None:
+            clauses.append("campaign_id=?")
+            params.append(campaign_id)
+        if repo_id is not None:
+            clauses.append("repo_id=?")
+            params.append(repo_id)
+        sql = (
+            f"SELECT {', '.join(self._CAMPAIGN_RUN_COLS)}"
+            " FROM factory_campaign_run"
+            + ((" WHERE " + " AND ".join(clauses)) if clauses else "")
+            + " ORDER BY run_id LIMIT ?"
+        )
+        params.append(max(1, min(2000, int(limit))))
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._CAMPAIGN_RUN_COLS, r)) for r in rows]
+
+    async def update_campaign_run(self, run_id: str,
+                                  **fields: Any) -> dict[str, Any] | None:
+        """更新 run 台账（白名单列；未知键抛 ValueError）。"""
+        bad = set(fields) - self._RUN_UPDATABLE_COLS
+        if bad:
+            raise ValueError(f"unknown campaign_run columns: {sorted(bad)}")
+        if not fields:
+            return await self.get_campaign_run(run_id)
+        sets = [f"{k}=?" for k in fields]
+        params: list[Any] = list(fields.values())
+        params.append(_now())
+        params.append(run_id)
+        await self.db.execute(
+            f"UPDATE factory_campaign_run SET {', '.join(sets)},"
+            " updated_at=? WHERE run_id=?", tuple(params))
+        await self.db.commit()
+        return await self.get_campaign_run(run_id)
+
+    async def find_run_by_task(self, task_id: str) -> dict[str, Any] | None:
+        """按任务 ID 反查战役 run（终态回调路由；重启核对同用）。"""
+        async with self.db.execute(
+            f"SELECT {', '.join(self._CAMPAIGN_RUN_COLS)}"
+            " FROM factory_campaign_run WHERE task_id=? LIMIT 1",
+            (task_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._CAMPAIGN_RUN_COLS, row)) if row else None
+
+    async def record_defect(self, campaign_id: str, repo_id: str, *,
+                            dedup_key: str, severity: str,
+                            classification: str, title: str, **fields: Any
+                            ) -> dict[str, Any]:
+        """缺陷台账落账：(campaign, dedup_key) 唯一 upsert（重启重汇总不重复）。
+
+        既有行的 gh_issue_number / gh_issue_url 永不被汇总重写覆盖
+        （已外化链接唯一事实源）；其余字段取最新汇总。
+        """
+        defect_id = "DF-" + uuid.uuid4().hex[:12]
+        ts = _now()
+        await self.db.execute(
+            "INSERT INTO factory_defect(defect_id, campaign_id, repo_id,"
+            " run_id, dimension, severity, classification, title, root_cause,"
+            " dedup_key, detail_json, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(campaign_id, dedup_key) DO UPDATE SET"
+            " run_id=excluded.run_id, dimension=excluded.dimension,"
+            " severity=excluded.severity,"
+            " classification=excluded.classification, title=excluded.title,"
+            " root_cause=excluded.root_cause, detail_json=excluded.detail_json,"
+            " updated_at=excluded.updated_at",
+            (defect_id, campaign_id, repo_id, fields.get("run_id"),
+             fields.get("dimension"), severity, classification, title,
+             fields.get("root_cause"), dedup_key, fields.get("detail_json"),
+             ts, ts),
+        )
+        await self.db.commit()
+        async with self.db.execute(
+            f"SELECT {', '.join(self._DEFECT_COLS)} FROM factory_defect"
+            " WHERE campaign_id=? AND dedup_key=?",
+            (campaign_id, dedup_key),
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+        return dict(zip(self._DEFECT_COLS, row))
+
+    async def list_defects(self, *, campaign_id: str | None = None,
+                           repo_id: str | None = None,
+                           classification: str | None = None,
+                           limit: int = 500) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if campaign_id is not None:
+            clauses.append("campaign_id=?")
+            params.append(campaign_id)
+        if repo_id is not None:
+            clauses.append("repo_id=?")
+            params.append(repo_id)
+        if classification is not None:
+            clauses.append("classification=?")
+            params.append(classification)
+        sql = (
+            f"SELECT {', '.join(self._DEFECT_COLS)} FROM factory_defect"
+            + ((" WHERE " + " AND ".join(clauses)) if clauses else "")
+            + " ORDER BY defect_id LIMIT ?"
+        )
+        params.append(max(1, min(2000, int(limit))))
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._DEFECT_COLS, r)) for r in rows]
+
+    async def set_defect_issue(self, defect_id: str, number: int,
+                               url: str) -> dict[str, Any] | None:
+        """缺陷外化回填：GitHub issue 号 + URL（仅持链者写）。"""
+        await self.db.execute(
+            "UPDATE factory_defect SET gh_issue_number=?, gh_issue_url=?,"
+            " updated_at=? WHERE defect_id=?",
+            (number, url, _now(), defect_id),
+        )
+        await self.db.commit()
+        async with self.db.execute(
+            f"SELECT {', '.join(self._DEFECT_COLS)} FROM factory_defect"
+            " WHERE defect_id=?",
+            (defect_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._DEFECT_COLS, row)) if row else None
+
+    async def find_defect_by_dedup(self, repo_id: str,
+                                   dedup_key: str) -> dict[str, Any] | None:
+        """按根因去重键查已外化缺陷（gh issue 已建 → 防重直接复用）。"""
+        async with self.db.execute(
+            f"SELECT {', '.join(self._DEFECT_COLS)} FROM factory_defect"
+            " WHERE repo_id=? AND dedup_key=? AND gh_issue_url IS NOT NULL"
+            " LIMIT 1",
+            (repo_id, dedup_key),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._DEFECT_COLS, row)) if row else None

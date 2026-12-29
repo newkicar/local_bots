@@ -787,6 +787,7 @@ H("btn-refresh-results").addEventListener("click", refreshResults);
 /* ---------- 工厂面板 ---------- */
 async function refreshFactory() {
   refreshFactoryDashboard();
+  refreshFactoryCampaigns();
   // 工单 factory-conv-filter：随左侧对话圈定——activeConv 非空时按对话统计 issue
   const conv = state.activeConv;
   const q = conv ? "?conversation_id=" + encodeURIComponent(conv) : "";
@@ -801,6 +802,7 @@ async function refreshFactory() {
     box.appendChild(note);
   }
   const projects = st.projects || [];
+  factoryProjectsCache = projects;
   if (!projects.length) { box.innerHTML = '<div class="empty">暂无登记工厂仓库</div>'; return; }
   for (const p of projects) box.appendChild(factoryRow(p));
 }
@@ -861,6 +863,7 @@ function factoryRow(p) {
     (p.base_ref ? '<span class="muted">' + esc(p.base_ref) + "</span> " : "") +
     factoryStoppedBadge(!p.enabled) +
     factorySwitchHtml(p) +
+    '<button class="ghost factory-test-config" type="button">测试配置</button>' +
     (counts ? '<div class="factory-counts">' + esc(counts) + "</div>" : "") +
     (p.integration_breaker ? '<div class="kv" style="color:var(--bad)"><b>熔断</b> ' +
       '<span class="factory-bad-label">激活</span></div>' +
@@ -876,6 +879,9 @@ function factoryRow(p) {
       sw.disabled = false;
     });
   }
+  row.querySelector(".factory-test-config").addEventListener("click", () => {
+    factoryTestingConfigDialog(p.repo_id);
+  });
   if (p.integration_breaker) {
     row.querySelector(".factory-clear").addEventListener("click", async () => {
       try {
@@ -912,6 +918,220 @@ function factoryRow(p) {
 }
 
 H("btn-refresh-factory").addEventListener("click", refreshFactory);
+
+/* ---------- #70 蜂群测试战役 ---------- */
+
+const FACTORY_DIMENSIONS = [
+  ["functional", "功能正确性"],
+  ["boundary", "边界条件"],
+  ["exception", "异常与恢复"],
+  ["regression", "回归验证"],
+  ["concurrency", "并发与资源"],
+  ["integration", "集成验证"],
+  ["performance", "性能验证"],
+];
+const FACTORY_DIM_LABEL = Object.fromEntries(FACTORY_DIMENSIONS);
+const FACTORY_CAMPAIGN_STATES = {
+  running: "进行中", summarizing: "汇总中", done: "已完成", failed: "失败",
+};
+const FACTORY_RUN_STATES = {
+  pending: "待派发", running: "进行中", reported: "已报告",
+  invalid: "无效", failed: "失败",
+};
+const FACTORY_CONCLUSIONS = {
+  "release-blocked": "阻断发布",
+  "release-caution": "谨慎发布",
+  "release-ready": "可发布",
+};
+let factoryProjectsCache = [];
+
+async function refreshFactoryCampaigns() {
+  const box = H("factory-campaigns");
+  if (!box) return;
+  let data;
+  try { data = await api("/api/factory/campaigns?limit=20"); } catch { return; }
+  const rows = (data && data.campaigns) || [];
+  box.innerHTML =
+    '<div class="kv factory-row-head"><b>测试战役</b> '
+    + '<button class="ghost factory-campaign-new" type="button">手动触发战役</button></div>';
+  if (!rows.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "暂无测试战役（可手动触发；合并后按仓库配置自动审计）";
+    box.appendChild(empty);
+  }
+  for (const c of rows) box.appendChild(factoryCampaignCard(c));
+  box.querySelector(".factory-campaign-new").addEventListener("click",
+    factoryCampaignTriggerDialog);
+}
+
+function factoryCampaignCard(c) {
+  const card = document.createElement("div");
+  card.className = "factory-row kv";
+  const dc = c.defect_counts || {};
+  const runs = (c.runs || []).map((r) =>
+    (FACTORY_DIM_LABEL[r.dimension] || r.dimension) + "="
+    + (FACTORY_RUN_STATES[r.state] || r.state)).join(" ");
+  card.innerHTML =
+    "<b>" + esc(c.repo_id) + "</b> "
+    + '<span class="muted">' + esc(String(c.target_sha).slice(0, 12)) + "</span> "
+    + '<span class="muted">' + esc(c.mode || "?") + "/" + esc(c.trigger_source || "?") + "</span> "
+    + "<b>" + esc(FACTORY_CAMPAIGN_STATES[c.state] || c.state) + "</b> "
+    + (c.conclusion
+      ? "结论：" + esc(FACTORY_CONCLUSIONS[c.conclusion] || c.conclusion) + " " : "")
+    + (dc.total
+      ? '<span class="muted">缺陷 ' + esc(String(dc.total))
+        + "（确认 " + esc(String(dc.confirmed))
+        + " / 风险 " + esc(String(dc.risk))
+        + " / 环境 " + esc(String(dc.environment)) + "）</span> "
+      : "")
+    + (runs ? '<div class="factory-counts">' + esc(runs) + "</div>" : "")
+    + (c.pr_url
+      ? '<a href="' + esc(c.pr_url) + '" target="_blank" rel="noopener">测试 PR #'
+        + esc(String(c.pr_number)) + "</a> "
+      : "")
+    + '<button class="ghost factory-campaign-detail" type="button">详情</button>';
+  card.querySelector(".factory-campaign-detail").addEventListener("click", async () => {
+    try {
+      factoryCampaignDetailDialog(
+        await api("/api/factory/campaigns/" + encodeURIComponent(c.campaign_id)));
+    } catch (err) {
+      alert("读取战役详情失败：" + ((err && err.message) || err));
+    }
+  });
+  return card;
+}
+
+function factoryDefectLines(list) {
+  if (!list || !list.length) return '<p class="muted">（无）</p>';
+  return "<ul>" + list.map((d) => "<li>[" + esc(d.severity || "?") + "] "
+    + esc(d.title || "") + "</li>").join("") + "</ul>";
+}
+
+function factoryCampaignDetailDialog(d) {
+  const c = d.campaign || {};
+  const s = d.summary || {};
+  const dc = s.defect_counts || {};
+  const runs = (s.runs || []).map((r) =>
+    (FACTORY_DIM_LABEL[r.dimension] || r.dimension) + "="
+    + (FACTORY_RUN_STATES[r.state] || r.state)
+    + (r.evidence_verified === false ? "（证据未验证）" : "")).join("，");
+  const blind = (s.blind_spots || []).map((b) =>
+    "<li>" + esc(b.detail || "") + "</li>").join("");
+  const dlg = factoryDialog(
+    "<h3>战役 " + esc(c.campaign_id || "?") + "</h3>"
+    + '<p class="muted">' + esc(c.repo_id || "") + " @ "
+    + esc(String(c.target_sha || "").slice(0, 12)) + " · "
+    + esc(FACTORY_CAMPAIGN_STATES[c.state] || c.state || "?") + "</p>"
+    + (s.conclusion
+      ? "<p><b>结论：" + esc(FACTORY_CONCLUSIONS[s.conclusion] || s.conclusion)
+        + "</b> " + esc(s.recommendation || "") + "</p>"
+      : '<p class="muted">尚未汇总</p>')
+    + (dc.total
+      ? "<p>缺陷：总 " + esc(String(dc.total)) + " · 确认 " + esc(String(dc.confirmed))
+        + " · 风险 " + esc(String(dc.risk)) + " · 环境 " + esc(String(dc.environment)) + "</p>"
+      : "")
+    + "<p><b>阻断项</b></p>" + factoryDefectLines(s.blocking)
+    + "<p><b>优先修复</b></p>" + factoryDefectLines(s.priority_fix)
+    + "<p><b>风险项</b></p>" + factoryDefectLines(s.risks)
+    + "<p><b>环境项</b></p>" + factoryDefectLines(s.environments)
+    + (runs ? "<p><b>维度 run</b></p><p>" + esc(runs) + "</p>" : "")
+    + (blind ? "<p><b>覆盖盲区</b></p><ul>" + blind + "</ul>" : "")
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="fcamp-close">关闭</button></div>');
+  dlg.querySelector("#fcamp-close").addEventListener("click", () => dlg.close());
+}
+
+/* 手动触发：仓库下拉（已登记工厂仓库）+ 目标 SHA；同 repo+sha 去重由后端兜底。 */
+async function factoryCampaignTriggerDialog() {
+  const repos = factoryProjectsCache.map((p) => p.repo_id);
+  if (!repos.length) { alert("暂无登记工厂仓库"); return; }
+  const dlg = factoryDialog(
+    "<h3>手动触发测试战役</h3>"
+    + '<p class="muted">钉死目标 commit，按维度 fan-out 测试 run（只写测试代码）。</p>'
+    + '<label class="muted">仓库 <select id="fcamp-repo">'
+    + repos.map((r) => "<option>" + esc(r) + "</option>").join("")
+    + "</select></label>"
+    + '<label class="muted">目标 SHA <input id="fcamp-sha" type="text" '
+    + 'placeholder="commit SHA（7-40 位十六进制）"></label>'
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="fcamp-no">取消</button>'
+    + '<button type="button" class="primary" id="fcamp-yes">触发</button></div>');
+  const yes = await new Promise((resolve) => {
+    dlg.querySelector("#fcamp-no").addEventListener("click", () => { dlg.close(); resolve(false); });
+    dlg.querySelector("#fcamp-yes").addEventListener("click", () => { dlg.close(); resolve(true); });
+  });
+  if (!yes) return;
+  const repoId = dlg.querySelector("#fcamp-repo").value;
+  const sha = dlg.querySelector("#fcamp-sha").value.trim();
+  if (!/^[0-9a-fA-F]{7,40}$/.test(sha)) { alert("SHA 非法（7-40 位十六进制）"); return; }
+  try {
+    const res = await api("/api/factory/campaigns", {
+      method: "POST",
+      body: JSON.stringify({ repo_id: repoId, target_sha: sha }),
+    });
+    if (res && res.skipped) alert("同仓库 + SHA 已有战役，未重复触发");
+    else await refreshFactoryCampaigns();
+  } catch (err) {
+    alert("触发失败：" + ((err && err.message) || err));
+  }
+}
+
+/* 每仓库测试配置：维度开关 / 三开关 / 并发 / 用例预算；保存带确认框（配置属人的动作）。 */
+async function factoryTestingConfigDialog(repoId) {
+  let cfg;
+  try {
+    const data = await api("/api/factory/testing/config?repo_id="
+      + encodeURIComponent(repoId));
+    cfg = (data && data.config) || {};
+  } catch (err) {
+    alert("读取测试配置失败：" + ((err && err.message) || err));
+    return;
+  }
+  const dims = cfg.dimensions || {};
+  const dlg = factoryDialog(
+    "<h3>测试战役配置 · " + esc(repoId) + "</h3>"
+    + "<p><b>维度</b></p>"
+    + FACTORY_DIMENSIONS.map(([k, label]) =>
+        '<label class="factory-dim"><input type="checkbox" class="fcfg-dim" value="' + k + '"'
+        + (dims[k] ? " checked" : "") + "> " + esc(label) + "</label>").join("")
+    + "<p><b>开关</b></p>"
+    + '<label><input type="checkbox" class="fcfg-flag" value="post_merge_audit"'
+    + (cfg.post_merge_audit ? " checked" : "") + '"> 合并后审计（合并后自动触发战役）</label><br>'
+    + '<label><input type="checkbox" class="fcfg-flag" value="pre_merge_gate"'
+    + (cfg.pre_merge_gate ? " checked" : "") + '"> 合并前门禁（确认 CRITICAL 阻断合并）</label><br>'
+    + '<label><input type="checkbox" class="fcfg-flag" value="externalize"'
+    + (cfg.externalize ? " checked" : "") + '"> 确认缺陷外化（自动建 GitHub issue）</label>'
+    + "<p><b>并发与预算</b></p>"
+    + '<label class="muted">滚动并发上限（1-8）<input id="fcfg-conc" type="number" '
+    + 'min="1" max="8" value="' + esc(String(cfg.concurrency || 2)) + '"></label> '
+    + '<label class="muted">用例预算<input id="fcfg-budget" type="number" '
+    + 'min="1" max="500" value="' + esc(String(cfg.case_budget || 40)) + '"></label>'
+    + '<div class="factory-dialog-actions">'
+    + '<button type="button" class="ghost" id="fcfg-no">取消</button>'
+    + '<button type="button" class="primary" id="fcfg-save">保存</button></div>');
+  const yes = await new Promise((resolve) => {
+    dlg.querySelector("#fcfg-no").addEventListener("click", () => { dlg.close(); resolve(false); });
+    dlg.querySelector("#fcfg-save").addEventListener("click", () => { dlg.close(); resolve(true); });
+  });
+  if (!yes) return;
+  if (!confirm("保存测试战役配置？即时生效，作用于后续战役。")) return;
+  const dimensions = {};
+  for (const el of dlg.querySelectorAll(".fcfg-dim")) dimensions[el.value] = el.checked;
+  const patch = { dimensions };
+  for (const el of dlg.querySelectorAll(".fcfg-flag")) patch[el.value] = el.checked;
+  patch.concurrency = Number(dlg.querySelector("#fcfg-conc").value) || 2;
+  patch.case_budget = Number(dlg.querySelector("#fcfg-budget").value) || 40;
+  try {
+    await api("/api/factory/testing/config", {
+      method: "POST",
+      body: JSON.stringify({ repo_id: repoId, patch }),
+    });
+    alert("已保存（即时生效）");
+  } catch (err) {
+    alert("保存失败：" + ((err && err.message) || err));
+  }
+}
 
 /* ---------- #68 仓库接入与工厂跟进开关 ---------- */
 

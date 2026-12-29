@@ -68,6 +68,11 @@ from app.factory.scheduler import (
     ensure_reviewer_identity,
 )
 from app.factory.store import FactoryStore
+from app.factory.testing.campaign import CampaignError, CampaignOrchestrator
+from app.factory.testing.identities import (
+    ensure_coordinator_identity,
+    ensure_tester_identities,
+)
 from app.factory.unblock import (
     UnblockConflictError,
     UnblockService,
@@ -182,6 +187,10 @@ async def janitor_cycle(janitor, store, repo_id: str) -> dict[str, Any]:
     else:
         report = await janitor.scan(repo_id)
         report["mode"] = "dry-run"
+    # #70 战役清理同周期跟进（campaign-done 门；与 auto_clean 同档实删/dry-run）
+    report["campaigns"] = await janitor.clean_campaigns(
+        repo_id, confirm=flags.get("auto_clean") is True,
+        delete_branches=flags.get("auto_clean") is True)
     return report
 
 
@@ -215,6 +224,19 @@ class FactoryRepoToggle(BaseModel):
 
 class AgentSyncRequest(BaseModel):
     scope: str = "user"
+
+
+class FactoryCampaignCreate(BaseModel):
+    # #70：手动触发测试战役（repo_id 走请求体——仓库全名含斜杠约定）
+    repo_id: str
+    target_sha: str
+    mode: str | None = None
+
+
+class FactoryTestingConfigPatch(BaseModel):
+    # #70：每仓库测试配置补丁（键校验在 store.set_testing_config）
+    repo_id: str
+    patch: dict[str, Any]
 
 
 def _default_engines(settings: Settings,
@@ -264,11 +286,16 @@ def create_app(
         票 19：终态事件转发工厂调度器（非终态早退、无锁、无递归；
         嵌套 create_task 仅产生 queued 事件即终止）。
         票 20：终态事件转发 intake 服务（planner 任务 → 应用规划 / fail-closed）。
+        #70：终态事件转发测试战役编排器（tester 任务 → run 收集 / 战役收尾）。
         """
         await hub.publish(event)
         await handle_task_event(event, tm, conv_store, hub)
         await scheduler.on_task_state(event)
         await intake.on_task_state(event)
+        try:
+            await testing.on_task_state(event)
+        except Exception:
+            logger.exception("#70 战役 run 终态路由失败（不阻断任务回调链）")
 
     tm = TaskManager(settings.tasks_db_path, notify=_notify)
     catalog = AgentCatalog(settings.tasks_db_path,
@@ -339,8 +366,14 @@ def create_app(
     reporter = FactoryReporter(factory_store, conv_store, hub)
     # T23b：rebase 预探测（maybe_rebase 成本闸门；与调度器共享同一 git runner）
     rc = RebaseController(factory_store, gateway, git)
+    # #70：蜂群测试战役编排器（合并后审计 / 合并前门禁 / 手动触发；与调度器
+    # 共享工厂台账、gh 网关、worktree 管理器与任务面；滚动额度独立）
+    testing = CampaignOrchestrator(factory_store, gateway, wt, tm,
+                                   git_runner=git)
     mc = MergeController(
-        factory_store, gateway, rebase=rc, reporter=reporter)
+        factory_store, gateway, rebase=rc, reporter=reporter,
+        post_merge_hook=testing.maybe_start_post_merge,
+        campaign_gate=testing)
     # T23：规划晋级闸门——T09 依赖 DAG 接入调度器；无闸门时 PLANNING
     # issue 永远滞留（fail-closed：planning_refused 记账，不做迁移）
     dep_gate = DependencyGate(factory_store)
@@ -505,10 +538,14 @@ def create_app(
             await ensure_captain_identity(catalog)
             await ensure_reviewer_identity(catalog)
             await ensure_planner_identity(catalog)
+            await ensure_coordinator_identity(catalog)
+            await ensure_tester_identities(catalog)
         except Exception:
             logger.exception(
-                "工厂调度器：captain/reviewer/planner 身份登记失败"
-                "（工厂派发保持 fail-closed）")
+                "工厂调度器：captain/reviewer/planner/coordinator/tester "
+                "身份登记失败（工厂派发保持 fail-closed）")
+        # #70：测试战役重启核对（pending 重新泵送 / running 对账 / 幂等重收尾）
+        asyncio.create_task(testing.recover_on_startup())
         if settings.ld_factory_scheduler_enabled:
             try:
                 await gateway.ensure_ready()
@@ -614,6 +651,7 @@ def create_app(
     app.state.factory_intake = intake
     app.state.factory_unblock = unblock  # 票 16
     app.state.factory_repo_config = repo_config  # #68
+    app.state.factory_testing = testing          # #70
     app.state.factory_recovery = recovery  # #36
     app.state.factory_dashboard = dashboard  # 票 14
 
@@ -1151,6 +1189,63 @@ def create_app(
                                 detail="project not registered")
         except RepoValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/factory/campaigns", dependencies=[auth])
+    async def factory_campaign_create(
+            body: FactoryCampaignCreate) -> dict[str, Any]:
+        """#70：手动触发测试战役（目标 SHA 钉死；同 repo+sha 活动战役去重）。
+
+        仓库未注册 → 404；SHA/模式/维度配置非法 → 422。
+        """
+        try:
+            return await testing.start_campaign(
+                body.repo_id, body.target_sha, mode=body.mode)
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail="project not registered")
+        except CampaignError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/factory/campaigns", dependencies=[auth])
+    async def factory_campaign_list(
+            repo_id: str | None = None,
+            limit: int = 20) -> dict[str, Any]:
+        """#70：测试战役列表面板视图（run 摘要 + 缺陷计数 + 结论）。"""
+        rows = await testing.panel(repo_id, limit=limit)
+        return {"campaigns": rows}
+
+    @app.get("/api/factory/campaigns/{campaign_id}", dependencies=[auth])
+    async def factory_campaign_detail(campaign_id: str) -> dict[str, Any]:
+        """#70：战役详情（campaign + runs + defects + summary）。"""
+        detail = await testing.detail(campaign_id)
+        if detail is None:
+            raise HTTPException(status_code=404,
+                                detail=f"campaign not found: {campaign_id}")
+        return detail
+
+    @app.get("/api/factory/testing/config", dependencies=[auth])
+    async def factory_testing_config_get(repo_id: str) -> dict[str, Any]:
+        """#70：每仓库测试配置读取（缺省合并后热生效视图）。"""
+        try:
+            config = await factory_store.get_testing_config(repo_id)
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail="project not registered")
+        return {"repo_id": repo_id, "config": config}
+
+    @app.post("/api/factory/testing/config", dependencies=[auth])
+    async def factory_testing_config_set(
+            body: FactoryTestingConfigPatch) -> dict[str, Any]:
+        """#70：每仓库测试配置写入（合并补丁；未知键/非法值 → 422）。"""
+        try:
+            config = await factory_store.set_testing_config(
+                body.repo_id, body.patch)
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail="project not registered")
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"repo_id": body.repo_id, "config": config}
 
     @app.get("/api/events", dependencies=[auth])
     async def events() -> StreamingResponse:
