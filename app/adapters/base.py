@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 # 鸭子类型 spawn：spawn(cmd: list[str], cwd: str, env: dict[str, str] | None) -> async proc
 # （proc：stdout.read(n) 分块读（自组行缓冲，行长限制免疫） / stderr.read() /
@@ -108,9 +108,32 @@ class RunHooks:
         """副作用台账（追加式，从不静默回滚）：写了什么文件、跑了什么命令/应用。"""
         await self._dispatcher.record_side_effect(self.run["run_id"], kind, detail, path)
 
-    async def request_operation(self, kind: str, path: str, detail: str = "") -> None:
-        """敏感操作预审批（票 03 落地 Blacklist 判定）；未授权时抛 RunSuspended 停当前步。"""
-        await self._dispatcher.request_operation(self, kind, path, detail)
+
+#: profile 启动方式（#94 契约词表）：direct = 可按具名 profile 顶层直接启动；
+#: delegated_only = 仅能会话内经 agent 委派调用（顶层直接启动必须显式拒绝）。
+ProfileLaunchMode = Literal["direct", "delegated_only"]
+
+
+class EngineCapabilities(TypedDict, total=False):
+    """capabilities() 类型契约（#94 卫生批）：键全部可选，读取方必须
+    .get(key, 保守缺省)——未声明 = 保守为假/拒绝（如工厂重试链 can_resume
+    按 .get("thread_resume", False) 判定，未声明回退新建任务，绝不盲目 resume）。
+
+    值类型诚实、不得混装：
+    - agent_discovery：bool，是否提供 user 级 agent/profile 发现来源；
+    - direct_profile_invocation：bool（具名 profile 能否全部直接启动）或
+      "default_only"（仅 default profile 可顶层启动，其余见 invocation_modes）；
+    - thread_resume：bool，能否在既有 engine_thread_id 上续行；
+    - invocation_modes：profile id → ProfileLaunchMode 启动方式；
+    - non_default_profile_policy：非默认 profile 政策（当前唯一合法值
+      "explicit_failure"：显式 EngineError，绝不静默回退 default）。
+    """
+
+    agent_discovery: bool
+    direct_profile_invocation: bool | Literal["default_only"]
+    thread_resume: bool
+    invocation_modes: dict[str, ProfileLaunchMode]
+    non_default_profile_policy: Literal["explicit_failure"]
 
 
 class EngineAdapter(abc.ABC):
@@ -141,8 +164,11 @@ class EngineAdapter(abc.ABC):
         判词经 reconcile_unsafe_detail 钩子定制（#80：safe=False 语义单点）。"""
         return {"safe": False, "result": None, "detail": self.reconcile_unsafe_detail}
 
-    def capabilities(self) -> dict[str, Any]:
+    def capabilities(self) -> EngineCapabilities:
         """引擎能力面（票 09）：子类如实声明自身能力；基类安全默认全为 False。
+
+        返回类型契约 = EngineCapabilities（#94）：键集与值类型单点定义，
+        子类不得超出契约键集混装类型；读取方按 .get(key, 保守缺省) 判定。
 
         - agent_discovery：是否提供 user 级 agent/profile 发现来源（discover_agents）；
         - direct_profile_invocation：能否按 engine_profile_id 直接以具名 profile

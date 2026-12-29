@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 from typing import Any
 
-from app.adapters.base import EngineAdapter, EngineError
+from app.adapters.base import EngineAdapter, EngineCapabilities, EngineError
+from app.adapters.cline import ClineAdapter
 from app.adapters.codex import CodexAdapter
 from app.adapters.jarvis import JarvisAdapter
+from app.adapters.opencode import OpenCodeAdapter
 from tests.fakes import FakeEngine
 
 BASE = Path(__file__).resolve().parent
@@ -26,9 +28,6 @@ class _Hooks:
         ...
 
     async def side_effect(self, kind: str, detail: str, path: str | None = None) -> None:
-        ...
-
-    async def request_operation(self, kind: str, path: str, detail: str = "") -> None:
         ...
 
 
@@ -59,6 +58,26 @@ def test_base_capabilities_default_all_false():
     caps = FakeEngine().capabilities()
     assert caps == {"agent_discovery": False, "direct_profile_invocation": False}
     assert hasattr(EngineAdapter, "capabilities")
+
+
+# ---------- #94 契约：四引擎能力面键集/值类型不超 EngineCapabilities ----------
+def test_adapters_capabilities_conform_to_contract():
+    contract_keys = set(EngineCapabilities.__annotations__)
+    assert contract_keys == {
+        "agent_discovery", "direct_profile_invocation", "thread_resume",
+        "invocation_modes", "non_default_profile_policy",
+    }
+    for caps in (
+        CodexAdapter().capabilities(),
+        ClineAdapter().capabilities(),
+        OpenCodeAdapter().capabilities(),
+        _adapter().capabilities(),
+    ):
+        assert set(caps) <= contract_keys, set(caps) - contract_keys
+        assert isinstance(caps.get("agent_discovery", False), bool)
+        assert isinstance(caps.get("thread_resume", False), bool)
+        modes = caps.get("invocation_modes", {})
+        assert all(m in ("direct", "delegated_only") for m in modes.values())
 
 
 # ---------- jarvis 如实上报能力面 ----------

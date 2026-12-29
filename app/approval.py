@@ -16,7 +16,8 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from app.task_manager import InvalidTransition, ResultApplier, TaskManager, _now
+from app.task_manager import InvalidTransition, ResultApplier, TaskManager
+from app.timeutil import now_iso
 
 if TYPE_CHECKING:
     from app.auto_approve import AutoApprover
@@ -51,8 +52,8 @@ class ApprovalGate:
         self._blacklist = blacklist
         self._timeout_min = float(timeout_min)
         self.sweep_interval = float(sweep_interval)
-        # 可注入时钟（ISO-8601 UTC 字符串，与 task_manager._now 一致）
-        self._clock = clock or _now
+        # 可注入时钟（ISO-8601 UTC 字符串，与 app.timeutil.now_iso 一致）
+        self._clock = clock or now_iso
         # #83：拒绝路径三件套归应用器；finished_at 与门禁超时共用同一时钟
         self._applier = ResultApplier(tm, clock=self._clock)
         self._auto = auto_approver

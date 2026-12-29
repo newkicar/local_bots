@@ -51,7 +51,7 @@ from app.dispatcher import Dispatcher
 from app.factory.dashboard import FactoryDashboard
 from app.factory.dependency import DependencyGate
 from app.factory.gateway_probe import GatewayProbe
-from app.factory.github import GhError, GitHubGateway
+from app.factory.github import GhError, GitHubGateway, SubprocessGhRunner
 from app.factory.intake import IntakeService
 from app.factory.integration_breaker import IntegrationBreaker
 from app.factory.janitor import Janitor
@@ -375,7 +375,10 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     # 测试经 factory_gateway / factory_git_runner 注入 fake（默认真实 gh 子进程网关
     # 与 git 子进程 runner；WorktreeManager 与调度器共享同一 git runner）
     git = factory_git_runner if factory_git_runner is not None else SubprocessGitRunner()
-    gateway = factory_gateway if factory_gateway is not None else GitHubGateway()
+    # #94：gh 二进制钉位走 Settings（LD_FACTORY_GH_BIN 归位 .env.example 纪律单点）；
+    # 空 = PATH 解析（SubprocessGhRunner 缺省 "gh"）
+    gateway = factory_gateway if factory_gateway is not None else GitHubGateway(
+        runner=SubprocessGhRunner(gh_bin=settings.ld_factory_gh_bin.strip() or None))
     wt = WorktreeManager(factory_store, git, holder="scheduler")
     # 票 22：终态结果回推来源对话（复用对话归档 + SSE 刷新通道；fail 隔离）
     reporter = FactoryReporter(factory_store, conv_store, hub)

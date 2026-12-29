@@ -39,7 +39,6 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +50,7 @@ from app.factory.testing.models import (
     merge_testing_config,
     validate_config_patch,
 )
+from app.timeutil import now_iso
 
 DEFAULT_FLAGS: dict[str, Any] = {"enabled": False, "auto_merge": False,
                                  "auto_clean": False, "issue_discovery": True}
@@ -414,10 +414,6 @@ FACT_KEYS: tuple[str, ...] = (
 )
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 class FactoryStore:
     """工厂状态层：全部状态在此库；事件流水可回放、可审计。"""
 
@@ -527,7 +523,7 @@ class FactoryStore:
     async def upsert_project(self, repo_id: str, *, name: str, default_branch: str,
                              local_clone_path: str, worktree_root: str,
                              base_ref: str) -> dict[str, Any]:
-        ts = _now()
+        ts = now_iso()
         flags_json = json.dumps(DEFAULT_FLAGS, sort_keys=True)
         await self.db.execute(
             """INSERT INTO factory_project(
@@ -605,7 +601,7 @@ class FactoryStore:
             flags["issue_discovery"] = issue_discovery
         await self.db.execute(
             "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
-            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+            (json.dumps(flags, sort_keys=True), now_iso(), repo_id),
         )
         await self.db.commit()
         return flags
@@ -629,7 +625,7 @@ class FactoryStore:
             flags.pop("integration_breaker_reason", None)
         await self.db.execute(
             "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
-            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+            (json.dumps(flags, sort_keys=True), now_iso(), repo_id),
         )
         await self.db.commit()
         return flags
@@ -648,7 +644,7 @@ class FactoryStore:
         flags["repo_paused"] = bool(paused)
         await self.db.execute(
             "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
-            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+            (json.dumps(flags, sort_keys=True), now_iso(), repo_id),
         )
         await self.db.commit()
         return flags
@@ -692,7 +688,7 @@ class FactoryStore:
             flags["max_parallel"] = max_parallel
         await self.db.execute(
             "UPDATE factory_project SET feature_flags=?, updated_at=? WHERE repo_id=?",
-            (json.dumps(flags, sort_keys=True), _now(), repo_id),
+            (json.dumps(flags, sort_keys=True), now_iso(), repo_id),
         )
         await self.db.commit()
         # 归一化返回（与 get_autonomy_config 同构：tier/max_parallel/tier_explicit）
@@ -734,7 +730,7 @@ class FactoryStore:
             checks["post_merge"] = [_validate_required_entry(x) for x in post_merge]
         await self.db.execute(
             "UPDATE factory_project SET required_checks=?, updated_at=?"
-            " WHERE repo_id=?", (json.dumps(checks, sort_keys=True), _now(),
+            " WHERE repo_id=?", (json.dumps(checks, sort_keys=True), now_iso(),
             repo_id),
         )
         await self.db.commit()
@@ -774,7 +770,7 @@ class FactoryStore:
                 return got
         try:
             request_id = "FRQ-" + uuid.uuid4().hex[:12]
-            ts = _now()
+            ts = now_iso()
             await self.db.execute(
                 "INSERT INTO factory_request("
                 "request_id, repo_id, kind, spec_ref, idem_key, state, "
@@ -822,7 +818,7 @@ class FactoryStore:
             "UPDATE factory_request SET planner_task_id=?, state='planning', "
             "updated_at=? WHERE request_id=? "
             "AND state='created' AND (planner_task_id IS NULL OR planner_task_id=?)",
-            (planner_task_id, _now(), request_id, planner_task_id),
+            (planner_task_id, now_iso(), request_id, planner_task_id),
         )
         accepted = cur.rowcount > 0
         if accepted:
@@ -839,7 +835,7 @@ class FactoryStore:
         cur = await self.db.execute(
             "UPDATE factory_request SET plan_json=?, state=?, updated_at=? "
             "WHERE request_id=? AND state='planning'",
-            (plan_json, to_state, _now(), request_id),
+            (plan_json, to_state, now_iso(), request_id),
         )
         accepted = cur.rowcount > 0
         if accepted:
@@ -860,7 +856,7 @@ class FactoryStore:
         await self.db.execute(
             "UPDATE factory_request SET issues_created=?, updated_at=? "
             "WHERE request_id=?",
-            (json.dumps(nums), _now(), request_id),
+            (json.dumps(nums), now_iso(), request_id),
         )
         await self.db.commit()
         return nums
@@ -908,7 +904,7 @@ class FactoryStore:
             return got
         try:
             issue_id = "ISS-" + uuid.uuid4().hex[:12]
-            ts = _now()
+            ts = now_iso()
             await self.db.execute(
                 "INSERT INTO factory_issue("
                 "issue_id, repo_id, request_id, gh_issue_number, state, created_at, updated_at) "
@@ -1033,7 +1029,7 @@ class FactoryStore:
         cur = await self.db.execute(
             "UPDATE factory_issue SET state=?, prior_state=?, updated_at=? "
             "WHERE issue_id=? AND state=?",
-            (to_state, prior_state, _now(), issue_id, from_state),
+            (to_state, prior_state, now_iso(), issue_id, from_state),
         )
         if (cur.rowcount or 0) != 1:
             # CAS 守本：另一执行者已改变状态，拒绝写入，
@@ -1067,7 +1063,7 @@ class FactoryStore:
             return got
         try:
             worktree_id = "WT-" + uuid.uuid4().hex[:12]
-            ts = _now()
+            ts = now_iso()
             await self.db.execute(
                 "INSERT INTO factory_worktree("
                 "worktree_id, issue_id, path, branch, state, created_at, updated_at) "
@@ -1118,7 +1114,7 @@ class FactoryStore:
         cur = await self.db.execute(
             "UPDATE factory_worktree SET state=?, updated_at=? "
             "WHERE worktree_id=? AND state=?",
-            (state, _now(), worktree_id, got["state"]),
+            (state, now_iso(), worktree_id, got["state"]),
         )
         if (cur.rowcount or 0) != 1:
             raise ConcurrentModificationError(
@@ -1171,7 +1167,7 @@ class FactoryStore:
             return got
         try:
             merge_id = "MG-" + uuid.uuid4().hex[:12]
-            ts = _now()
+            ts = now_iso()
             await self.db.execute(
                 "INSERT INTO factory_merge("
                 "merge_id, repo_id, base_ref, pr_number, head_sha, issue_id, "
@@ -1242,7 +1238,7 @@ class FactoryStore:
         cur = await self.db.execute(
             "UPDATE factory_merge SET state=?, updated_at=?" + merged_part + " "
             "WHERE merge_id=? AND state=?",
-            (state, _now(), *merged_params, merge_id, got["state"]),
+            (state, now_iso(), *merged_params, merge_id, got["state"]),
         )
         if (cur.rowcount or 0) != 1:
             raise ConcurrentModificationError(
@@ -1306,7 +1302,7 @@ class FactoryStore:
                        "last_attempt_ts", "last_root_cause"]
             values += [None, None, None, None, None]
         fields.append("updated_at")
-        values += [_now(), issue_id, from_state]
+        values += [now_iso(), issue_id, from_state]
         return ("UPDATE factory_issue SET "
                 + ", ".join(f"{f}=?" for f in fields)
                 + " WHERE issue_id=? AND state=?", values)
@@ -1353,7 +1349,7 @@ class FactoryStore:
             cond += " AND recovery_state IS NULL"
         else:
             cond += " AND recovery_state=?"
-        params = [to_sub, _now()] + [
+        params = [to_sub, now_iso()] + [
             (recovery_fields or {})[k] for k in fields]
         params.append(issue_id)
         if from_sub is not None:
@@ -1423,7 +1419,7 @@ class FactoryStore:
              "last_attempt_ts=NULL, last_root_cause=NULL, updated_at=? "
              "WHERE issue_id=? AND state='BLOCKED' "
              "AND recovery_state='RECOVERY_VERIFYING'"),
-            [to_state, _now(), issue_id])
+            [to_state, now_iso(), issue_id])
 
     async def machine_release(self, issue_id: str, *, to_state: str,
                               reason_rule: str,
@@ -1548,7 +1544,7 @@ class FactoryStore:
             "head_sha) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (kind, object_id, from_state, to_state, idem_key,
-             result, retry_at, _now(), task_id, run_id, pr_number, head_sha),
+             result, retry_at, now_iso(), task_id, run_id, pr_number, head_sha),
         )
 
     async def append_event(self, kind: str, object_id: str,
@@ -1845,7 +1841,7 @@ class FactoryStore:
         base["dimensions"] = {**current["dimensions"],
                               **clean.get("dimensions", {})}
         merged = merge_testing_config(base)
-        ts = _now()
+        ts = now_iso()
         async with self.db.execute(
             "SELECT repo_id FROM factory_testing_config WHERE repo_id=?",
             (repo_id,),
@@ -1869,7 +1865,7 @@ class FactoryStore:
     async def create_campaign(self, repo_id: str, target_sha: str, mode: str,
                               trigger_source: str) -> dict[str, Any]:
         campaign_id = "CAM-" + uuid.uuid4().hex[:12]
-        ts = _now()
+        ts = now_iso()
         await self.db.execute(
             "INSERT INTO factory_campaign(campaign_id, repo_id, target_sha,"
             " mode, trigger_source, state, created_at, updated_at)"
@@ -1933,7 +1929,7 @@ class FactoryStore:
         if not sets:
             return await self.get_campaign(campaign_id)
         sets.append("updated_at=?")
-        params.append(_now())
+        params.append(now_iso())
         params.append(campaign_id)
         await self.db.execute(
             f"UPDATE factory_campaign SET {', '.join(sets)}"
@@ -1944,7 +1940,7 @@ class FactoryStore:
     async def create_campaign_run(self, campaign_id: str, repo_id: str,
                                   dimension: str) -> dict[str, Any]:
         run_id = "CR-" + uuid.uuid4().hex[:12]
-        ts = _now()
+        ts = now_iso()
         await self.db.execute(
             "INSERT INTO factory_campaign_run(run_id, campaign_id, repo_id,"
             " dimension, state, created_at, updated_at)"
@@ -1997,7 +1993,7 @@ class FactoryStore:
             return await self.get_campaign_run(run_id)
         sets = [f"{k}=?" for k in fields]
         params: list[Any] = list(fields.values())
-        params.append(_now())
+        params.append(now_iso())
         params.append(run_id)
         await self.db.execute(
             f"UPDATE factory_campaign_run SET {', '.join(sets)},"
@@ -2025,7 +2021,7 @@ class FactoryStore:
         （已外化链接唯一事实源）；其余字段取最新汇总。
         """
         defect_id = "DF-" + uuid.uuid4().hex[:12]
-        ts = _now()
+        ts = now_iso()
         await self.db.execute(
             "INSERT INTO factory_defect(defect_id, campaign_id, repo_id,"
             " run_id, dimension, severity, classification, title, root_cause,"
@@ -2083,7 +2079,7 @@ class FactoryStore:
         await self.db.execute(
             "UPDATE factory_defect SET gh_issue_number=?, gh_issue_url=?,"
             " updated_at=? WHERE defect_id=?",
-            (number, url, _now(), defect_id),
+            (number, url, now_iso(), defect_id),
         )
         await self.db.commit()
         async with self.db.execute(

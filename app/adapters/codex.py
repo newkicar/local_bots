@@ -53,6 +53,7 @@ from app.adapters._runtime import (
 )
 from app.adapters.base import (
     EngineAdapter,
+    EngineCapabilities,
     EngineError,
     RunHooks,
     SpawnFn,
@@ -216,7 +217,7 @@ class CodexAdapter(EngineAdapter):
         # #17 STAGE-1：任务级 CODEX_HOME 根（缺省 data/codex-home；工厂经 main.py 注入）
         self._codex_home_root = codex_home_root
 
-    def capabilities(self) -> dict[str, Any]:
+    def capabilities(self) -> EngineCapabilities:
         """能力面如实上报（票 10）：codex exec CLI 只能以默认 profile 顶层启动。
 
         - agent_discovery=True：user 级发现来源 $CODEX_HOME/agents/*.toml（票 04 reader）；

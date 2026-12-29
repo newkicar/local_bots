@@ -21,10 +21,11 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from typing import Any
 
 import aiosqlite
+
+from app.timeutil import now_iso
 
 TASK_TERMINAL_STATES = {"reported", "failed", "cancelled", "rejected"}
 TASK_ACTIVE_STATES = {"queued", "running", "waiting-approval", "interrupted"}
@@ -119,10 +120,6 @@ CREATE INDEX IF NOT EXISTS idx_notifications_task ON notifications(task_id, crea
 NotifyFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 class InvalidTransition(Exception):
     """非法状态迁移（调用方按业务语义决定 409 或忽略）。"""
 
@@ -132,7 +129,7 @@ class TaskManager:
                  clock: Callable[[], str] | None = None) -> None:
         self._db_path = str(db_path)
         self._notify = notify
-        self._clock = clock or _now
+        self._clock = clock or now_iso
         self._db: aiosqlite.Connection | None = None
 
     # ---------- 生命周期 ----------
@@ -258,7 +255,7 @@ class TaskManager:
         cli_version: str | None = None,
     ) -> dict[str, Any]:
         task_id = "T" + uuid.uuid4().hex[:12]
-        ts = _now()
+        ts = now_iso()
         run_id = "R" + uuid.uuid4().hex[:12]
         snapshot_json = (
             json.dumps(agent_snapshot, ensure_ascii=False) if agent_snapshot is not None else None
@@ -331,7 +328,7 @@ class TaskManager:
         await self.db.execute(
             "INSERT INTO runs(run_id, task_id, attempt, state, origin, queue_position, created_at) "
             "VALUES(?,?,?,?,?,?,?)",
-            (run_id, task_id, attempt, state, origin, queue_position, _now()),
+            (run_id, task_id, attempt, state, origin, queue_position, now_iso()),
         )
 
     async def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -375,7 +372,7 @@ class TaskManager:
         placeholders = ",".join("?" for _ in allowed)
         sets = ", ".join(f"{k}=?" for k in fields)
         sql = f"UPDATE tasks SET status=?{', ' + sets if sets else ''}, updated_at=? WHERE task_id=? AND status IN ({placeholders})"
-        params: list[Any] = [to_state, *(fields.values()), _now(), task_id, *allowed]
+        params: list[Any] = [to_state, *(fields.values()), now_iso(), task_id, *allowed]
         async with self.db.execute(sql, params) as cur:
             changed = cur.rowcount > 0
         await self.db.commit()
@@ -404,7 +401,7 @@ class TaskManager:
         """引擎建 Thread 后立即写库（票 01 验收项，不等任务结束）。"""
         await self.db.execute(
             "UPDATE tasks SET engine_thread_id=?, updated_at=? WHERE task_id=?",
-            (engine_thread_id, _now(), task_id),
+            (engine_thread_id, now_iso(), task_id),
         )
         await self.db.commit()
         await self._notify_event({
@@ -416,7 +413,7 @@ class TaskManager:
         """任务级 workspace 自动分配（票 02：未显式指定时落 ld_workspace_dir/<task_id>）。"""
         await self.db.execute(
             "UPDATE tasks SET workspace=?, updated_at=? WHERE task_id=?",
-            (workspace, _now(), task_id),
+            (workspace, now_iso(), task_id),
         )
         await self.db.commit()
 
@@ -460,7 +457,7 @@ class TaskManager:
         nid = "N" + uuid.uuid4().hex[:12]
         await self.db.execute(
             "INSERT INTO notifications(notification_id, task_id, kind, payload, created_at) VALUES(?,?,?,?,?)",
-            (nid, task_id, kind, json.dumps(payload or {}, ensure_ascii=False), _now()),
+            (nid, task_id, kind, json.dumps(payload or {}, ensure_ascii=False), now_iso()),
         )
         await self.db.commit()
         await self._notify_event({"type": "notification", "notification_id": nid,
@@ -592,7 +589,7 @@ class ResultApplier:
 
     def __init__(self, tm: TaskManager, *, clock: Callable[[], str] | None = None) -> None:
         self._tm = tm
-        self._clock = clock or _now
+        self._clock = clock or now_iso
 
     async def apply_completed(self, run_id: str, task_id: str, result: str) -> bool:
         """Run/Task → completed + task_completed 通知；返回 task 迁移是否落地。"""

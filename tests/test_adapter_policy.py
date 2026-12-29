@@ -36,9 +36,6 @@ class _Hooks:
     async def side_effect(self, kind: str, detail: str, path: str | None = None) -> None:
         ...
 
-    async def request_operation(self, kind: str, path: str, detail: str = "") -> None:
-        ...
-
 
 # ---------- _check_profile：显式非默认 profile → 显式 EngineError ----------
 

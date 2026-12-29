@@ -49,10 +49,10 @@ from app.factory.store import (
     RELEASE_RULES,
     FactoryStore,
     IllegalTransition,
-    _now,
 )
 from app.factory.triage import TRIAGE_CONFIDENCE, TriageUnavailable
 from app.factory.unblock import UnblockService
+from app.timeutil import now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -544,7 +544,7 @@ class RecoveryOrchestrator:
             issue_id, recovery_state="RECOVERING",
             recovery_fields={"attempts_used": n,
                              "attempts_total": self._attempts_total,
-                             "last_attempt_ts": _now(),
+                             "last_attempt_ts": now_iso(),
                              "last_root_cause": cause},
             reason_rule="enter-recovering", idem_key=idem)
         await self._store.append_event(

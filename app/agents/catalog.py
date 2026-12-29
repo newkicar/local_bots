@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
 from app.settings import get_settings
+from app.timeutil import now_iso
 
 AGENT_STATUSES = (
     "discovered",
@@ -134,10 +134,6 @@ _ROW_COLS = (
 )
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 class InvalidAgentTransition(Exception):
     """非法 Agent 状态迁移（调用方按业务语义决定 409 或忽略）。"""
 
@@ -174,7 +170,7 @@ class AgentCatalog:
                  auto_enable_user_profiles: bool = False,
                  auto_enable_project_profiles: bool = False) -> None:
         self._db_path = str(db_path)
-        self._clock = clock or _now
+        self._clock = clock or now_iso
         self._auto_user = bool(auto_enable_user_profiles)
         self._auto_project = bool(auto_enable_project_profiles)
         self._db: aiosqlite.Connection | None = None

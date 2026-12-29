@@ -65,6 +65,7 @@ from app.adapters._runtime import (
 )
 from app.adapters.base import (
     EngineAdapter,
+    EngineCapabilities,
     EngineError,
     RunHooks,
     SpawnFn,
@@ -175,7 +176,7 @@ class ClineAdapter(EngineAdapter):
         self._which = which if which is not None else shutil.which
         self._prefer_node_resolver = prefer_node_resolver
 
-    def capabilities(self) -> dict[str, Any]:
+    def capabilities(self) -> EngineCapabilities:
         """能力面如实上报（#48）：cline CLI 3.0.77 实测 --help 无 --agent/profile
         启动旗标，亦无 user 级 agent 发现来源 → 双 False（基类安全默认）；
         显式非默认 profile 请求 → _check_profile 显式 EngineError，绝不静默回退。"""

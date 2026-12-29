@@ -125,11 +125,15 @@ class PlannerFakeEngine(FakeEngine):
 
 
 class StubDispatcher:
-    """IntakeService 单测替身：只提供 cancel_task（断言无孤儿取消）。"""
+    """IntakeService 单测替身：只提供 cancel_task（断言无孤儿取消）。
+
+    engine_names 为空集：Secretary 接线只测工具装配，不派活（#94 公共属性）。
+    """
 
     def __init__(self, tm: TaskManager) -> None:
         self._tm = tm
         self.cancelled: list[str] = []
+        self.engine_names: set[str] = set()
 
     async def cancel_task(self, task_id: str) -> None:
         if await self._tm.get_task(task_id) is None:
