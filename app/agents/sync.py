@@ -29,8 +29,10 @@ from app.agents.discovery import (
     DISCOVERY_OK,
     DISCOVERY_UNSUPPORTED,
     AgentDiscoveryService,
+    ClineDiscoveryProvider,
     DiscoveryProvider,
     JarvisDiscoveryProvider,
+    OpenCodeDiscoveryProvider,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,14 +52,18 @@ _SNAP_FIELDS = (
 
 
 def full_provider_set(catalog: AgentCatalog, *, codex_home: str | None = None) -> list[DiscoveryProvider]:
-    """full 发现集合（票 07）：固定顺序 jarvis + codex user reader + codex project reader。
+    """full 发现集合（票 07；#51 扩至四引擎）：jarvis + codex user + codex project + opencode + cline。
 
     codex_home=None 表示 discover 时读 $CODEX_HOME（测试可 monkeypatch 环境变量）。
+    #51：opencode / cline 无公开 agent/profile 清单 API → provider 如实上报
+    discovery_unsupported（不弃 missing 断言），内建种子原样保留。
     """
     return [
         JarvisDiscoveryProvider(),
         CodexUserDiscoveryProvider(codex_home),
         CodexProjectDiscoveryProvider(catalog),
+        OpenCodeDiscoveryProvider(),
+        ClineDiscoveryProvider(),
     ]
 
 

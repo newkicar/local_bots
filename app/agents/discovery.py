@@ -35,6 +35,18 @@ JARVIS_MINIMAL_API_ASK = (
     "（返回 {profile_id, name, description} 元数据），不改变既有工厂签名"
 )
 
+# #51：opencode / cline 最小 API 诉求（同为记录用；内建 default 种子即其唯一内建来源）
+OPENCODE_MINIMAL_API_ASK = (
+    "opencode 当前接线面（run headless CLI）不提供公开 agent/profile 清单 API；"
+    "最小诉求 = 增加一个公开只读的 agent 清单 API"
+    "（返回 {agent_id, name, description} 元数据），在此之前内建 opencode:default 为唯一来源"
+)
+CLINE_MINIMAL_API_ASK = (
+    "cline 当前无公开稳定的 agent/profile 清单 API；"
+    "最小诉求 = 增加一个公开只读的 agent 清单 API"
+    "（返回 {agent_id, name, description} 元数据），在此之前内建 cline:default 为唯一来源"
+)
+
 
 class DiscoveryProvider(Protocol):
     """引擎发现 provider：暴露 engine 属性 + async discover(scope) -> DiscoveryResult。"""
@@ -161,6 +173,34 @@ class JarvisDiscoveryProvider:
     async def discover(self, scope: str) -> DiscoveryResult:
         return DiscoveryResult(
             self.engine, DISCOVERY_UNSUPPORTED, [], JARVIS_MINIMAL_API_ASK
+        )
+
+
+class OpenCodeDiscoveryProvider:
+    """opencode 引擎 provider（#51）：无公开 agent/profile 清单 API → 如实上报 unsupported。
+
+    不发明清单调用；catalog 保留内建 opencode:default 种子。
+    """
+
+    engine = "opencode"
+
+    async def discover(self, scope: str) -> DiscoveryResult:
+        return DiscoveryResult(
+            self.engine, DISCOVERY_UNSUPPORTED, [], OPENCODE_MINIMAL_API_ASK
+        )
+
+
+class ClineDiscoveryProvider:
+    """cline 引擎 provider（#51）：无公开 agent/profile 清单 API → 如实上报 unsupported。
+
+    不发明清单调用；catalog 保留内建 cline:default 种子。
+    """
+
+    engine = "cline"
+
+    async def discover(self, scope: str) -> DiscoveryResult:
+        return DiscoveryResult(
+            self.engine, DISCOVERY_UNSUPPORTED, [], CLINE_MINIMAL_API_ASK
         )
 
 

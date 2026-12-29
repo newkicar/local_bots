@@ -85,8 +85,12 @@ async def test_sync_user_basic_and_idempotent():
         assert r1["pending_review"] == 1
         assert r1["sync_id"].startswith("S")
         assert r1["errors"] == []
-        # jarvis（无公开清单 API）+ codex project reader（user scope 不适用）→ 2 条 unsupported
-        assert len(r1["unsupported"]) == 2
+        # #51：jarvis + opencode + cline（无公开清单 API，如实上报）+ codex project
+        # reader（user scope 不适用）→ 4 条 unsupported
+        assert len(r1["unsupported"]) == 4
+        assert {u["engine"] for u in r1["unsupported"]} == {
+            "jarvis", "codex", "opencode", "cline",
+        }
 
         await cat.transition_agent("codex:alpha", "available")
         assert len(await cat.sync_runs()) == 1
@@ -236,8 +240,11 @@ async def test_build_full_discovery_shape():
     await cat.open()
     try:
         svc = build_full_discovery(cat, codex_home=home)
-        # engine 名升序 + engine 内注册顺序：codex(user, project) 先于 jarvis
-        assert [p.engine for p in svc.providers()] == ["codex", "codex", "jarvis"]
+        # engine 名升序 + engine 内注册顺序：cline → codex(user, project) → jarvis → opencode
+        # （#51：opencode / cline provider 接入 full 集）
+        assert [p.engine for p in svc.providers()] == [
+            "cline", "codex", "codex", "jarvis", "opencode",
+        ]
 
         rep = await svc.discover("user")
         assert rep["upserted"] == 1
@@ -247,6 +254,15 @@ async def test_build_full_discovery_shape():
         jarvis_reports = [e for e in rep["engines"] if e["engine"] == "jarvis"]
         assert len(jarvis_reports) == 1
         assert jarvis_reports[0]["status"] == DISCOVERY_UNSUPPORTED
+        # #51：opencode / cline 各一条 unsupported 报告（无公开清单 API，如实上报）
+        for name in ("opencode", "cline"):
+            rows = [e for e in rep["engines"] if e["engine"] == name]
+            assert len(rows) == 1 and rows[0]["status"] == DISCOVERY_UNSUPPORTED, name
+            assert rows[0]["detail"]  # API 诉求文本非空
+        assert {u["engine"] for u in rep["unsupported"]} == {
+            "jarvis", "opencode", "cline",
+            "codex",  # project reader 对 user scope unsupported（既有行为）
+        }
 
         rep2 = await svc.discover("project")
         assert rep2["upserted"] == 0  # 无受信任项目 → project reader 空结果（非错误）

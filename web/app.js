@@ -273,6 +273,29 @@ function refreshCurrent() {
 function refreshAll() {
   refreshTasks(true); refreshApprovals(); refreshResults(); refreshBadges(); refreshAutoMode();
   refreshFactory(); // T13：工厂熔断状态随全局刷新（内部吞 api 失败，不影响其他面板）
+  refreshEngines(); // #51：引擎可见性状态条随全局刷新（同吞错纪律）
+}
+
+/* ---------- #51：引擎可见性（只读状态条：安装/挂载/版本；未安装置灰 + 「未安装」） ---------- */
+async function refreshEngines() {
+  let d;
+  try { d = await api("/api/engines"); } catch { return; }
+  const strip = H("engine-strip");
+  if (!strip) return;
+  strip.innerHTML = "";
+  for (const e of (d.engines || [])) {
+    const off = !e.installed;
+    const idle = e.installed && !e.mounted;
+    const chip = document.createElement("span");
+    chip.className = "engine-chip" + (off ? " off" : idle ? " idle" : "");
+    const label = off ? "未安装" : idle ? "未挂载" : (e.cli_version || "就绪");
+    chip.textContent = e.name + " " + label;
+    chip.title = off
+      ? e.name + "：未安装（不可路由；安装并重启服务后生效）"
+      : e.name + (e.cli_path ? " · " + e.cli_path : "")
+        + (e.cli_version ? " · " + e.cli_version : "");
+    strip.appendChild(chip);
+  }
 }
 
 /* ---------- 聊天面板 ---------- */

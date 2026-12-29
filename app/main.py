@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import subprocess
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -23,6 +25,7 @@ from pydantic import BaseModel
 from app.adapters.base import EngineAdapter
 from app.adapters.codex_mcp import McpTiering, parse_required_servers
 from app.adapters.registry import (
+    KIND_CLI,
     EngineContext,
     EngineRegistry,
     resolve_default_engine,
@@ -85,6 +88,11 @@ RECONCILE_TIMEOUT_S: float = 120.0
 AGENT_SYNC_TIMEOUT_S: float = 60.0
 JANITOR_STARTUP_SCAN_TIMEOUT_S: float = 30.0
 FACTORY_RECONCILE_TIMEOUT_S: float = 30.0
+
+# #51：/api/engines CLI 版本 best-effort 读取——限时护栏 + 版本号正则
+# （与 app.cli_validator._VERSION_RE 同口径；读不到 → null，绝不阻断请求）
+CLI_VERSION_PROBE_TIMEOUT_S: float = 10.0
+_CLI_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[-+][\w.]+)?")
 
 class SSEHub:
     """把 TaskManager 通知事件广播给所有 SSE 订阅者（只推状态迁移，不逐字流式）。"""
@@ -251,8 +259,10 @@ def create_app(
     # #20：MCP 依赖分级（required 名单来自 settings；空 = 全 optional ≈ 现状降级）
     mcp_tiering = McpTiering(parse_required_servers(settings.ld_mcp_required_servers))
     # #47：探测驱动装配——装了 → 注册；没装 → warning、不注册（全链路不抛错）
+    # #51：registry 实例对 /api/engines 可见（与装配同一实例 → 共享探测缓存）
+    reg = engine_registry if engine_registry is not None else EngineRegistry()
     resolved_engines = (
-        _default_engines(settings, mcp_tiering, engine_registry)
+        _default_engines(settings, mcp_tiering, reg)
         if engines is None else engines
     )
     # #47：缺省路由兜底——缺省引擎（LD_DEFAULT_ENGINE，缺省 jarvis）未挂载时
@@ -837,6 +847,74 @@ def create_app(
             "queued": await tm.queued_count(),
             "active": len(await tm.active_task_ids()),
         }
+
+    # #51：CLI 版本 best-effort 读取缓存（单启动周期；None 结果同缓存，不反复重试）
+    _cli_version_cache: dict[str, str | None] = {}
+
+    async def _cli_version_best_effort(target: str) -> str | None:
+        """运行 <target> --version 抽取版本号；超时/失败/无版本号 → None（绝不抛）。
+
+        子进程经 asyncio.to_thread 跑（不阻塞事件循环）；限时 CLI_VERSION_PROBE_TIMEOUT_S。
+        """
+        if target in _cli_version_cache:
+            return _cli_version_cache[target]
+
+        def _run() -> str:
+            p = subprocess.run(
+                [target, "--version"], check=False,
+                capture_output=True, timeout=CLI_VERSION_PROBE_TIMEOUT_S,
+            )
+            return (p.stdout or b"").decode("utf-8", errors="replace") + (
+                p.stderr or b""
+            ).decode("utf-8", errors="replace")
+
+        version: str | None = None
+        try:
+            m = _CLI_VERSION_RE.search(await asyncio.to_thread(_run))
+            version = m.group(0) if m else None
+        except Exception:  # noqa: BLE001 — 可见性信息 best-effort，绝不阻断请求
+            logger.warning("引擎 %s --version 读取失败（#51 降级：cli_version=null）", target)
+        _cli_version_cache[target] = version
+        return version
+
+    @app.get("/api/engines", dependencies=[auth])
+    async def list_engines() -> dict[str, Any]:
+        """#51：引擎可见性——逐引擎 installed / mounted / CLI 路径 / 版本。
+
+        - installed：registry 安装探测（与装配同源，复用单启动周期缓存）；
+        - mounted：当前实际注册进派发（resolved_engines）；
+        - cli_path / cli_version：仅 CLI 型引擎——codex 优先取 lifespan 已校验
+          的路径/版本；其余 best-effort 读 --version（限时 + 单启动周期缓存）；
+          任何失败 → null（绝不阻断、绝不抛错）；
+        - jarvis（Python 包型）→ cli_path / cli_version 恒 null。
+        """
+        ctx = EngineContext(
+            codex_cli=settings.ld_codex_cli,
+            checkpoints_db=settings.checkpoints_db_path,
+            codex_home_root=settings.ld_data_dir / "codex-home",
+            mcp_tiering=mcp_tiering,
+        )
+        items: list[dict[str, Any]] = []
+        for spec in reg.specs:
+            installed = reg.probe(spec.name, ctx)
+            cli_path: str | None = None
+            cli_version: str | None = None
+            if installed and spec.kind == KIND_CLI:
+                if spec.name == "codex" and cli_metadata.get("cli_path"):
+                    # lifespan 已校验通过：用解析后全路径与版本（不再起子进程）
+                    cli_path = cli_metadata["cli_path"]
+                    cli_version = cli_metadata.get("cli_version") or None
+                else:
+                    cli_path = spec.target(ctx)
+                    cli_version = await _cli_version_best_effort(cli_path)
+            items.append({
+                "name": spec.name,
+                "installed": installed,
+                "mounted": spec.name in resolved_engines,
+                "cli_path": cli_path,
+                "cli_version": cli_version,
+            })
+        return {"engines": items}
 
     @app.get("/api/mcp/servers", dependencies=[auth])
     async def mcp_server_status() -> dict[str, Any]:

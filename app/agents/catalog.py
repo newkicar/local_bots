@@ -42,6 +42,9 @@ PROJECT_TRUST_STATES = ("pending", "trusted", "revoked")
 
 # 内建种子（能力矩阵审计结论，docs/agent-organization/01）：
 # Jarvis 无 profile API → 只有 default；Codex 0.170.0 无 --agent，内建 default=direct。
+# #51：opencode / cline 接入目录（沿用既有种子形态，幂等 upsert）；两者的 discovery
+# provider 如实上报 discovery_unsupported（无 profile 清单 API，不发明），
+# 内建种子即其唯一内建来源（旧库升级安全：新增行 insert 为 available/trusted）。
 _BUILTIN_AGENTS: list[dict[str, Any]] = [
     {"agent_id": "jarvis:default", "engine": "jarvis", "engine_profile_id": "default",
      "name": "Jarvis 默认", "description": "create_jarvis(workspace, checkpointer) 直连",
@@ -55,6 +58,12 @@ _BUILTIN_AGENTS: list[dict[str, Any]] = [
     {"agent_id": "codex:explorer", "engine": "codex", "engine_profile_id": "explorer",
      "name": "Codex Explorer", "description": "Codex 内建 explorer（仅可被上层委派）",
      "source_scope": "builtin", "source_id": "explorer", "invocation_mode": "delegated_only"},
+    {"agent_id": "opencode:default", "engine": "opencode", "engine_profile_id": "default",
+     "name": "OpenCode 默认", "description": "opencode run headless 直连（只读基线；写操作需显式授权）",
+     "source_scope": "builtin", "source_id": "default", "invocation_mode": "direct"},
+    {"agent_id": "cline:default", "engine": "cline", "engine_profile_id": "default",
+     "name": "Cline 默认", "description": "cline CLI 直连",
+     "source_scope": "builtin", "source_id": "default", "invocation_mode": "direct"},
 ]
 
 _CATALOG_SCHEMA = """
@@ -170,7 +179,7 @@ class AgentCatalog:
 
     # ---------- 内建种子 ----------
     async def seed_builtins(self) -> None:
-        """幂等 upsert 4 个内建；rejected 的内建不强行拉回 available。"""
+        """幂等 upsert 6 个内建；rejected 的内建不强行拉回 available。"""
         for b in _BUILTIN_AGENTS:
             desc = {**b, "capabilities": {}, "metadata": {}, "profile_hash": "builtin",
                     "profile_version": "builtin", "source_path": None}
