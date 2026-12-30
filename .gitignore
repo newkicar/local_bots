@@ -19,6 +19,8 @@ cf_quick.log
 cf_quick_err.log
 cf_quick_url.txt
 cf_autostart.log
+# Tailscale 兜底 URL（#131，与 cf_quick_url.txt 同款 ASCII 路径产物）
+tailscale_url.txt
 
 # 代理一次性工作文件与运行日志（.scratch 本地工单约定已退役，冻结为只读参考；
 # 已跟踪的 .scratch/agent-organization/**/*.md 不受影响）

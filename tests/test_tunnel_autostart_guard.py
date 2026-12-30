@@ -1,4 +1,4 @@
-"""quick-tunnel 自启守卫：定点停 cloudflared + 拉隧道前等网络就绪 + 快速失败与失败留痕。
+"""quick-tunnel 自启守卫：定点停 cloudflared + 拉隧道前等网络就绪 + 快速失败与失败留痕 + Tailscale 兜底段。
 
 背景（MES 扫描拼图隧道冲突，.scratch/mes-tunnel-conflict-report.md）：
 自启脚本原先杀掉本机全部 cloudflared 进程，误杀了兄弟项目（MES 扫描拼图）
@@ -17,8 +17,18 @@
   决策点与 600s watcher 调用——自家 cloudflared 已死且无 URL 时跳过
   HTTP/2 重试与空等（429 场景）；stderr 重定向到 cf_quick_err.log，
   每次 fresh start 前 wipe，失败出口打印其尾部（429 等原因落入
-  cf_autostart.log）；失败出口保持 exit 1（Tailscale 兜底为后继单）；
-- bat 头部注释同步（保持 ASCII-only，写明定点停标记与 60s 等待）。
+  cf_autostart.log）；失败出口保持 exit 1（#131 起改接 Tailscale 兜底，
+  兜底失败后仍为非零退出）；
+- Tailscale 兜底段（#131）：Cloudflare 段所有失败出口（cloudflared.exe
+  缺失、快速失败、600s 超时）统一接 Start-TailscaleFallback——定位二进制
+  （安装路径优先，其次 PATH）→ 有界等待 BackendState=Running（12 x 5s）→
+  tailscale serve --bg 8000（幂等；严禁 funnel，tailnet-only）→ 取 URL
+  （serve status --json 的 https 条目，不可得时 https:// + Self.DNSName 去
+  末尾点拼装）→ 成功写 tailscale_url.txt + ntfy 推送（消息体标注来源，
+  主题不变）→ exit 0；任一步失败写原因（含 tailscale stderr 尾部）→
+  exit 1；成功路径（拿到 CF URL）不触碰 Tailscale；
+- bat 头部注释同步（保持 ASCII-only，写明定点停标记、60s 等待与 Tailscale
+  兜底说明）。
 """
 from __future__ import annotations
 
@@ -127,7 +137,7 @@ def test_fast_fail_message_and_failure_exit():
     assert "cloudflared exited without URL" in src, (
         "快速失败日志必须写明 cloudflared exited without URL"
     )
-    assert "exit 1" in src, "失败出口必须保持 exit 1（Tailscale 兜底段为后继单 #131）"
+    assert "exit 1" in src, "失败出口必须保持 exit 1（#131 兜底失败后仍为非零退出）"
 
 
 def test_stderr_capture_for_failure_trail():
@@ -144,6 +154,92 @@ def test_stderr_capture_for_failure_trail():
     )
     assert "Get-Content $ErrLog -Tail" in src, (
         "失败出口必须打印 cf_quick_err.log 尾部（经 bat 重定向落入 cf_autostart.log）"
+    )
+
+
+def test_tailscale_fallback_wired_at_cf_failure_exits():
+    """统一兜底入口（#131）：CF 段失败出口全部接 Start-TailscaleFallback。"""
+    src = _ps1_src()
+    # 出口 1：cloudflared.exe 缺失 → 兜底
+    missing = src.find("not found at $Cf")
+    call1 = src.find("Start-TailscaleFallback", missing)
+    assert missing != -1 and call1 != -1, "cloudflared.exe 缺失出口必须接 Tailscale 兜底"
+    # 出口 2/3：快速失败与 600s 超时共用失败出口（stderr 尾部留痕之后）→ 兜底
+    fastfail = src.find("cloudflared exited without URL")
+    call2 = src.find("Start-TailscaleFallback", fastfail)
+    assert fastfail != -1 and call2 != -1, "快速失败/600s 超时失败出口必须接 Tailscale 兜底"
+    # 成功路径（拿到 CF URL）不触碰 Tailscale：主流程仅两个失败出口各调用一次
+    # （注释中提及函数名不算调用；按独立调用行精确统计）
+    main_flow = src[src.find("[LocalDots] quick-tunnel autostart"):]
+    call_sites = [
+        line for line in main_flow.splitlines()
+        if line.strip() == "Start-TailscaleFallback"
+    ]
+    assert len(call_sites) == 2, (
+        "主流程 Start-TailscaleFallback 调用应恰好为两个失败出口各一次"
+        "（成功路径拿到 CF URL 不得触碰 Tailscale）"
+    )
+
+
+def test_tailscale_serve_call_present():
+    """兜底发布：tailscale serve --bg 8000（幂等；tailnet-only）。"""
+    src = _ps1_src()
+    body = _function_body(src, "Start-TailscaleFallback")
+    assert "serve" in body, "兜底必须用 tailscale serve 发布到 tailnet（安全基线）"
+    assert '"--bg"' in body, "serve 必须带 --bg（后台运行；重复执行幂等）"
+    assert '"8000"' in body, "serve 目标端口必须是 8000（服务绑定 127.0.0.1:8000 不变）"
+
+
+def test_no_funnel_anywhere():
+    """安全不变量：严禁 funnel（公网暴露）；ps1 与 bat 源码均不得出现。"""
+    ps1 = _ps1_src()
+    bat = BAT.read_bytes().decode("ascii")
+    assert "funnel" not in ps1.lower(), "严禁 funnel：公网暴露违反安全基线，只允许 serve"
+    assert "funnel" not in bat.lower(), "bat 头部注释同样不得出现 funnel"
+
+
+def test_tailscale_url_file_written():
+    """成功兜底：写 tailscale_url.txt（ASCII，与 cf_quick_url.txt 同款）。"""
+    src = _ps1_src()
+    assert "tailscale_url.txt" in src, (
+        "缺少 tailscale_url.txt 输出定义（.gitignore 亦须收录该文件）"
+    )
+    body = _function_body(src, "Start-TailscaleFallback")
+    assert "Set-Content -Path $TsUrlFile" in body, "成功路径必须写 tailscale_url.txt"
+    assert "-Encoding ASCII" in body, "tailscale_url.txt 必须 ASCII 编码（与 cf_quick_url.txt 同款）"
+
+
+def test_tailscale_success_pushes_ntfy():
+    """成功兜底：ntfy 推送（主题不变；消息体参数化区分来源）。"""
+    src = _ps1_src()
+    body = _function_body(src, "Start-TailscaleFallback")
+    assert "Send-NtfyPush" in body, "Tailscale 成功路径必须推 ntfy（#128 决策 2）"
+    assert "Local Dots via Tailscale" in body, (
+        "推送消息体须标注来源 Tailscale（与 quick tunnel 区分）"
+    )
+    assert "exit 0" in body, "成功路径必须 exit 0"
+    assert "local_dots-thomas8717" in src, "ntfy 主题必须保持不变"
+
+
+def test_tailscale_backend_state_bounded_wait():
+    """就绪等待：BackendState 轮询有界（12 x 5s = 60s 量级）。"""
+    src = _ps1_src()
+    body = _function_body(src, "Start-TailscaleFallback")
+    assert "BackendState" in body, "必须轮询 tailscale status --json 的 BackendState"
+    assert "$i -lt 12" in body, "等待预算应为 12 x 5s = 60s（覆盖开机网络/服务未起）"
+    assert "Start-Sleep -Seconds 5" in body, "轮询间隔 5s"
+    assert "Stopped" in body and "NeedsLogin" in body, (
+        "Stopped/NeedsLogin 属终态：日志写明实际状态与处置建议后放弃"
+    )
+
+
+def test_tailscale_failure_exit_one():
+    """兜底失败出口：任一步失败 exit 1，且原因含 tailscale stderr 尾部。"""
+    src = _ps1_src()
+    body = _function_body(src, "Start-TailscaleFallback")
+    assert "exit 1" in body, "兜底失败出口必须 exit 1（放弃段：仅保留本机 127.0.0.1:8000）"
+    assert "Write-OutputTail" in body, (
+        "失败原因须含 tailscale 命令 stderr 输出尾部（Write-OutputTail）"
     )
 
 

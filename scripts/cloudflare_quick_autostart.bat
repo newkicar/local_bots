@@ -6,6 +6,8 @@ rem projects keep running), wipes cf_quick.log, waits up to 60s for the
 rem network at boot, then starts a fresh hidden tunnel to 127.0.0.1:8000,
 rem polls for the fresh URL (QUIC first, HTTP/2 fallback) and writes it to
 rem cf_quick_url.txt. Progress: cf_autostart.log. ASCII-only.
+rem On Cloudflare failure the ps1 falls back to tailscale serve (tailnet-only,
+rem no public exposure) and pushes the ts.net URL via ntfy (#131).
 setlocal
 set "REPO=D:\Python Project\local_dots"
 if not exist "%REPO%\cloudflared.exe" exit /b 1
