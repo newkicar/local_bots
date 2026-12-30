@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 证据门禁需要 origin/<base>...HEAD 求 PR 净改动（web/ → 截图要求），
+          # 浅克隆无合并基可用；本仓库体量小，全量历史成本可忽略。
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -27,3 +31,41 @@ jobs:
           lint-imports
       - name: Run pytest
         run: python -m pytest -q
+      # 证据门禁（#140）：仅 pull_request 事件运行。证据来源选 (b) CI 现场生成：
+      # 开发者提交 evidence/pr-<编号>/assertions.json（+ 涉及 web/ 时的截图），
+      # 本步复跑统一检查现场生成 check-output.txt，并把 revision 绑定到 GITHUB_SHA。
+      # 防糊弄：旧证据无法通过（revision 由 CI 现场取值 + 统一检查现场复跑），
+      # 断言内容来自开发者提交（对应 PR 模板第一栏），由 PR 评审兜底。
+      # 例外通道：evidence/exception.json 存在时走 check_pr.py --exception，
+      # 标记机器可判定（reason/approver/expires_at），合格放行并打印警告。
+      - name: Evidence gate (pull_request only)
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -f evidence/exception.json ]; then
+            python scripts/check_pr.py --exception evidence/exception.json
+            exit 0
+          fi
+          evidence_dirs=()
+          for m in evidence/pr-*/assertions.json; do
+            if [ -f "$m" ]; then evidence_dirs+=("$m"); fi
+          done
+          if [ "${#evidence_dirs[@]}" -eq 0 ]; then
+            echo "::error::PR 证据缺失：需要唯一的 evidence/pr-<编号>/assertions.json（格式见 AGENTS.md「PR 证据生成与自验」）；确需无证据合并走 evidence/exception.json 例外通道" >&2
+            exit 1
+          fi
+          if [ "${#evidence_dirs[@]}" -gt 1 ]; then
+            echo "::error::证据目录不唯一（应恰有一个 evidence/pr-<编号>/）：${evidence_dirs[*]}" >&2
+            exit 1
+          fi
+          evidence_dir="${evidence_dirs[0]%/assertions.json}"
+          # 防糊弄核心：统一检查现场复跑，输出即 check-output.txt（不信任开发者提交的日志）
+          if ! python scripts/check.py --fast > "$evidence_dir/check-output.txt" 2>&1; then
+            echo "::error::统一检查（scripts/check.py --fast）失败，证据门禁不放行。输出如下：" >&2
+            cat "$evidence_dir/check-output.txt" >&2
+            exit 1
+          fi
+          # 门禁校验：revision 自动绑定 GITHUB_SHA；改动集含 web/ → 额外要求截图
+          python scripts/check_pr.py "$evidence_dir" --changed-from "origin/${{ github.base_ref }}"

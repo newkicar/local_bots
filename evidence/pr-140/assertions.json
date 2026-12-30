@@ -1,0 +1,20 @@
+{
+  "assertions": [
+    {
+      "description": "统一检查通过：python scripts/check.py --fast（ruff + architecture-gate）exit 0，输出见 evidence/pr-140/check-output.txt，含末尾 [check] PASSED 行（#139 口径）",
+      "passed": true
+    },
+    {
+      "description": "查了证据门禁行为：tests/test_check_pr.py 33 例全过——坏例子（无证据、revision 与当前 SHA 不符、web/ 改动缺截图、check-output.txt 缺 [check] PASSED 行、例外标记格式错误/过期/自由文本）全部被拦并说明缺什么；好例子（完整/开发者形态合格证据、后端改动不要求截图、合法例外标记放行并打印警告）全部通过",
+      "passed": true
+    },
+    {
+      "description": "查了 CI 接线：.github/workflows/ci.yml 新增「Evidence gate (pull_request only)」步，仅 pull_request 事件运行；CI 复跑统一检查现场生成 check-output.txt、revision 绑定 GITHUB_SHA，并按 origin/<base>...HEAD 改动集判定 web/ 截图要求；本 PR 证据（evidence/pr-140/）即由该步现场校验",
+      "passed": true
+    },
+    {
+      "description": "查了全量测试：CI（ubuntu）口径 pytest 全绿（已知 Windows 专属噪声 test_tunnel_config::test_cloudflared_binary_present_and_gitignored 在 CI skip）；本地 Windows 除该噪声例外，其余全过（详见 PR 正文）",
+      "passed": true
+    }
+  ]
+}
