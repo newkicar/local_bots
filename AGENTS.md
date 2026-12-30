@@ -65,3 +65,19 @@ Single-context: `CONTEXT.md` + `docs/adr/` at the repo root, created lazily by `
 - 改动 Python 代码后，运行 `python scripts/check.py --fast`；涉及行为改动或交付前，运行 `python scripts/check.py --full`（或全量 pytest）。
 - `scripts/check.py` 内部串联 Ruff 检查器（`.engineering-kit/python-style`）与架构门禁（import-linter，契约 `.importlinter`），规则沿用项目中的 Ruff 配置；Agent 不需要单独跑旧入口。
 - 错误记入 `docs/agent-mistakes.md`（第一次出现即登记、第二次出现转化为自动检查，流程见该文件头部）；决策和例外记入 `docs/DECISION_LOG.tsv`。
+
+## PR 证据生成与自验（Issue #140）
+
+提 PR 前生成证据目录 `evidence/pr-<issue编号>/`，与代码一起提交；CI 证据门禁（`.github/workflows/ci.yml`「Evidence gate」步，仅 pull_request 事件）现场校验，无证据或不合格的 PR 红：
+
+1. 跑统一检查并留日志（必须含末尾 `[check] PASSED` 行，口径见上节）：
+   `python scripts/check.py --fast > evidence/pr-<issue编号>/check-output.txt 2>&1`
+2. 写 `evidence/pr-<issue编号>/assertions.json`：PR「可观察的通过条件」（PR 模板第一栏）逐条对应，每条 `{"description": "查了什么+结果如何", "passed": true}`；纯文档/纯配置 PR 允许一条「统一检查通过」类断言，但必须真实跑过。
+3. 改动涉及 `web/` 前端：额外放 `evidence/pr-<issue编号>/screenshots/final.png`（真实界面截图）。纯后端 PR 不要求截图。
+4. 本地自验（与 CI 同一命令；revision 自动取 `git rev-parse HEAD`，改动类型按 `--changed-from` 判定）：
+   `python scripts/check_pr.py evidence/pr-<issue编号> --changed-from origin/master`
+5. 提交证据目录并 push。CI 会复跑统一检查覆盖生成 `check-output.txt`，并把 revision 绑定到当前提交（`GITHUB_SHA`）——旧证据、过期日志无法通过，不必手工维护 revision。
+
+本 PR 证据目录的判定方式：master 会永久累积已合并的 `evidence/pr-<编号>/` 目录，但 CI **不 glob 工作树**——用 `check_pr.py --locate-evidence-dir` 从**本 PR 改动集**（`git diff --name-only origin/<base>...HEAD`，即本 PR 改动文件中出现的 `evidence/pr-*/` 目录）定位。历史已合并目录不在改动集、不干扰本 PR；PR 评审后更新自己的证据再 force-push 也天然覆盖。本 PR 未改动任何证据目录 → 缺证据报错；改动 ≥2 个 → 歧义报错（均拒绝不静默）。
+
+例外通道（紧急修复等确需无证据合并）：提交 `evidence/exception.json`（`{"reason": "...", "approver": "...", "expires_at": "YYYY-MM-DD"}`，机器可判定、过期自动失效），并在 PR 模板「临时例外」栏填写同样内容；CI 识别后放行但打印警告。

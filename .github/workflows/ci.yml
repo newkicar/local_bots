@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 证据门禁需要 origin/<base>...HEAD 求 PR 净改动（web/ → 截图要求），
+          # 浅克隆无合并基可用；本仓库体量小，全量历史成本可忽略。
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -27,3 +31,35 @@ jobs:
           lint-imports
       - name: Run pytest
         run: python -m pytest -q
+      # 证据门禁（#140）：仅 pull_request 事件运行。证据来源选 (b) CI 现场生成：
+      # 开发者提交 evidence/pr-<编号>/assertions.json（+ 涉及 web/ 时的截图），
+      # 本步先以 check_pr.py --locate-evidence-dir 按**本 PR 改动集**定位证据目录
+      # （master 累积的历史已合并目录不在改动集、不干扰；0 个→缺证据报错、
+      # ≥2 个→歧义报错，消息由 check_pr.py 给出），再复跑统一检查现场生成
+      # check-output.txt，并把 revision 绑定到 GITHUB_SHA。
+      # 防糊弄：旧证据无法通过（revision 由 CI 现场取值 + 统一检查现场复跑），
+      # 断言内容来自开发者提交（对应 PR 模板第一栏），由 PR 评审兜底。
+      # 例外通道：evidence/exception.json 存在时走 check_pr.py --exception，
+      # 标记机器可判定（reason/approver/expires_at），合格放行并打印警告。
+      - name: Evidence gate (pull_request only)
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -f evidence/exception.json ]; then
+            python scripts/check_pr.py --exception evidence/exception.json
+            exit 0
+          fi
+          # 定位本 PR 的证据目录（stdout = 目录路径；失败原因在 stderr，步直接红）
+          if ! evidence_dir="$(python scripts/check_pr.py --locate-evidence-dir --changed-from "origin/${{ github.base_ref }}")"; then
+            exit 1
+          fi
+          # 防糊弄核心：统一检查现场复跑，输出即 check-output.txt（不信任开发者提交的日志）
+          if ! python scripts/check.py --fast > "$evidence_dir/check-output.txt" 2>&1; then
+            echo "::error::统一检查（scripts/check.py --fast）失败，证据门禁不放行。输出如下：" >&2
+            cat "$evidence_dir/check-output.txt" >&2
+            exit 1
+          fi
+          # 门禁校验：revision 自动绑定 GITHUB_SHA；改动集含 web/ → 额外要求截图
+          python scripts/check_pr.py "$evidence_dir" --changed-from "origin/${{ github.base_ref }}"

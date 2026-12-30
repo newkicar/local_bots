@@ -1,0 +1,24 @@
+{
+  "assertions": [
+    {
+      "description": "统一检查通过：python scripts/check.py --fast（ruff + architecture-gate）exit 0，输出见 evidence/pr-140/check-output.txt，含末尾 [check] PASSED 行（#139 口径）",
+      "passed": true
+    },
+    {
+      "description": "查了证据门禁行为：tests/test_check_pr.py 44 例全过——坏例子（无证据、revision 与当前 SHA 不符、web/ 改动缺截图、check-output.txt 缺 [check] PASSED 行、例外标记格式错误/过期/自由文本、定位模式歧义/缺证据）全部被拦并说明缺什么；好例子（完整/开发者形态合格证据、后端改动不要求截图、合法例外标记放行并打印警告、累积场景定位到本 PR 新目录）全部通过",
+      "passed": true
+    },
+    {
+      "description": "查了 CI 接线：.github/workflows/ci.yml「Evidence gate (pull_request only)」步仅 pull_request 事件运行，且不再 glob 工作树——先 check_pr.py --locate-evidence-dir 按本 PR 改动集（origin/<base>...HEAD）定位证据目录（master 累积的历史已合并目录不干扰），再复跑统一检查现场生成 check-output.txt、revision 绑定 GITHUB_SHA，并按同一改动集判定 web/ 截图要求；本 PR 证据（evidence/pr-140/）即由该步现场校验",
+      "passed": true
+    },
+    {
+      "description": "查了全量测试：CI（ubuntu）口径 pytest 全绿（已知 Windows 专属噪声 test_tunnel_config::test_cloudflared_binary_present_and_gitignored 在 CI skip）；本地 Windows 除该噪声例外，其余全过（详见 PR 正文）",
+      "passed": true
+    },
+    {
+      "description": "查了累积缺陷修复（验证 Agent 发现、编排者确认）：旧 ci.yml 全工作树 glob + 唯一性断言会使本 PR 合并后的每个后续 PR 常红；修复为按本 PR 改动集定位证据目录（check_pr.locate_evidence_dirs + --locate-evidence-dir 定位模式，ci.yml 变薄调用）。回归测试覆盖：工作树含旧已合并目录 + 本 PR 新增一个目录 → 定位新目录并通过（单元 + 端到端两例）；本 PR 改动两个证据目录 → 歧义报错；未改动任何证据 → 缺证据报错（消息口径不变）；Windows 反斜杠归一化、存量 e2e/issue-* 目录不计入、同目录多文件去重、定位模式与显式目录互斥、缺改动集来源报错，共 11 新例；原 33 例零回归",
+      "passed": true
+    }
+  ]
+}
