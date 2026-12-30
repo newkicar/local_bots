@@ -142,15 +142,93 @@ function Send-NtfyPush([string]$PushUrl, [string]$Message) {
     }
 }
 
-# Runs a tailscale subcommand and captures stdout+stderr plus the exit code.
-# Native stderr is merged into the pipeline (2>&1) so failure exits can dump a
-# tail; Out-String flattens the (possibly error-record) stream into plain text.
-# Never throws: callers decide what a non-zero exit means.
-function Invoke-Tailscale([string]$Exe, [string[]]$TailscaleArgs) {
-    $output = & $Exe @TailscaleArgs 2>&1
-    return [pscustomobject]@{
-        Output   = ($output | Out-String).Trim()
-        ExitCode = $LASTEXITCODE
+# Runs a tailscale subcommand with a hard per-call timeout, capturing
+# stdout+stderr plus the exit code. Never throws: callers decide what a
+# non-zero exit means. The return shape stays @{Output; ExitCode} (plus a
+# Timeout flag); on timeout the reason is appended to Output so the callers'
+# existing stderr-tail dumps leave the trace in cf_autostart.log.
+#
+# Why not `& $Exe @args 2>&1` anymore (#148, two defects):
+# 1) No per-call timeout: the 12 x 5s BackendState budget only counts BETWEEN
+#    calls, so a single hung CLI call (observed ~15 min on a real machine)
+#    stalled the whole Tailscale fallback indefinitely - violating the #131
+#    "never hang" acceptance. Every call now carries its own bounded budget
+#    (default 30s: the serve / serve-status / status calls are sub-second in
+#    practice, so 30s is a generous ceiling that still bounds the fallback to
+#    ~90s worst case; the BackendState wait loop passes 10s explicitly so one
+#    hung status call cannot stretch the 12 x 5s = 60s budget - worst case
+#    there is 12 x (10s + 5s) = 180s). A hung call is Killed and reported as
+#    failure: ExitCode 124 (the coreutils `timeout` convention) with the
+#    timeout reason in Output.
+# 2) The native stderr merge pipe (2>&1) is suspected of a pump deadlock under
+#    `powershell -File` + stdout redirection (the CLI had produced its full
+#    output but the process never exited - #148; root cause not fully pinned).
+#    The CLI now runs via System.Diagnostics.ProcessStartInfo with redirected
+#    pipes and ASYNC stream pumps (ReadToEndAsync started before waiting):
+#    no PowerShell pipeline in the path, and no synchronous read that could
+#    block on a full pipe buffer.
+#
+# Why not Start-Process -PassThru + temp-file redirection (first fix
+# candidate): measured on PS 5.1.26100.7462 (2026-12-30), the Process object
+# returned by Start-Process -PassThru has ExitCode = $null even after
+# WaitForExit() returns True (with or without redirection) - callers branch on
+# ExitCode, so a null would make every call look failed. ProcessStartInfo +
+# Process.Start returns a fully functional Process object (ExitCode verified
+# on the same host).
+#
+# PS 5.1 quoting note: ProcessStartInfo.Arguments is a single command-line
+# string; the arguments are joined with spaces WITHOUT per-token quoting.
+# Every TailscaleArgs value this script passes is a simple space-free token
+# ("status", "--json", "serve", "--bg", "8000", "serve", "status", "--json"),
+# so this assumption holds; do not pass space-bearing arguments here without
+# adding quoting. The FileName (exe path, may contain spaces, e.g.
+# "C:\Program Files\Tailscale\tailscale.exe") is handled by .NET itself.
+function Invoke-Tailscale([string]$Exe, [string[]]$TailscaleArgs, [int]$TimeoutSec = 30) {
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $Exe
+        $psi.Arguments = ($TailscaleArgs -join " ")
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        # Start both async pumps BEFORE waiting: a synchronous read would
+        # risk the pipe-full deadlock class this function exists to avoid.
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+            # Hung CLI: kill it, then wait for the kill to land so the pipes
+            # close and the pumps finish. Kill throws if the process exited in
+            # the meantime - that is fine (already dead).
+            try { $proc.Kill() } catch { }
+            $proc.WaitForExit()
+            $partial = (@([string]$stdoutTask.Result, [string]$stderrTask.Result) -join "`n").Trim()
+            $reason = "[..] 'tailscale $($TailscaleArgs -join ' ')' timed out after ${TimeoutSec}s (pid $($proc.Id)) - process killed, exit code forced to 124"
+            if ($partial) { $output = $partial + "`n" + $reason } else { $output = $reason }
+            return [pscustomobject]@{
+                Output   = $output
+                ExitCode = 124
+                Timeout  = $true
+            }
+        }
+        $text = (@([string]$stdoutTask.Result, [string]$stderrTask.Result) -join "`n").Trim()
+        return [pscustomobject]@{
+            Output   = $text
+            ExitCode = $proc.ExitCode
+            Timeout  = $false
+        }
+    } catch {
+        # Never throws: any start/wait/read surprise becomes a failed call
+        # instead of an exception escaping into the autostart flow.
+        return [pscustomobject]@{
+            Output   = "tailscale call failed: $($_.Exception.Message)"
+            ExitCode = 1
+            Timeout  = $false
+        }
+    } finally {
+        if ($proc) { $proc.Dispose() }
     }
 }
 
@@ -180,13 +258,19 @@ function Start-TailscaleFallback {
         exit 1
     }
 
-    # 2) Wait for BackendState=Running (bounded: 12 x 5s = 60s, covers the
-    #    service/network not being up yet at boot). Stopped / NeedsLogin are
-    #    terminal: log the actual state and the fix, then abandon.
+    # 2) Wait for BackendState=Running (bounded: 12 x 5s = 60s between calls,
+    #    covers the service/network not being up yet at boot; each status call
+    #    also carries its own 10s timeout so a hung CLI cannot stretch the
+    #    budget indefinitely - worst case 12 x (10s + 5s) = 180s, #148).
+    #    Stopped / NeedsLogin are terminal: log the actual state and the fix,
+    #    then abandon.
     Write-Host "[..] Tailscale fallback: waiting for BackendState=Running (budget 60s) ..."
     $state = ""
     for ($i = 0; $i -lt 12; $i++) {
-        $status = Invoke-Tailscale $exe @("status", "--json")
+        $status = Invoke-Tailscale $exe @("status", "--json") -TimeoutSec 10
+        if ($status.Timeout) {
+            Write-Host "[..] 'tailscale status --json' timed out after 10s (hung CLI killed) - retrying"
+        }
         if ($status.ExitCode -eq 0) {
             try {
                 $state = [string](($status.Output | ConvertFrom-Json).BackendState)

@@ -1,0 +1,32 @@
+{
+  "assertions": [
+    {
+      "description": "Invoke-Tailscale 有单次调用超时约束且真机验证通过：函数加 [int]$TimeoutSec = 30 参数（默认预算明确写入代码注释——serve/serve-status/status 三个单次调用实测亚秒级，30s 为宽限上界，兜底最坏 ~90s；BackendState 等待循环显式传 10s）；超时路径先 Kill 进程再 WaitForExit 收尸，超时原因（命令、秒数、pid）追加进返回 Output——调用方现有失败路径 Write-OutputTail 的 stderr-tail 打印天然留痕 cf_autostart.log——并返回非零 ExitCode=124（coreutils timeout 惯例）。真机冒烟（powershell -File + stdout 重定向，复现 issue 执行上下文，函数从真实 ps1 提取执行）：挂死调用（Start-Sleep 120）3.1s 内被强杀，ExitCode=124、Timeout=True、原因含 pid、子进程确认已死；正常退出 0 / 非零退出码透传(3) / stderr 捕获 / exe 缺失不抛异常（ExitCode=1）均符合预期",
+      "passed": true
+    },
+    {
+      "description": "never-throws 契约与全部调用路径超时约束保持：返回结构仍为 @{Output; ExitCode}（新增 Timeout 字段），外层 catch 兜底（启动/等待/读取任何意外按 ExitCode=1 带原因返回，不逃逸异常；冒烟以缺失 exe 实测不抛）。四个调用路径（BackendState 等待循环 status、serve、serve status、status）全部受超时约束：guard 测试 test_all_call_paths_bounded 锁定调用路径清单恰为四处，且等待循环调用显式传 -TimeoutSec 10（12x5s=60s 预算只在调用之间计数，单次挂死不能拖长——最坏 12x(10+5)s=180s 有界）；其余三个单次调用走默认 30s",
+      "passed": true
+    },
+    {
+      "description": "新 guard 测试 tests/test_tailscale_timeout_guard.py（8 例）双向证明有效：坏例子——临时将 scripts/cloudflare_quick_autostart.ps1 恢复为 e53b970 旧实现（git checkout e53b970 -- scripts/cloudflare_quick_autostart.ps1）后跑新测试 7 failed / 1 passed（唯一绿为 Invoke-Tailscale 区域 ASCII 断言——旧实现函数体同为纯 ASCII 故成立，符合预期），超时参数/WaitForExit 实参/Kill+124/超时原因入 Output/ProcessStartInfo 异步泵/裸 2>&1 不回归/never-throws/调用路径清单+循环显式 10s 全部拦截；好例子——恢复新实现后 8/8 绿，且与 test_tunnel_autostart_guard.py、test_ps1_parse_guard.py 合计 31 passed",
+      "passed": true
+    },
+    {
+      "description": "既有测试不回归：tests/test_tunnel_autostart_guard.py 18 例、tests/test_ps1_parse_guard.py 5 例（scripts/ 全部 4 个 ps1 静态解析 0 错误）全绿，与新 guard 合计 31 passed。全量 pytest 唯一失败 tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored 定性为环境噪音而非回归：该测试断言仓库根存在本机提供的 gitignore 二进制 cloudflared.exe，此二进制从未被 git 跟踪（git ls-files --error-unmatch 不匹配）且被 .gitignore 第 15 行忽略，fresh worktree 中不可能存在，基线版本同样失败；与本改动无关（diff 未触碰 .gitignore 与二进制），CI（ubuntu）按 os.name != nt 跳过该测试，与 pr-140 已记录的本地噪音先例一致",
+      "passed": true
+    },
+    {
+      "description": "统一检查：python scripts/check.py --fast exit 0，输出存 evidence/pr-148/check-output.txt 且含末尾 [check] PASSED 行（ruff 0 errors + 复杂度门禁 + import-linter 1 kept 0 broken）；交付前 python scripts/check.py --full（含全量 pytest）结果 1241 passed / 2 skipped / 1 failed，唯一失败即第 4 条定性的 cloudflared.exe worktree 环境噪音，无本改动相关回归",
+      "passed": true
+    },
+    {
+      "description": "证据目录 evidence/pr-148/ 合格：check-output.txt 非空且含 [check] PASSED 行；assertions.json 本 7 条逐条对应 PR 验收标准且 passed=true；本 PR 不改动 web/，无需截图。python scripts/check_pr.py evidence/pr-148 --changed-from origin/master 自验 exit 0（Evidence gate passed，developer 形态，revision 绑定本 PR 提交；输出摘要见 PR 正文「验证证据」栏）",
+      "passed": true
+    },
+    {
+      "description": "范围纪律：git diff 仅限 scripts/cloudflare_quick_autostart.ps1（Invoke-Tailscale 函数重写 + BackendState 等待循环 status 调用点加 -TimeoutSec 10 与 3 行超时留痕——唯一调用方改动，理由：等待循环是唯一轮询调用点，status 挂死无留痕时最终「not Running after 60s」会把排查引向服务侧而非挂死的 CLI；留痕风格与现有 [..] 前缀一致）+ 新增 tests/test_tailscale_timeout_guard.py + 本证据目录。两条 Startup bat、CF 段（cloudflared）行为（Stop-Cloudflared / Test-OwnCloudflaredAlive / Start-Cloudflared / Get-TunnelUrl / fast-fail / 600s watcher）、ntfy 推送逻辑（Send-NtfyPush）逐字节未动（git status/diff --stat 与关键字扫描核验）。ps1 增量零非 ASCII（git diff 字节扫描；注：文件第 5 行中文路径注释为 e53b970 存量内容——工单「纯 ASCII」前提不成立——guard 的 ASCII 断言相应限定到触碰区域并在测试 docstring 说明）",
+      "passed": true
+    }
+  ]
+}
