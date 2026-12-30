@@ -1,0 +1,125 @@
+......F..F..                                                             [100%]
+================================== FAILURES ===================================
+____________ test_ps1_starts_with_utf8_bom[cloudflare_tunnel.ps1] _____________
+
+ps1 = WindowsPath('D:/Python Project/local_dots-wt-161/scripts/cloudflare_tunnel.ps1')
+
+    @pytest.mark.parametrize("ps1", BOM_REQUIRED_PS1, ids=lambda p: p.name)
+    def test_ps1_starts_with_utf8_bom(ps1: Path):
+        """已治理文件必须以 UTF-8 BOM（EF BB BF）开头（#157/#161）。
+    
+        PS 5.1 -File 对无 BOM 文件按系统 ANSI（本机 CP936/GBK）解码，中文注释
+        会乱码；当前乱码即使不破坏语法，也是日后编辑随时引爆的隐患——#161
+        实测证实 cloudflare_tunnel.ps1 28 错 / pilot_bootstrap.ps1 8 错不是
+        幻影：README 文档化的 powershell -File 命令在 5.1 下真实解析失败。
+        BOM 强制 5.1 与 pwsh 一律按 UTF-8 解码。
+        """
+        assert ps1.is_file(), (
+            f"{ps1} 不存在：BOM_REQUIRED_PS1 与 scripts/ 实际文件不同步"
+        )
+        data = ps1.read_bytes()
+>       assert data.startswith(b"\xef\xbb\xbf"), (
+            f"{ps1.name} 未以 UTF-8 BOM（EF BB BF）开头："
+            f"前 3 字节为 {data[:3].hex(' ').upper()}，PS 5.1 -File 将按系统 "
+            "ANSI 解码、中文注释乱码（#157/#161）"
+        )
+E       AssertionError: cloudflare_tunnel.ps1 未以 UTF-8 BOM（EF BB BF）开头：前 3 字节为 3C 23 0D，PS 5.1 -File 将按系统 ANSI 解码、中文注释乱码（#157/#161）
+E       assert False
+E        +  where False = <built-in method startswith of bytes object at 0x000001C3102251B0>(b'\xef\xbb\xbf')
+E        +    where <built-in method startswith of bytes object at 0x000001C3102251B0> = b'<#\r\n.SYNOPSIS\r\n  Local Dots V1.0 Cloudflare \xe9\x9a\xa7\xe9\x81\x93\xe7\xae\xa1\xe7\x90\x86\xef\xbc\x88\xe7\xa5...Launcher }\r\n  "remove"   { Remove-TunnelLauncher }\r\n  "help"     { Show-Help }\r\n}\r\n$h = @{ a=\xe5\x9b\xbd}\r\n'.startswith
+
+tests\test_ps1_parse_guard.py:227: AssertionError
+_ test_ps1_parses_with_zero_errors_under_native_decode[cloudflare_tunnel.ps1] _
+
+ps1 = WindowsPath('D:/Python Project/local_dots-wt-161/scripts/cloudflare_tunnel.ps1')
+native_parser_script = WindowsPath('D:/Python Project/local_dots-wt-161/tests/tmp_workspace/parse_ps1_native_guard.ps1')
+
+    @pytest.mark.parametrize("ps1", PS1_FILES, ids=lambda p: p.name)
+    def test_ps1_parses_with_zero_errors_under_native_decode(
+        ps1: Path,
+        native_parser_script: Path,
+    ):
+        """Parser::ParseFile 原生解码（与 -File 同路径）解析必须 0 错误。
+    
+        #157 引入（当时仅钉 localdots_autostart.ps1 单文件），#161 在
+        cloudflare_tunnel.ps1 / pilot_bootstrap.ps1 治理加 BOM 后扩展到
+        scripts/ 全部 .ps1——含无 BOM 的 cloudflare_quick_autostart.ps1
+        （实测原生解码 0 错）。
+    
+        既有守卫显式 UTF-8 读取 + ParseInput，catch 不住「5.1 原生解码下破坏
+        语法」：UTF-8 多字节序列被按 GBK 双字节解码时可能吞掉后续 ASCII 定界符
+        （如 { } | 等 0x40–0x7E 字节），整文件随之不可解析（cloudflare_tunnel.ps1
+        #161 实测 28 错即此类）。前提 = 含中文文件必须带 BOM（由
+        test_ps1_starts_with_utf8_bom 保证），两道守卫缺一不可。
+    
+        引擎刻意钉死 Windows PowerShell 5.1（_find_powershell_51）并断言宿主
+        版本：PATH 垫片可能把 powershell 换成 pwsh 7（本机 C:\\Tools\\powershell.bat
+        实测如此），而 pwsh 7 无 BOM 默认按 UTF-8 解码，测不出本守卫要防的问题。
+        """
+        powershell = _find_powershell_51()
+        proc = subprocess.run(
+            [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(native_parser_script), "-Path", str(ps1)],
+            capture_output=True, timeout=120, check=False,
+        )
+        stdout = _decode(proc.stdout)
+        stderr = _decode(proc.stderr)
+        assert proc.returncode == 0, (
+            f"原生解码解析脚本执行失败（{ps1.name}）："
+            f"exit={proc.returncode}\nstderr: {stderr}"
+        )
+        version = next(
+            (line[len("PSVERSION="):] for line in stdout.splitlines()
+             if line.startswith("PSVERSION=")),
+            "",
+        )
+        assert version.split(".")[0] == "5", (
+            f"原生解码守卫必须由 Windows PowerShell 5.x 执行（实际 {version or '未报告'}，"
+            f"引擎路径 {powershell}）：pwsh 7 无 BOM 默认按 UTF-8 解码，"
+            "测不出 5.1 的 ANSI 解码问题，守卫将静默失效（#157）"
+        )
+        count, errors = _parse_output(stdout)
+        assert count != -1, (
+            f"原生解码解析脚本未输出错误计数（{ps1.name}）：stdout={stdout!r}"
+        )
+>       assert count == 0, (
+            f"{ps1.name} 在 PS 原生解码下有 {count} 个解析错误（必须为 0；"
+            "常见根因 = BOM 被去掉后中文内容按 GBK 误解码破坏语法）：\n"
+            + "\n".join(errors)
+        )
+E       AssertionError: cloudflare_tunnel.ps1 在 PS 原生解码下有 28 个解析错误（必须为 0；常见根因 = BOM 被去掉后中文内容按 GBK 误解码破坏语法）：
+E         ERR|50|29|Missing closing '}' in statement block or type definition.
+E         ERR|49|22|Missing closing '}' in statement block or type definition.
+E         ERR|59|18|Unexpected token ')' in expression or statement.
+E         ERR|71|18|Unexpected token ')' in expression or statement.
+E         ERR|76|19|Missing expression after unary operator '!'.
+E         ERR|78|1|Unexpected token '}' in expression or statement.
+E         ERR|108|27|Array index expression is missing or not valid.
+E         ERR|114|30|Array index expression is missing or not valid.
+E         ERR|124|3|Unexpected token '}' in expression or statement.
+E         ERR|137|7|Unexpected token 'else' in expression or statement.
+E         ERR|141|18|Array index expression is missing or not valid.
+E         ERR|145|23|Array index expression is missing or not valid.
+E         ERR|153|7|Unexpected token 'off' in expression or statement.
+E         ERR|155|40|Missing property name after reference operator.
+E         ERR|159|3|Missing '(' after 'if' in if statement.
+E         ERR|160|55|Missing closing ')' in expression.
+E         ERR|148|8|Missing closing '}' in statement block or type definition.
+E         ERR|161|1|Unexpected token ')' in expression or statement.
+E         ERR|163|9|Unexpected token 'no-autoupdate' in expression or statement.
+E         ERR|169|17|Missing expression after unary operator '+'.
+E         ERR|169|19|Unexpected token '闅ч亾鑷惎鍏ュ彛宸叉敞鍐?' in expression or statement.
+E         ERR|177|19|Missing expression after unary operator '-'.
+E         ERR|180|3|Unexpected token '}' in expression or statement.
+E         ERR|181|1|Unexpected token '}' in expression or statement.
+E         ERR|196|8|The string is missing the terminator: ".
+E         ERR|183|20|Missing closing '}' in statement block or type definition.
+E         ERR|153|1|The splatting operator '@' cannot be used to reference variables in an expression. '@echo' can be used only as an argument to a command. To reference variables in an expression use '$echo'.
+E         ERR|163|1|The '--' operator works only on variables or on properties.
+E       assert 28 == 0
+
+tests\test_ps1_parse_guard.py:282: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_ps1_parse_guard.py::test_ps1_starts_with_utf8_bom[cloudflare_tunnel.ps1]
+FAILED tests/test_ps1_parse_guard.py::test_ps1_parses_with_zero_errors_under_native_decode[cloudflare_tunnel.ps1]
+2 failed, 10 passed in 7.33s

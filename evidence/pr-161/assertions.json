@@ -1,0 +1,44 @@
+{
+  "assertions": [
+    {
+      "description": "验收标准1——两文件均以 UTF-8 BOM 开头、内容语义零变化。实测：scripts/cloudflare_tunnel.ps1 9907→9910 字节、前 3 字节 EF BB BF；scripts/pilot_bootstrap.ps1 8547→8550 字节、前 3 字节 EF BB BF。逐字节验证双口径（sha256 对比）：① 工作区口径——去 BOM 后 sha256 与 3ab8ab1 基线文件完全一致：cloudflare_tunnel.ps1=07a2a8f86d0bd3a4cbde3c893002b071705a3ed2f0d461ebbd4657fe3e1d4be2、pilot_bootstrap.ps1=bf91a2b0c714f1a518c2bc56a1b09f63fb93c315f1a3b40ee2137e6a19c3bb23；② git 口径（本仓库 core.autocrlf=true，.gitattributes 仅对 .githooks/pre-commit 有 eol 规则、.ps1 无规则 → 入库 LF/工作区 CRLF）——暂存后 index blob 与「BOM+基线 blob」逐字节一致：cloudflare_tunnel.ps1 index blob sha256=b737ad2423af27320de3b2a4a88210f54b16aa932f70cdff26feb0fd2b75244f（9713=3+9710 字节）、pilot_bootstrap.ps1=c721ee008a493d42fa87d86aa32cc3823a9e87feead8d84583f91a0c752ab68b（8366=3+8363 字节）；git diff --cached 确认两文件均仅首行变化（前置 BOM），脚本逻辑零改动。",
+      "passed": true
+    },
+    {
+      "description": "验收标准2——文档命令真 5.1 实跑成功。命令：C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\cloudflare_tunnel.ps1 status（status 只读：读脚本 Show-Status 确认仅 Get-Process/Get-NetTCPConnection/Test-Path/ReadAllText，无副作用）。结果 exit=0、解析成功、中文输出正常、7 行状态（evidence/pr-161/realrun-status-5.1.txt 为 gb18030 解码版，realrun-status-5.1.raw.txt 为原始 OEM GBK 捕获）。修复前同一命令在 5.1 原生解码下 28 个 ParserError（Issue 原文；本单修复前探针复核：cloudflare_tunnel.ps1 ERRORS=28、pilot_bootstrap.ps1 ERRORS=8，引擎 PSVERSION=5.1.26100.7462）。",
+      "passed": true
+    },
+    {
+      "description": "验收标准5（后半）——pwsh 7 加 BOM 后不回归：D:\\PowerShell7\\7\\pwsh.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\cloudflare_tunnel.ps1 status → exit=0、输出与 5.1 一致（evidence/pr-161/realrun-status-pwsh7.txt / realrun-status-pwsh7.raw.txt）。BOM 为 pwsh 7 同样识别的 UTF-8 标记，加 BOM 不改变 pwsh 解码行为；pilot_bootstrap.ps1 文档用法（pwsh 运行）同样不受影响，且守卫测试保证两引擎下解析 0 错。",
+      "passed": true
+    },
+    {
+      "description": "验收标准3（坏例子/红）——新守卫拦得住：临时对 scripts/cloudflare_tunnel.ps1 去 BOM 并注入一行 $h = @{ a=国}（字节 24 68 20 3d 20 40 7b 20 61 3d e5 9b bd 7d 0d 0a；国=E5 9B BD，GBK 下 (BD,7D) 成双字节字符吞掉 }，#157 先例同款；预演单独注入文件实测 ParseInput=0 错 / ParseFile 原生=1 错）。pytest tests/test_ps1_parse_guard.py -q 实测「2 failed, 10 passed」exit=1：test_ps1_starts_with_utf8_bom[cloudflare_tunnel.ps1] FAILED（前 3 字节 3C 23 0D）、test_ps1_parses_with_zero_errors_under_native_decode[cloudflare_tunnel.ps1] FAILED（PS 原生解码下 28 个解析错误）；同时旧守卫 test_ps1_parses_with_zero_errors[cloudflare_tunnel.ps1]（显式 UTF-8+ParseInput）对同一坏文件 PASSED——实证旧守卫缺口与新守卫必要性。完整日志 evidence/pr-161/guard-red-proof.txt。",
+      "passed": true
+    },
+    {
+      "description": "验收标准3（好例子/绿）——新守卫不误伤：恢复 BOM+原内容后（恢复文件 sha256=5f5e2f901ca9a4884367cb6f19880becda541d6894d0cdfc4d89d08b38c006cf，与注入前好版本逐字节一致）pytest 重跑「12 passed」exit=0（evidence/pr-161/guard-green-proof.txt）。最终提交无残留：python 断言文件不含注入串 $h = @{ a=国} 且与好版本逐字节一致（均通过）。",
+      "passed": true
+    },
+    {
+      "description": "守卫扩展（Issue 可选加固，属本单范围）：tests/test_ps1_parse_guard.py——① 原生解码守卫（Parser::ParseFile，_find_powershell_51 钉死真 5.1 + 断言 PSVERSION 主版本为 5，防 PATH 垫片偷换引擎）从 #157 单文件 localdots_autostart.ps1 参数化扩展到 scripts/ 全部 .ps1（4 个，含无 BOM 的 cloudflare_quick_autostart.ps1——实测 5.1 原生解码 0 错，通过）；② BOM 断言参数化覆盖三个已治理文件（BOM_REQUIRED_PS1=localdots_autostart/cloudflare_tunnel/pilot_bootstrap；cloudflare_quick_autostart.ps1 无 BOM 且属 #161 治理范围之外，不入清单、由原生解码守卫覆盖）；③ #157 的两道单文件守卫等价合并进参数化守卫——localdots_autostart.ps1 仍被 BOM 断言与原生解码守卫双重覆盖，防护意图无损；④ ParseInput 守卫（显式 UTF-8 读取）保留不删：它查纯语法（不依赖宿主解码），与原生解码守卫（查 -File 同路径解码）互补——红证明实测同一坏文件 ParseInput 0 错 vs 原生解码 28 错，二者不可互相替代。测试数 7→12，全绿。",
+      "passed": true
+    },
+    {
+      "description": "python scripts/check.py --fast 现场生成 evidence/pr-161/check-output.txt：exit=0、末尾含 [check] PASSED——ruff check、架构门禁（import-linter：Analyzed 102 files, 489 dependencies；契约 1 kept, 0 broken）、复杂度门禁全部通过。",
+      "passed": true
+    },
+    {
+      "description": "python scripts/check.py --full（ruff + 架构门禁 + 全量 pytest，650.01s）：ruff「All checks passed」、架构门禁 exit 0；pytest 1247 passed / 2 failed / 2 skipped。两个失败均定性为既有问题、与本改动无因果：① tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored——worktree 缺 cloudflared.exe（gitignore 本机二进制），stash 法干净基线同样失败（定性细节见噪音断言）；② tests/test_lifespan_guard.py::test_agent_sync_hang_bounded_not_blocking——既有计时边界 flaky：断言 provider 挂起时 app 进入 lifespan <3.0s（_MAX_ENTRY_S），本次全量实测 3.015s、仅超 0.015s（0.5%），且超时跳过行为本身正常（日志「lifespan agent sync 超限时…跳过本轮 sync」，0.5s 限时生效、health 200）。单跑复证：带本改动 3 次 = 1 failed（冷启动全程 13.58s）/ 2 passed（4.05s/4.70s）；git stash 本改动后干净基线 3ab8ab1 3 次 = 2 failed / 1 passed——基线失败率持平更高，证伪因果（本改动仅两 .ps1 前置 BOM + 测试守卫扩展，与 Python app 启动时序无任何因果路径；两测试均未删除/跳过/修改，②建议另立 flaky 治理单，超出 #161 范围）。2 skipped 为既有平台/条件跳过（本改动守卫 12 例本机全部实际运行、无新增 skip，故 skipped 必在未触碰文件中）。完整日志 evidence/pr-161/full-output.txt（末行 full_exit=1；两既有失败使 check.py --full 输出 [check] FAILED: pytest-full，--fast 口径不受影响、全绿）。",
+      "passed": true
+    },
+    {
+      "description": "环境噪音定性——--full 两失败之一为 tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored：该测试断言仓库根存在 cloudflared.exe（本机提供的 gitignore 二进制，.gitignore 第 15 行 /cloudflared.exe，从未入库，fresh worktree 不可能携带；主仓库有、本 worktree 无）。定性方法（pr-157 先例）：git stash 本单全部改动 → 干净基线 3ab8ab1（工作区仅余未跟踪 evidence/）重跑同一例 → 同样失败（tests\\test_tunnel_config.py:95 AssertionError「cloudflared.exe 应在仓库根」）→ git stash pop 恢复后复核两 .ps1 字节完整（BOM+尾 sha256 与基线一致）与测试文件改动仍在。本改动与该失败无关（diff 未触碰 .gitignore / test_tunnel_config.py / cloudflared）；未删除/跳过/修改该测试；CI（ubuntu）按 os.name != nt 跳过该例，不受影响。",
+      "passed": true
+    },
+    {
+      "description": "证据门禁本地自验：提交前以 python scripts/check_pr.py evidence/pr-161 --changed-from origin/master 干跑（HEAD=3ab8ab1）验证证据形态：输出 Evidence gate passed: developer（assertions.json），10 assertions，revision 3ab8ab1fe9e39138a5085d830bbf0935b38c8faf，proof: check-output.txt；提交后以同一命令复跑并绑定本 PR HEAD（developer 形态 assertions.json 无 revision 字段，门禁盖印被校验提交的 revision，证据不会过期）。正式运行输出见交付报告。",
+      "passed": true
+    }
+  ]
+}
