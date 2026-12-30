@@ -112,10 +112,15 @@ cloudflared 约 1 秒内退出。总单 #128 的排查结论：这是 Cloudflare
    └─ 只保留本机 127.0.0.1:8000 浏览器访问；两段各自原因留痕；脚本非零退出
 ```
 
-已知边界（不承诺为兜底能力）：bat 入口（启动文件夹链路）第 13 行有既有预检
+已知边界（#144 已修复，2026-12-30）：bat 入口（启动文件夹链路）原有第 13 行预检
 `if not exist cloudflared.exe exit /b 1`——cloudflared.exe 缺失时经 bat 链路在 bat 层
-退出，不会进入 ps1 的兜底；ps1 层「cloudflared.exe 缺失 → 兜底」出口仅在直接运行
-ps1 时可达。该限制是否修正待维护者决策（#128 讨论）。
+退出，到不了 ps1 的兜底，「cloudflared.exe 缺失 → 兜底」出口仅直跑 ps1 可达
+（#128 讨论遗留）。#144 删除该预检：bat 链路直跑 ps1 均进入 ps1，cloudflared.exe
+缺失时打印 `[X] cloudflared.exe not found at <路径>`、原因留痕 `cf_autostart.log`
+并转 ② Tailscale 兜底（兜底失败仍按 ③ 放弃隧道、非零退出）；
+`tests/test_tunnel_autostart_guard.py` 已加回归断言（bat 不得预检 cloudflared.exe
+后直接退出）。注意：启动文件夹里的 bat 是注册时复制的副本，旧副本需重新复制
+才生效。
 
 ### 5.3 安全不变量（兜底段未破坏，测试守卫）
 

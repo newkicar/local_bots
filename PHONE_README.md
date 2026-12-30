@@ -26,13 +26,20 @@
 
 1. **服务在跑**：电脑浏览器打开 `http://127.0.0.1:8000` 能正常登录，
    或执行 `powershell -File scripts\cloudflare_tunnel.ps1 status` 看到 8000 回环 LISTEN。
-2. **cloudflared 就位**：仓库根目录有 `cloudflared.exe`（二进制不入库，本机自备；
-   缺了脚本会直接报红并提示）。
+2. **cloudflared 就位**：仓库根目录有 `cloudflared.exe`（二进制不入库，本机自备）。
+   缺失时不再被入口脚本拦截：启动文件夹 bat 链路与直跑 ps1 都会进入自启脚本，
+   打印 `[X] cloudflared.exe not found at <路径>`（经 bat 链路时连同后续兜底日志
+   一起落入仓库根 `cf_autostart.log`），随即自动转 Tailscale 兜底（§2 第 5 条②：
+   `tailscale serve --bg 8000` 发布到 tailnet，成功写 `tailscale_url.txt` 并推 ntfy）；
+   兜底也失败则放弃隧道、只保留本机 `http://127.0.0.1:8000`，脚本非零退出，
+   原因留痕 `cf_autostart.log`（§2 第 5 条③）。
 
    注册过隧道自启的机器（§2 第 5 条）：服务和隧道都是登录时自动起的
    （启动文件夹里 `localdots_autostart.bat` + `localdots_tunnel_autostart.bat`）——先看仓库根
    `cf_quick_url.txt` 是否当天生成、`cf_autostart.log` 末尾是否 OK，缺了才手动补跑
    `localdots_tunnel_autostart.bat`，不必每次从头做这三条预检。
+   注意：启动文件夹里的 bat 是注册时复制的副本，仓库脚本更新后需重新复制一份
+   才生效（旧副本可能仍带已删除的 cloudflared.exe 预检）。
 
 3. **清掉死代理残留**：本终端若被注入过失效代理（如 AI 代理 exec 会话留下的
    `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY=http://127.0.0.1:9`），cloudflared 直连会挂死。
