@@ -77,3 +77,59 @@
 - 验收总跑：`.scratch/local-dots-v1/acceptance-record.md`（六条验收，端口 18900 仅回环）。
 - 方案文档第八节实施顺序第⑤步原话："Cloudflare（最后做）"——
   本实施在 01–08 全部完成之后进行，符合顺序。
+
+## 5. quick tunnel 失败的脚本级兜底（2026-12-30 增补，总单 #128）
+
+> 定位：本文件仍是 Cloudflare 架构文档。本节只记录 quick tunnel 自启脚本新增的
+> 脚本级兜底出口——**Tailscale 兜底不改变 §1–§4 的任何 CF 段设计**（拓扑、ingress、
+> 守卫全部照旧）；CF 段拿到 URL 的成功路径也不触碰 Tailscale。
+
+### 5.1 背景
+
+2026-12 起 Cloudflare 对匿名 quick tunnel 做服务端限流（HTTP 429，按出口 IP、无账户），
+cloudflared 约 1 秒内退出。总单 #128 的排查结论：这是 Cloudflare 侧限流，不是本仓库脚本
+或本地网络故障；但旧脚本的「误判 + 空等 + 无留痕」放大了故障。为消除单点依赖，
+`scripts/cloudflare_quick_autostart.ps1` 改造为三段式。
+
+### 5.2 三段式结构（自启脚本实际行为）
+
+```text
+① Cloudflare quick tunnel（现有逻辑：QUIC 30s → HTTP/2 30s）
+   ├─ 拿到 URL → 写 cf_quick_url.txt + ntfy 推送 → 结束（不碰 Tailscale）
+   ├─ 自家 cloudflared 已退出且无 URL（如 429 秒退）→ 快速失败
+   │    （跳过 HTTP/2 重试与 600s watcher；cloudflared stderr 尾部写入 cf_autostart.log）→ 走 ②
+   └─ 进程存活但无 URL → 保留 600s watcher；超时仍无 → 走 ②
+② Tailscale 兜底（仅当 ① 的失败出口触发）
+   ├─ 定位 tailscale 二进制（安装路径优先，其次 PATH）；未安装 → 日志写明 → 走 ③
+   ├─ 有界等待 BackendState=Running（12 x 5s = 60s）；Stopped / NeedsLogin 属终态，
+   │    日志写明状态与处置建议 → 走 ③
+   ├─ tailscale serve --bg 8000（幂等；tailnet-only，严禁 funnel）；
+   │    失败 → 日志附 tailscale stderr 尾部 → 走 ③
+   ├─ 取 URL：serve status --json 的 https 条目；不可得时 https:// + Self.DNSName（去末尾点）
+   └─ 成功 → https://<机器名>.<tailnet>.ts.net → 写 tailscale_url.txt + ntfy 推送
+        （消息体标注 "Local Dots via Tailscale"，主题不变）→ 结束
+③ 放弃隧道（与旧版失败行为一致）
+   └─ 只保留本机 127.0.0.1:8000 浏览器访问；两段各自原因留痕；脚本非零退出
+```
+
+已知边界（不承诺为兜底能力）：bat 入口（启动文件夹链路）第 13 行有既有预检
+`if not exist cloudflared.exe exit /b 1`——cloudflared.exe 缺失时经 bat 链路在 bat 层
+退出，不会进入 ps1 的兜底；ps1 层「cloudflared.exe 缺失 → 兜底」出口仅在直接运行
+ps1 时可达。该限制是否修正待维护者决策（#128 讨论）。
+
+### 5.3 安全不变量（兜底段未破坏，测试守卫）
+
+- 服务仍只绑 `127.0.0.1:8000`，**本机不新增任何入站端口**；
+- Tailscale 只用 `serve`（tailnet 内可见：WireGuard 加密 + 账号鉴权），
+  **严禁 `funnel`**（公网暴露）——`tests/test_tunnel_autostart_guard.py` 源码守卫；
+- 后端 `LD_API_TOKEN` 校验双保险不变；ntfy 主题不变（`local_dots-thomas8717`）；
+- `tailscale_url.txt` / `cf_quick_url.txt` 等 URL/日志文件继续 ASCII 路径并入 .gitignore。
+
+### 5.4 实施链与守卫
+
+- 总单 #128（设计与维护者决策记录）→ C1 #129（CF 段快速失败与失败留痕）→
+  C2 #131（Tailscale 兜底段）→ C3 #130（文档同步：`PHONE_README.md` / `README.md` / 本文件）。
+- 守卫测试：`tests/test_tunnel_autostart_guard.py`（脚本源码文本不变量：定点停、
+  网络就绪门、快速失败、stderr 留痕、兜底接线、serve-only/无 funnel 等）。
+- 面向用户的操作文档按 C3 同步：`PHONE_README.md`（三段式流程 + 故障排查表）、
+  `README.md` §3 / §7（兜底链一句话 + 指向 PHONE_README）。

@@ -60,15 +60,38 @@
 
 5. **长期挂着（推荐：开机自启）**：把仓库的 `scripts\cloudflare_quick_autostart.bat` 复制进
    启动文件夹（`Win+R` → `shell:startup`），改名 `localdots_tunnel_autostart.bat`。
-   之后每次登录自动完成：杀掉卡死的旧 cloudflared → 清旧日志 → 隐藏方式全新启动 →
-   30s 内拿不到 URL 自动降级 `--protocol http2`（TCP/443）重试一次 → URL 写入仓库根
-   `cf_quick_url.txt`（当天生成的才是有效地址，旧的随重启作废）。
-   地址会经 ntfy 自动推送到手机：手机装 ntfy 并订阅 `https://ntfy.sh/local_dots-thomas8717`，开机收到通知点开即当天地址；没收到通知 / ntfy 不可用时，兜底读电脑上的 `cf_quick_url.txt`；过程日志 `cf_autostart.log`
-   （失败时末尾附 cloudflared 最后 12 行）。bat 里写死了仓库绝对路径，仓库搬家要先改 bat 再重新复制。
+   之后每次登录自动跑**三段式**隧道自启：
+
+   - **① Cloudflare quick tunnel**：定点杀掉卡死的旧 cloudflared（不误杀其他项目的隧道）→
+     清旧日志 → 隐藏方式全新启动 → 30s 内拿不到 URL 自动降级 `--protocol http2`
+     （TCP/443）重试一次 → 成功则 URL 写入仓库根 `cf_quick_url.txt`
+     （当天生成的才是有效地址，旧的随重启作废），经 ntfy 推送到手机后结束。
+     这一段成功就结束，不碰 Tailscale。
+   - **② Tailscale 兜底（① 失败时自动）**：Cloudflare 限流（HTTP 429）或其他原因拿不到 URL 时
+     ——含 cloudflared 被 429 秒退的场景（脚本快速失败，不会空等 10 分钟）——
+     自动执行 `tailscale serve --bg 8000`，把本机服务发布到你的 tailnet
+     （仅 tailnet 内可见：WireGuard 加密 + 账号鉴权，不公网暴露；只允许 serve，严禁 funnel），
+     **固定**地址 `https://<机器名>.<tailnet>.ts.net` 写入仓库根 `tailscale_url.txt`
+     （与 quick URL 不同，它不随每天重启变化，可存手机书签），经 ntfy 推送到手机后结束。
+     Tailscale 未安装 / 未登录 / serve 失败时，日志写明原因后转 ③。
+   - **③ 放弃隧道（两段都失败）**：只保留本机 `http://127.0.0.1:8000` 浏览器访问；
+     脚本非零退出，两段各自的失败原因都记录在 `cf_autostart.log`。
+
+   地址会经 ntfy 自动推送到手机：手机装 ntfy 并订阅 `https://ntfy.sh/local_dots-thomas8717`，
+   开机收到通知点开即用。**推送内容可能来自 Cloudflare（quick URL，每天变），也可能来自
+   Tailscale（固定 ts.net 地址，消息体会写明 "Local Dots via Tailscale"），收到哪个用哪个。**
+   没收到通知 / ntfy 不可用时，兜底读电脑上的文件：`cf_quick_url.txt`（① 成功）或
+   `tailscale_url.txt`（② 成功）；过程日志 `cf_autostart.log`（失败时末尾附 cloudflared
+   stderr 尾部与日志尾部，两段失败原因均留痕）。bat 里写死了仓库绝对路径，仓库搬家要先改 bat 再重新复制。
 
    开机没网（Wi-Fi 没连上、飞行模式等）也没事：隧道进程在后台自动重试，
    脚本会多盯 10 分钟，cloudflared 一重连就补写 `cf_quick_url.txt`（并补 ntfy 推送）；
-   10 分钟仍没 URL 才需要网络恢复后手动补跑一次启动文件夹里的 bat。
+   10 分钟仍没 URL（或 cloudflared 已退出）就自动转 ② Tailscale 兜底；
+   两段都失败才需要网络恢复后手动补跑一次启动文件夹里的 bat。
+
+   ⚠️ **手机侧依赖差异**：走 ① Cloudflare 路径时，手机任何浏览器打开 URL 即可；
+   走 ② Tailscale 兜底路径时，手机必须装 Tailscale App、登录同一 tailnet 并保持开启，
+   否则 ts.net 地址打不开。
 
    想临时手动挂后台（不开自启）时，分离进程启动：
 
@@ -206,10 +229,13 @@ powershell -File scripts\cloudflare_tunnel.ps1 status
 | 隧道通但 401 / Token 失效 | 手机填的 token 和 `.env` 的 `LD_API_TOKEN` 不一致，重新复制 |
 | quick URL 突然失效 | 正常：quick 每次执行生成新 URL，Ctrl+C 后旧的作废 |
 | 手机连不上旧 quick URL | quick URL 每次启动即换、旧的立即作废——读 `cf_quick_url.txt` 拿当天新地址（§2 第 5 条） |
-| 自启没起来 / `cf_quick_url.txt` 是旧的 | 手动补跑一次启动文件夹里的 `localdots_tunnel_autostart.bat`（`cmd /ch 执行）；看仓库根 `cf_autostart.log`（失败时末尾附 cloudflared 最后 12 行日志） |
+| 自启没起来 / `cf_quick_url.txt` 是旧的 | 手动补跑一次启动文件夹里的 `localdots_tunnel_autostart.bat`（`cmd /ch 执行）；看仓库根 `cf_autostart.log`（失败时末尾附 cloudflared stderr 尾部与日志尾部，兜底段失败原因亦留痕） |
 | 30s 拿不到 URL（QUIC 被拦） | 脚本会自动降级 `--protocol http2`（TCP/443）再试 30s；两轮都失败多为 UDP+TCP443 双拦或 DNS 问题，换干净网络（手机热点）再试 |
-| 开机没网（Wi-Fi 没连上 / 飞行模式） | 隧道进程自动重试，脚本多盯 10 分钟，cloudflared 重连后自动补写 `cf_quick_url.txt`（并补 ntfy 推送）；仍没有才在网络恢复后手动补跑 bat |
-| 开机没收到 ntfy 通知 | 手机 ntfy 是否订阅了 `https://ntfy.sh/local_dots-thomas8717`（主题名需完全一致）且允许通知；电脑端看 `cf_autostart.log` 末尾的 `[OK] pushed URL to phone` / `[..] ntfy push failed`；兜底直接读 `cf_quick_url.txt` |
+| 开机没网（Wi-Fi 没连上 / 飞行模式） | 隧道进程自动重试，脚本多盯 10 分钟，cloudflared 重连后自动补写 `cf_quick_url.txt`（并补 ntfy 推送）；10 分钟仍没 URL 自动转 Tailscale 兜底（§2 第 5 条②）；两段都失败才在网络恢复后手动补跑 bat |
+| 开机没收到 ntfy 通知 | 手机 ntfy 是否订阅了 `https://ntfy.sh/local_dots-thomas8717`（主题名需完全一致）且允许通知；电脑端看 `cf_autostart.log` 末尾的 `[OK] pushed URL to phone` / `[..] ntfy push failed`；兜底直接读 `cf_quick_url.txt`（或兜底成功时的 `tailscale_url.txt`） |
+| 收到「Local Dots via Tailscale: https://xxx.ts.net」推送 | 不是故障：Cloudflare 段被限流/失败（如 HTTP 429），脚本自动兜底了 Tailscale serve（§2 第 5 条②）。手机须开 Tailscale App 才能打开该地址；此地址固定，可存书签 |
+| 开机什么都没收到（quick 与 Tailscale 地址都没有） | 看电脑 `cf_autostart.log` 尾部：两段失败原因均留痕——Cloudflare 段附 cloudflared stderr 尾部（含 429 等真实原因），Tailscale 段附自身失败原因与 stderr 尾部；日志完全没内容则检查启动文件夹里的 bat 是否就位 |
+| Tailscale 地址打得开但 502 / 无法连接 | 本机服务没起（`127.0.0.1:8000` 未运行，先按 `README.md` 第 3 节拉起服务），或电脑 Tailscale 未登录 / 未运行（`tailscale status` 查看 BackendState） |
 | 手机一直转圈 / 被拒 | 命名隧道：Access 策略是否放行你的邮箱、MFA 是否完成 |
 | `Waiting for login...` 久等、`\.cloudflared` 空 | 故障③：CLI 直连下载证书被 TLS 掐 → 错峰重试或 API Token 备选（§3.1） |
 | quick URL 首访 1033 / 转圈 | 预热期正常，等 1 分钟再试（§2 第 4 条） |

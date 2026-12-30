@@ -113,7 +113,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/health -Headers @{ Authorization = "
 
 想把隧道也设为登录时自动启动，见第 7 节。把仓库的 `scripts\cloudflare_quick_autostart.bat` 复制进启动文件夹。启动文件夹用 `Win+R` 打开，输入 `shell:startup`。把文件改名为 `localdots_tunnel_autostart.bat`。
 
-每次登录会自动启动 quick 隧道，免账号免凭据。地址写入仓库根目录的 `cf_quick_url.txt`，并经 ntfy 推送到手机（主题 `local_dots-thomas8717`，见第 7 节）。启动过程记录在 `cf_autostart.log`。QUIC 被网络拦截时，脚本自动降级 HTTP/2（TCP/443）并重试 1 次。
+每次登录会自动启动 quick 隧道，免账号免凭据。地址写入仓库根目录的 `cf_quick_url.txt`，并经 ntfy 推送到手机（主题 `local_dots-thomas8717`，见第 7 节）。启动过程记录在 `cf_autostart.log`。QUIC 被网络拦截时，脚本自动降级 HTTP/2（TCP/443）并重试 1 次。Cloudflare 失败（如 429 限流）时，脚本自动兜底 Tailscale serve 并推送固定的 ts.net 地址（见第 7 节）。
 
 注意：bat 文件写死了仓库绝对路径。仓库搬家时，先修改 bat，再重新复制。
 
@@ -161,6 +161,8 @@ queued → running → reported（成功）/ failed（失败）/ cancelled（你
 
 服务只监听 `127.0.0.1:8000`，公网无法直接访问。想用手机操作，就走 Cloudflare 隧道：手机 → Cloudflare 网络 → 本机的 `127.0.0.1:8000`。本机不开放任何新端口。
 
+随登录自启的隧道是三段式链路：先走 Cloudflare quick tunnel；Cloudflare 失败（如 429 限流）时，脚本自动兜底 `tailscale serve`，把本机服务发布到你的 tailnet（WireGuard 加密 + 账号鉴权，不公网暴露；只允许 serve，严禁 funnel），并推送固定的 ts.net 地址；两段都失败才只保留本机访问。细节与故障排查见 `PHONE_README.md`。
+
 ### 7.1 quick 隧道（临时验证）
 
 ```powershell
@@ -175,10 +177,10 @@ powershell -File scripts\cloudflare_tunnel.ps1 quick
 
 按第 3 节注册过 `localdots_tunnel_autostart.bat` 后，登录后隧道自动启动，不用再手动敲命令：
 
-- 手机用的地址直接读仓库根目录的 `cf_quick_url.txt`。`cf_autostart.log` 记录当天启动过程。
+- 手机用的地址直接读仓库根目录的 `cf_quick_url.txt`（Tailscale 兜底成功时读 `tailscale_url.txt`，地址固定）。`cf_autostart.log` 记录当天启动过程。
 - 地址同时经 ntfy 推送到手机：手机安装 ntfy 并订阅 `https://ntfy.sh/local_dots-thomas8717`。电脑开机后收到通知，点开即当天地址。ntfy 不可用时改读文件。
 - quick 的 URL 每次启动都会更换，旧地址立即作废。不要存为手机书签，每次使用前读一次 `cf_quick_url.txt`。
-- 开机时没有网络（例如 Wi-Fi 未连接），脚本会持续等待 10 分钟。cloudflared 自动重连后补写文件并补推地址。仍没有网络时，在网络恢复后手动再运行一次 bat。
+- 开机时没有网络（例如 Wi-Fi 未连接），脚本会持续等待 10 分钟。cloudflared 自动重连后补写文件并补推地址。10 分钟后仍没有地址，脚本自动转 Tailscale 兜底（见本节开头）；两段都失败时，在网络恢复后手动再运行一次 bat。
 
 ### 7.3 命名隧道 + Access 身份核验（正式使用）
 
