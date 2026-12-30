@@ -1,4 +1,4 @@
-"""quick-tunnel 自启守卫：定点停 cloudflared + 拉隧道前等网络就绪。
+"""quick-tunnel 自启守卫：定点停 cloudflared + 拉隧道前等网络就绪 + 快速失败与失败留痕。
 
 背景（MES 扫描拼图隧道冲突，.scratch/mes-tunnel-conflict-report.md）：
 自启脚本原先杀掉本机全部 cloudflared 进程，误杀了兄弟项目（MES 扫描拼图）
@@ -9,7 +9,15 @@
 - 定点停机制：Win32_Process 逐进程读命令行，仅停 cf_quick.log 标记的自家
   实例；命令行读不到的进程一律不停（fail-safe）；
 - 网络就绪门：Test-NetworkReady 有定义、在主流程首次 Start-Cloudflared
-  之前被调用、等待预算 12 x 5s = 60s；
+  之前被调用、等待预算 12 x 5s = 60s；探测为多目标按序（1.1.1.1:443 免 DNS
+  + ntfy.sh:443 本脚本真实依赖），任一 TCP 连通即就绪（#129：消 1.1.1.1
+  被封导致的"network down"误报）；
+- 快速失败与失败留痕（#129）：存活检测 helper Test-OwnCloudflaredAlive
+  （与定点停同源枚举、命令行不可读按存活 fail-safe）存在，且被 QUIC 后
+  决策点与 600s watcher 调用——自家 cloudflared 已死且无 URL 时跳过
+  HTTP/2 重试与空等（429 场景）；stderr 重定向到 cf_quick_err.log，
+  每次 fresh start 前 wipe，失败出口打印其尾部（429 等原因落入
+  cf_autostart.log）；失败出口保持 exit 1（Tailscale 兜底为后继单）；
 - bat 头部注释同步（保持 ASCII-only，写明定点停标记与 60s 等待）。
 """
 from __future__ import annotations
@@ -26,6 +34,14 @@ TARGETED_MARKER = '-like "*cf_quick.log*"'
 
 def _ps1_src() -> str:
     return PS1.read_text(encoding="utf-8")
+
+
+def _function_body(src: str, name: str) -> str:
+    """粗粒度截取函数体：从 function 定义起到下一个顶层 function 定义为止。"""
+    start = src.find(f"function {name}")
+    assert start != -1, f"缺少函数 {name}"
+    nxt = src.find("\nfunction ", start + 1)
+    return src[start:nxt if nxt != -1 else len(src)]
 
 
 def test_ps1_has_no_wholesale_cloudflared_stop():
@@ -53,13 +69,82 @@ def test_network_ready_gate_bounded_and_before_tunnel_start():
     """网络就绪门：有定义、先于首次 Start-Cloudflared、预算 60s。"""
     src = _ps1_src()
     assert "function Test-NetworkReady" in src, "缺少网络就绪探测函数"
-    assert "TcpClient" in src, "探测应为直接出站 TCP 连接（不依赖 DNS）"
+    assert "TcpClient" in src, (
+        "探测应为直接出站 TCP 连接风格"
+        "（多目标：1.1.1.1 免 DNS + ntfy.sh 域名目标，任一连通即就绪）"
+    )
     assert "$i -lt 12" in src, "等待预算应为 12 x 5s = 60s"
     first_call = src.find("Test-NetworkReady", src.find("function Test-NetworkReady") + 1)
     assert first_call != -1, "主流程必须调用 Test-NetworkReady"
     start = src.find("Start-Cloudflared @()")
     assert start != -1, "主流程必须启动隧道"
     assert first_call < start, "网络等待必须先于首次 Start-Cloudflared 调用"
+
+
+def test_network_probe_covers_ntfy_dependency():
+    """探测不再单吊 1.1.1.1：含 ntfy.sh:443（#129 实测本网络 1.1.1.1 被封）。"""
+    src = _ps1_src()
+    assert "1.1.1.1" in src, "保留 1.1.1.1:443 目标（多数网络可用、免 DNS）"
+    assert "ntfy.sh" in src, (
+        "探测必须含 ntfy.sh:443 目标（本脚本真实依赖 ntfy 推送；"
+        "2026-12-30 实测 1.1.1.1:443 被封时仅此目标可达）"
+    )
+
+
+def test_liveness_helper_defined_and_wired():
+    """存活检测 helper：与定点停同源枚举，且被 QUIC 后决策点与 watcher 调用。"""
+    src = _ps1_src()
+    body = _function_body(src, "Test-OwnCloudflaredAlive")
+    assert "Win32_Process" in body, "存活检测必须复用定点停同源枚举（Win32_Process）"
+    assert TARGETED_MARKER in body, "存活检测必须用与定点停同源的 cf_quick.log 标记"
+    assert "return $true" in body, (
+        "fail-safe：命令行读不到按存活处理（宁可不快速失败，不误判自家已死）"
+    )
+
+    # 调用点 1：QUIC 30s 后决策点（首次 Get-TunnelUrl 30 之后、HTTP/2 重试之前）
+    quic_start = src.find("Start-Cloudflared @()")
+    first_poll = src.find("Get-TunnelUrl 30", quic_start)
+    call1 = src.find("Test-OwnCloudflaredAlive", first_poll)
+    http2_start = src.find('Start-Cloudflared @("--protocol", "http2")')
+    assert -1 not in (quic_start, first_poll, call1, http2_start), (
+        "QUIC 后决策点必须调用存活检测（自家已死 → 跳过 HTTP/2 重试直接失败出口）"
+    )
+    assert quic_start < first_poll < call1 < http2_start, (
+        "存活检测调用必须位于 QUIC URL 轮询与 HTTP/2 重试之间"
+    )
+
+    # 调用点 2：600s watcher 循环内（每轮先查存活，进程已死提前 break）
+    watcher = src.find("for ($i = 0; $i -lt 100; $i++)")
+    call2 = src.find("Test-OwnCloudflaredAlive", watcher)
+    assert watcher != -1 and call2 != -1, (
+        "600s watcher 必须每轮查存活（进程已死不再空等 ~11 分钟）"
+    )
+
+
+def test_fast_fail_message_and_failure_exit():
+    """快速失败语义：日志写明 cloudflared exited without URL；失败出口保持 exit 1。"""
+    src = _ps1_src()
+    assert "cloudflared exited without URL" in src, (
+        "快速失败日志必须写明 cloudflared exited without URL"
+    )
+    assert "exit 1" in src, "失败出口必须保持 exit 1（Tailscale 兜底段为后继单 #131）"
+
+
+def test_stderr_capture_for_failure_trail():
+    """失败留痕：stderr 重定向 cf_quick_err.log、fresh start 前 wipe、失败出口打尾部。"""
+    src = _ps1_src()
+    assert "cf_quick_err.log" in src, "缺少 stderr 捕获文件 cf_quick_err.log"
+    assert "-RedirectStandardError" in src, (
+        "Start-Cloudflared 必须重定向 stderr 到 cf_quick_err.log"
+        "（429 等 quick tunnel 错误只打 stderr，--logfile 不捕获）"
+    )
+    assert src.count("Remove-Item $ErrLog") >= 2, (
+        "cf_quick_err.log 必须像 cf_quick.log 一样每次 fresh start 前 wipe"
+        "（QUIC 首启与 HTTP/2 重启两处）"
+    )
+    assert "Get-Content $ErrLog -Tail" in src, (
+        "失败出口必须打印 cf_quick_err.log 尾部（经 bat 重定向落入 cf_autostart.log）"
+    )
 
 
 def test_existing_flow_survives():
