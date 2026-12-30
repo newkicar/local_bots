@@ -9,7 +9,14 @@
 #
 # Outputs (repo root):
 #   cf_quick.log      cloudflared log (fresh each run)
+#   cf_quick_err.log  cloudflared stderr (fresh each run; quick-tunnel errors
+#                     like "status 429" land ONLY here, never in cf_quick.log)
 #   cf_quick_url.txt  the fresh URL, written when the tunnel is up
+#
+# Fast-fail (#129): if our own cloudflared exits without giving a URL (e.g.
+# Cloudflare's HTTP 429 quick-tunnel rate limit), the script skips the HTTP/2
+# retry and the 600s watcher instead of waiting on a dead process, and dumps
+# the stderr tail at the failure exit so the cause lands in cf_autostart.log.
 #
 # The URL is also pushed to the phone via ntfy (topic local_dots-thomas8717);
 # the push is best-effort - on failure the URL file remains the fallback.
@@ -22,6 +29,7 @@ $ErrorActionPreference = "Continue"
 $Repo    = "D:\Python Project\local_dots"
 $Cf      = Join-Path $Repo "cloudflared.exe"
 $Log     = Join-Path $Repo "cf_quick.log"
+$ErrLog  = Join-Path $Repo "cf_quick_err.log"
 $UrlFile = Join-Path $Repo "cf_quick_url.txt"
 $NtfyTopic = "local_dots-thomas8717"
 
@@ -51,11 +59,40 @@ function Stop-Cloudflared {
     }
 }
 
+# Liveness check for OUR OWN quick-tunnel cloudflared - same enumeration as the
+# targeted stop above (Win32_Process + cf_quick.log command-line marker), so
+# foreign tunnels are never counted. Used to fast-fail (#129): when cloudflared
+# already exited without giving a URL (e.g. the HTTP 429 quick-tunnel rate
+# limit kills it within ~1s), the HTTP/2 retry and the 600s watcher would only
+# wait on a dead process. Fail-safe (same philosophy as the targeted stop -
+# rather miss than misjudge): a cloudflared whose command line cannot be read
+# counts as ALIVE, so we never fast-fail on an instance we cannot identify.
+function Test-OwnCloudflaredAlive {
+    $procs = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue
+    if (-not $procs) { return $false }
+    foreach ($p in $procs) {
+        $cmd = [string]$p.CommandLine
+        if ($null -eq $cmd -or $cmd -eq "") {
+            Write-Host "[..] cloudflared PID $p.ProcessId command line unreadable - assumed ALIVE (fail-safe)"
+            return $true
+        }
+        if ($cmd -like "*cf_quick.log*") {
+            return $true
+        }
+    }
+    return $false
+}
+
 # All argument values below are space-free on purpose (relative log name,
 # loopback URL): Start-Process ArgumentList does not auto-quote spaces.
 function Start-Cloudflared([string[]]$ExtraArgs) {
     $argList = @("tunnel", "--url", "http://127.0.0.1:8000", "--no-autoupdate", "--logfile", "cf_quick.log") + $ExtraArgs
-    Start-Process -FilePath $Cf -ArgumentList $argList -WorkingDirectory $Repo -WindowStyle Hidden
+    # cloudflared writes quick-tunnel errors (e.g. "provisioning failed with
+    # status 429") to stderr ONLY - --logfile does not capture them. Redirect
+    # stderr to cf_quick_err.log so the failure exits can dump a tail and the
+    # real cause lands in cf_autostart.log via the bat redirection.
+    Start-Process -FilePath $Cf -ArgumentList $argList -WorkingDirectory $Repo -WindowStyle Hidden `
+        -RedirectStandardError $ErrLog
 }
 
 function Get-TunnelUrl([int]$Seconds) {
@@ -88,22 +125,28 @@ function Send-NtfyPush([string]$PushUrl) {
     }
 }
 
-# 1.5) Network-readiness probe: at boot Wi-Fi may not be up yet. One
-# outbound TCP connect to 1.1.1.1:443 (no DNS involved), 8s budget.
+# 1.5) Network-readiness probe: at boot Wi-Fi may not be up yet. Try the
+# outbound TCP targets in order; ANY successful connect means "ready" (~4s
+# budget per target). 1.1.1.1:443 works on most networks without DNS; ntfy.sh
+# is this script's real dependency (the ntfy push below) and stays reachable
+# on networks where 1.1.1.1:443 is blocked (observed 2026-12-30 - probing
+# 1.1.1.1 alone false-reported "network down" at every boot).
 function Test-NetworkReady {
-    try {
-        $client = [System.Net.Sockets.TcpClient]::new()
-        $arp = $client.BeginConnect("1.1.1.1", 443, $null, $null)
-        if ($arp.AsyncWaitHandle.WaitOne(8000)) {
-            $client.EndConnect($arp)
+    foreach ($target in @(@("1.1.1.1", 443), @("ntfy.sh", 443))) {
+        try {
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $arp = $client.BeginConnect($target[0], $target[1], $null, $null)
+            if ($arp.AsyncWaitHandle.WaitOne(4000)) {
+                $client.EndConnect($arp)
+                $client.Close()
+                return $true
+            }
             $client.Close()
-            return $true
+        } catch {
+            # this target unreachable / DNS failure - try the next one
         }
-        $client.Close()
-        return $false
-    } catch {
-        return $false
     }
+    return $false
 }
 
 Write-Host "[LocalDots] quick-tunnel autostart"
@@ -144,22 +187,36 @@ if (-not $netUp) {
     }
 }
 
-# 2) Stop our stale cloudflared (targeted) + wipe log, then a fresh start (QUIC/UDP first).
+# 2) Stop our stale cloudflared (targeted) + wipe logs, then a fresh start (QUIC/UDP first).
 Stop-Cloudflared
 if (Test-Path $Log) { Remove-Item $Log -Force -ErrorAction SilentlyContinue }
+if (Test-Path $ErrLog) { Remove-Item $ErrLog -Force -ErrorAction SilentlyContinue }
 if (Test-Path $UrlFile) { Remove-Item $UrlFile -Force -ErrorAction SilentlyContinue }
 
 Write-Host "[..] starting cloudflared (QUIC) ..."
 Start-Cloudflared @()
 $Url = Get-TunnelUrl 30
 
-# 3) Still no URL -> likely UDP blocked; retry once over HTTP/2 (TCP/443).
+# 3) Still no URL after the QUIC attempt. Two distinct situations:
+#    a) our own cloudflared already exited (e.g. Cloudflare's HTTP 429
+#       quick-tunnel rate limit kills it within ~1s): an HTTP/2 retry would
+#       get the same answer and the 600s watcher would guard a dead process
+#       for ~11 minutes - fast-fail straight to the failure exit below;
+#    b) process still alive (UDP blocked, cloudflared keeps retrying): keep
+#       the HTTP/2 fallback and the watcher exactly as before.
+$fastFail = $false
 if (-not $Url) {
-    Write-Host "[..] no URL in 30s, retrying with --protocol http2 (TCP/443) ..."
-    Stop-Cloudflared
-    if (Test-Path $Log) { Remove-Item $Log -Force -ErrorAction SilentlyContinue }
-    Start-Cloudflared @("--protocol", "http2")
-    $Url = Get-TunnelUrl 30
+    if (-not (Test-OwnCloudflaredAlive)) {
+        Write-Host "[X] cloudflared exited without URL - fast fail: skipping HTTP/2 retry and 600s watcher"
+        $fastFail = $true
+    } else {
+        Write-Host "[..] no URL in 30s, retrying with --protocol http2 (TCP/443) ..."
+        Stop-Cloudflared
+        if (Test-Path $Log) { Remove-Item $Log -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $ErrLog) { Remove-Item $ErrLog -Force -ErrorAction SilentlyContinue }
+        Start-Cloudflared @("--protocol", "http2")
+        $Url = Get-TunnelUrl 30
+    }
 }
 
 if ($Url) {
@@ -168,23 +225,38 @@ if ($Url) {
     Write-Host "[OK] saved to $UrlFile"
     Send-NtfyPush $Url
 } else {
-    # Rescue: network may be down at boot (no Wi-Fi / airplane mode). The last
-    # cloudflared (http2) is still running and auto-reconnects; keep watching
-    # up to 600s more and save the URL file as soon as it re-registers.
-    Write-Host "[..] no URL yet (network down?) - cloudflared keeps retrying; watching 600s ..."
-    for ($i = 0; $i -lt 100; $i++) {
-        $Url = Get-TunnelUrl 1
-        if ($Url) { break }
-        Start-Sleep -Seconds 5
+    if (-not $fastFail) {
+        # Rescue: network may be down at boot (no Wi-Fi / airplane mode). The last
+        # cloudflared (http2) is still running and auto-reconnects; keep watching
+        # up to 600s more and save the URL file as soon as it re-registers.
+        # Each round first checks liveness: once the process exits we stop
+        # waiting on a dead log (#129 fast-fail inside the watcher).
+        Write-Host "[..] no URL yet (network down?) - cloudflared keeps retrying; watching 600s ..."
+        for ($i = 0; $i -lt 100; $i++) {
+            if (-not (Test-OwnCloudflaredAlive)) {
+                Write-Host "[X] cloudflared exited during the watch - stop waiting on a dead process"
+                break
+            }
+            $Url = Get-TunnelUrl 1
+            if ($Url) { break }
+            Start-Sleep -Seconds 5
+        }
+        if ($Url) {
+            Set-Content -Path $UrlFile -Value $Url -Encoding ASCII
+            Write-Host "[OK] quick tunnel URL: $Url (recovered after network came back)"
+            Write-Host "[OK] saved to $UrlFile"
+            Send-NtfyPush $Url
+            exit 0
+        }
     }
-    if ($Url) {
-        Set-Content -Path $UrlFile -Value $Url -Encoding ASCII
-        Write-Host "[OK] quick tunnel URL: $Url (recovered after network came back)"
-        Write-Host "[OK] saved to $UrlFile"
-        Send-NtfyPush $Url
-        exit 0
-    }
-    Write-Host "[X] still no URL after 600s watching. Network likely still down - re-run the startup bat when the network is back. Last log lines:"
+    # Failure exit (fast-fail or 600s timeout): stays exit 1 - the Tailscale
+    # fallback segment is a later ticket (umbrella issue #128). Dump the
+    # cloudflared stderr tail so the real cause (e.g. "status 429") lands in
+    # cf_autostart.log via the bat redirection.
+    Write-Host "[X] Cloudflare segment failed - reason in the stderr tail above; fallback segment not yet wired (see umbrella issue #128)"
+    Write-Host "[X] cloudflared stderr tail (cf_quick_err.log):"
+    if (Test-Path $ErrLog) { Get-Content $ErrLog -Tail 20 }
+    Write-Host "[X] cloudflared log tail (cf_quick.log):"
     if (Test-Path $Log) { Get-Content $Log -Tail 12 }
     exit 1
 }
