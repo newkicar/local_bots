@@ -1,0 +1,28 @@
+{
+  "assertions": [
+    {
+      "description": "验收 1（子进程持有管道不拖长返回）：新增 tests/test_invoke_tailscale.py::test_child_holding_pipes_does_not_stretch_return——stub 为 python 父进程挂死 + 子进程继承 stdout/stderr 管道句柄睡 60s（与 Issue 实测「cmd 启动 ping 持续 60s」同形态，父写 pidfile 供孤儿回收），TimeoutSec=3 + 默认宽限 2s。TDD 红灯：未修复实现（3ab8ab1）实测返回 60679ms（= 子进程寿命，缺陷复现），断言 ≤6500ms 失败；修复后（有界等待）5205ms（≈3s 预算+2s 宽限）≤ 6500ms（3+2+1.5s 容差），ExitCode=124、Timeout=True、Output 含 timed out；单进程挂死对照 3281ms。方案选择（Issue 原文二选一）：选 ①有界等待——超时强杀后以 Stopwatch 计时等泵至多 $GraceSec（默认 2s），管道仍未关闭则放弃完整输出、直接返回超时结果；理由：(a) 硬性上界 = 超时预算+宽限、与子进程寿命无关（验收 1 的字面保证），②进程树终止在 PS 5.1 需 Win32_Process 递归枚举，存在竞态（超时瞬间子进程可能尚未 spawn 完、枚举延迟、孙进程不在直接子树内）给不出硬上界；(b) 真实场景 tailscale.exe 为单进程 CLI（Issue 影响评估），①对单进程零成本（Kill 后管道毫秒级关闭，输出照常捕获——单进程用例仍携带 partial 输出）；改动 = Invoke-Tailscale 新增可选参数 [int]$GraceSec = 2，超时路径以 $stdoutTask/$stderrTask.IsCompleted + 有界 Wait 替换无参 WaitForExit() + 无条件 .Result",
+      "passed": true
+    },
+    {
+      "description": "验收 2（既有 5 类冒烟行为不变，全部真机落测而非静态）：① test_normal_exit_contract——cmd /c echo hello → ExitCode=0、Timeout=False、stdout hello 捕获；② test_nonzero_exit_passthrough——cmd /c exit /b 3 → ExitCode=3 透传（调用方按非零走失败出口）；③ test_stderr_capture——cmd /c echo oops 1>&2 → stderr oops 进 Output；④ test_single_process_hang_killed_with_124——ping.exe -n 60（System32 单进程 CLI，形态与 tailscale.exe 一致）挂死 → 3281ms 强杀、ExitCode=124、Timeout=True、Output 含 timed out；⑤ test_missing_exe_never_throws——C:\\nonexistent-160.exe 不存在 → catch 兜底 ExitCode=1、不抛异常。合计 6 例（含验收 1 用例）16.74s 全过；测试形态：不 dot-source 整个脚本（顶层有自启副作用），从 scripts/cloudflare_quick_autostart.ps1 切片提取 Invoke-Tailscale 函数体（与 test_tailscale_timeout_guard.py 的 _function_body 同口径）写入 tests/tmp_workspace/（gitignored），由 PS 5.1 真身（%WINDIR%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe，版本 5.1.26100.7462，刻意不用 shutil.which——本机 PATH 垫片 C:\\Tools\\powershell.BAT 转发 pwsh 7）驱动执行，计时与结果走 JSON 文件协议；禁用 tmp_path/tempfile（WinError 5 中毒），产物写 tests/tmp_workspace/",
+      "passed": true
+    },
+    {
+      "description": "验收 3（检查全绿）：① python scripts/check.py --fast 现场生成 evidence/pr-160/check-output.txt（末尾含 [check] PASSED；ruff 全过 + architecture-gate 102 文件 489 依赖 1 kept 0 broken）；② 交付前 python scripts/check.py --full 实跑 649.98s：1249 passed / 2 skipped / 1 failed——唯一失败 tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored 为环境噪音（定性见下条断言），非回归；③ 既有静态守卫全过：test_tailscale_timeout_guard.py 9 例 + test_ps1_parse_guard.py + test_tunnel_autostart_guard.py 合计 33 例 PASSED（4.79s）——实现改动未触碰任何守卫断言（[int]$TimeoutSec = 30、WaitForExit($TimeoutSec * 1000)、$proc.Kill()、ExitCode = 124、timed out、无 2>&1、ProcessStartInfo+ReadToEndAsync+CreateNoWindow、catch 兜底、四个调用路径计数仍为 4、ASCII-only 全部原样保留），故守卫断言零改动",
+      "passed": true
+    },
+    {
+      "description": "验收 4（契约不变）：never-throws 契约与 @{Output; ExitCode; Timeout} 返回结构不变——新增 6 例真机测试逐一断言 ExitCode/Timeout/Output 三字段（超时 124/True/含原因、正常 0/False/含输出、非零 3 透传、缺失 exe 1 不抛异常）；守卫 test_never_throws_contract_preserved 通过；函数签名仅新增可选参数 [int]$GraceSec = 2（默认值下全部 4 个调用路径行为不变，test_all_call_paths_bounded 计数锁定仍为 4）；超时路径语义保持：Kill 直接进程 → 有界等待 → 返回 124 + 超时原因写入 Output（调用方 stderr-tail 留痕链路不变）；ASCII-only 约束保持（守卫 test_invoke_tailscale_region_stays_ascii 通过，新测试 _extract_function 亦断言提取物 isascii）",
+      "passed": true
+    },
+    {
+      "description": "环境噪音定性（非回归）：tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored 在全新 worktree 失败——worktree 不携带 gitignored 的 cloudflared.exe（主仓库有）。定性方法（pr-157 先例）：git stash -u 暂存本单全部改动（含未跟踪新测试 tests/test_invoke_tailscale.py）后工作区回到干净基线 3ab8ab1，重跑该例同样 FAILED（WindowsPath('D:/Python Project/local_dots-wt-160/cloudflared.exe').is_file() = False，7.20s），证明与本 diff 无关；随后 git stash pop 完整恢复（工作区与暂存前一致：1 modified + 1 untracked）。未删除/跳过/修改该测试；CI（ubuntu）该例经 os.name != nt skip，不受影响",
+      "passed": true
+    },
+    {
+      "description": "证据目录与自验：evidence/pr-160/ 含 check-output.txt（scripts/check.py --fast 现场生成，末尾含 [check] PASSED 行）与本 assertions.json（6 条对应验收标准：验收 1/2/3/4 + 环境噪音定性 + check_pr 自验）；不涉及 web/ 前端，按规则无需截图。python scripts/check_pr.py evidence/pr-160 --changed-from origin/master 本地自验通过（提交后运行，revision 绑定本提交；CI 证据门禁以 GITHUB_SHA 复跑校验）",
+      "passed": true
+    }
+  ]
+}

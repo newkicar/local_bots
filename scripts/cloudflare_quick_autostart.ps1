@@ -183,7 +183,18 @@ function Send-NtfyPush([string]$PushUrl, [string]$Message) {
 # so this assumption holds; do not pass space-bearing arguments here without
 # adding quoting. The FileName (exe path, may contain spaces, e.g.
 # "C:\Program Files\Tailscale\tailscale.exe") is handled by .NET itself.
-function Invoke-Tailscale([string]$Exe, [string[]]$TailscaleArgs, [int]$TimeoutSec = 30) {
+#
+# Bounded drain (#160): Kill() terminates the direct process only. If the CLI
+# spawned a child that inherited the stdout/stderr pipe handles, the pipes
+# stay open after the kill and ReadToEndAsync().Result would block until that
+# child exits on its own - the return time became the child's lifetime (measured
+# ~59.85s for a 60s child on PS 5.1, PR #159 verification). The timeout path
+# now waits at most $GraceSec (default 2s) for the pipes to close after the
+# kill and then returns the timeout result WITHOUT the partial output, so the
+# call is bounded by TimeoutSec + GraceSec no matter what a child does.
+# Single-process CLIs (tailscale.exe) close the pipes within milliseconds, so
+# their output is still captured as before.
+function Invoke-Tailscale([string]$Exe, [string[]]$TailscaleArgs, [int]$TimeoutSec = 30, [int]$GraceSec = 2) {
     $proc = $null
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -199,12 +210,32 @@ function Invoke-Tailscale([string]$Exe, [string[]]$TailscaleArgs, [int]$TimeoutS
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
-            # Hung CLI: kill it, then wait for the kill to land so the pipes
-            # close and the pumps finish. Kill throws if the process exited in
-            # the meantime - that is fine (already dead).
+            # Hung CLI: kill it. Kill() terminates the direct process only -
+            # a child the CLI spawned may still hold inherited stdout/stderr
+            # pipe handles, which keeps the pipes open and the async pumps
+            # unfinished (#160: the old no-arg WaitForExit() + .Result then
+            # stretched the return to the lifetime of that child).
             try { $proc.Kill() } catch { }
-            $proc.WaitForExit()
-            $partial = (@([string]$stdoutTask.Result, [string]$stderrTask.Result) -join "`n").Trim()
+            # Bounded drain (#160): after the kill, give the pipes a fixed
+            # grace window to close. Single-process CLIs (tailscale.exe) close
+            # them within milliseconds, so their output is still captured.
+            # If a child still holds a pipe the pumps never see EOF: wait at
+            # most GraceSec more, then return the timeout result WITHOUT the
+            # partial output - the call must never be stretched to the
+            # lifetime of a child we did not kill.
+            $drain = [System.Diagnostics.Stopwatch]::StartNew()
+            if (-not $stdoutTask.IsCompleted) {
+                $leftMs = ($GraceSec * 1000) - $drain.ElapsedMilliseconds
+                if ($leftMs -gt 0) { [void]$stdoutTask.Wait([int]$leftMs) }
+            }
+            if (-not $stderrTask.IsCompleted) {
+                $leftMs = ($GraceSec * 1000) - $drain.ElapsedMilliseconds
+                if ($leftMs -gt 0) { [void]$stderrTask.Wait([int]$leftMs) }
+            }
+            $partial = ""
+            if ($stdoutTask.IsCompleted -and $stderrTask.IsCompleted) {
+                $partial = (@([string]$stdoutTask.Result, [string]$stderrTask.Result) -join "`n").Trim()
+            }
             $reason = "[..] 'tailscale $($TailscaleArgs -join ' ')' timed out after ${TimeoutSec}s (pid $($proc.Id)) - process killed, exit code forced to 124"
             if ($partial) { $output = $partial + "`n" + $reason } else { $output = $reason }
             return [pscustomobject]@{
