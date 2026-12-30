@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Local Dots V1.0 登录自启常驻（票 08）—— 每用户 Startup 目录自启入口 注册/注销/查询。
 
