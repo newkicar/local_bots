@@ -15,9 +15,17 @@ Issue #149 防复发：localdots_autostart.ps1 的 param 块缺逗号，整个�
 
 解析脚本在运行时写入 tests/tmp_workspace/（gitignored，conftest 会话级
 清理）再以 -File 调用，避免内联 -Command 的引号转义地狱。
+
+Issue #157 补口：上面的显式 UTF-8 读取 + ParseInput 守卫 catch 不住
+「PS 5.1 原生解码下破坏语法」这一类——UTF-8 多字节序列被 5.1 按系统
+ANSI（CP936/GBK）双字节解码时会吞掉后续 ASCII 定界符（cloudflare_tunnel.ps1
+的 28 错即此类）。本模块另对 scripts/localdots_autostart.ps1 单文件加两道
+守卫：① 必须以 UTF-8 BOM 开头（BOM 强制 5.1/pwsh 按 UTF-8 解码）；
+② Parser::ParseFile 原生解码（与 -File 同路径）必须 0 错误。
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -50,6 +58,34 @@ foreach ($err in $parseErrors) {
 exit 0
 """
 
+#: 原生解码解析脚本（纯 ASCII，Issue #157）：Parser::ParseFile 让 PowerShell
+#: 按自身默认编码解码目标文件（PS 5.1 对无 BOM 文件按系统 ANSI/GBK），与
+#: -File 执行时同一条解码路径。输出协议与 PARSER_PS1 相同，另加首行
+#: "PSVERSION=<版本>"（调用方断言宿主确为 Windows PowerShell 5.x，
+#: 防 PATH 垫片把守卫静默换成 pwsh 7——pwsh 7 无 BOM 默认按 UTF-8 解码，
+#: 永远测不出 5.1 的 ANSI 解码问题；本机实测 C:\Tools\powershell.bat
+#: 即转发 pwsh 7 的垫片，见 _find_powershell_51）。
+NATIVE_PARSER_PS1 = r"""param([Parameter(Mandatory = $true)][string]$Path)
+$ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+Write-Output ("PSVERSION=" + $PSVersionTable.PSVersion.ToString())
+$tokens = $null
+$parseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$parseErrors)
+if ($null -eq $parseErrors) { $parseErrors = @() }
+Write-Output ("ERRORS=" + $parseErrors.Count)
+foreach ($err in $parseErrors) {
+  $msg = [string]$err.Message
+  $msg = $msg.Replace("`r", " ").Replace("`n", " ")
+  Write-Output ("ERR|" + $err.Extent.StartLineNumber + "|" + $err.Extent.StartColumnNumber + "|" + $msg)
+}
+exit 0
+"""
+
+#: 原生解码守卫的唯一目标文件（Issue #157 范围纪律：cloudflare_tunnel.ps1 /
+#: pilot_bootstrap.ps1 两个存量幻影错误文件不在本单范围，另行治理）
+AUTOSTART_PS1 = SCRIPTS_DIR / "localdots_autostart.ps1"
+
 pytestmark = pytest.mark.skipif(
     sys.platform != "win32",
     reason="PowerShell 静态解析门禁仅 Windows 生效（CI ubuntu 无 PowerShell）",
@@ -67,12 +103,40 @@ def _find_powershell() -> str:
     pytest.skip("未找到 powershell/pwsh（Windows 系统组件，Windows runner 上不应发生）")
 
 
+def _find_powershell_51() -> str:
+    """定位真正的 Windows PowerShell 5.1 可执行文件（Issue #157）。
+
+    刻意不用 shutil.which("powershell")：本机 PATH 里 C:\\Tools\\powershell.bat
+    排在 System32 之前，而该垫片转发 pwsh 7——pwsh 7 对无 BOM 文件默认按
+    UTF-8 解码，永远测不出「5.1 按系统 ANSI/GBK 解码破坏语法」的问题，
+    守卫会静默失效（#157 开发实测：同一坏文件 which 路径 0 错、5.1 真身 1 错）。
+    5.1 是 Windows 系统组件，路径固定：%WINDIR%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe。
+    """
+    windir = os.environ.get("WINDIR") or r"C:\Windows"
+    exe = Path(windir) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if exe.exists():
+        return str(exe)
+    found = shutil.which("powershell")
+    if found:
+        return found
+    pytest.skip(f"未找到 Windows PowerShell 5.1（{exe}）且 PATH 无 powershell")
+
+
 @pytest.fixture(scope="module")
 def parser_script() -> Path:
     """把解析脚本写入 tests/tmp_workspace/（gitignored）并返回路径。"""
     TMP_WORKSPACE.mkdir(parents=True, exist_ok=True)
     path = TMP_WORKSPACE / "parse_ps1_guard.ps1"
     path.write_text(PARSER_PS1, encoding="utf-8")
+    return path
+
+
+@pytest.fixture(scope="module")
+def native_parser_script() -> Path:
+    """把原生解码解析脚本写入 tests/tmp_workspace/（gitignored）并返回路径。"""
+    TMP_WORKSPACE.mkdir(parents=True, exist_ok=True)
+    path = TMP_WORKSPACE / "parse_ps1_native_guard.ps1"
+    path.write_text(NATIVE_PARSER_PS1, encoding="utf-8")
     return path
 
 
@@ -123,4 +187,68 @@ def test_ps1_parses_with_zero_errors(ps1: Path, parser_script: Path):
     assert count == 0, (
         f"{ps1.name} 存在 {count} 个 PowerShell 解析错误（必须为 0，"
         f"解析错误意味着整个脚本无法执行）：\n" + "\n".join(errors)
+    )
+
+
+def test_autostart_ps1_starts_with_utf8_bom():
+    """Issue #157：localdots_autostart.ps1 必须以 UTF-8 BOM（EF BB BF）开头。
+
+    PS 5.1 -File 对无 BOM 文件按系统 ANSI（本机 CP936/GBK）解码，中文注释
+    会乱码；当前乱码虽不破坏语法（ParseFile 0 错），但属日后编辑随时引爆
+    的隐患（同类幻影错误已在 cloudflare_tunnel.ps1 28 错 / pilot_bootstrap.ps1
+    8 错实证）。BOM 强制 5.1 与 pwsh 一律按 UTF-8 解码。
+    """
+    data = AUTOSTART_PS1.read_bytes()
+    assert data.startswith(b"\xef\xbb\xbf"), (
+        f"{AUTOSTART_PS1.name} 未以 UTF-8 BOM（EF BB BF）开头："
+        f"前 3 字节为 {data[:3].hex(' ').upper()}，PS 5.1 -File 将按系统 "
+        "ANSI 解码、中文注释乱码（Issue #157）"
+    )
+
+
+def test_autostart_ps1_parses_with_zero_errors_under_native_decode(
+    native_parser_script: Path,
+):
+    """Issue #157：ParseFile 原生解码（与 -File 同路径）解析必须 0 错误。
+
+    既有守卫显式 UTF-8 读取 + ParseInput，catch 不住「5.1 原生解码下破坏
+    语法」：UTF-8 多字节序列被按 GBK 双字节解码时可能吞掉后续 ASCII 定界符
+    （如 { } | 等 0x40–0x7E 字节），整文件随之不可解析。本守卫以 ParseFile
+    补住该缺口；前提 = 文件带 BOM（由 test_autostart_ps1_starts_with_utf8_bom
+    保证），两道守卫缺一不可。
+
+    引擎刻意钉死 Windows PowerShell 5.1（_find_powershell_51）并断言宿主
+    版本：PATH 垫片可能把 powershell 换成 pwsh 7（本机 C:\\Tools\\powershell.bat
+    实测如此），而 pwsh 7 无 BOM 默认按 UTF-8 解码，测不出本守卫要防的问题。
+    """
+    powershell = _find_powershell_51()
+    proc = subprocess.run(
+        [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", str(native_parser_script), "-Path", str(AUTOSTART_PS1)],
+        capture_output=True, timeout=120, check=False,
+    )
+    stdout = _decode(proc.stdout)
+    stderr = _decode(proc.stderr)
+    assert proc.returncode == 0, (
+        f"原生解码解析脚本执行失败（{AUTOSTART_PS1.name}）："
+        f"exit={proc.returncode}\nstderr: {stderr}"
+    )
+    version = next(
+        (line[len("PSVERSION="):] for line in stdout.splitlines()
+         if line.startswith("PSVERSION=")),
+        "",
+    )
+    assert version.split(".")[0] == "5", (
+        f"原生解码守卫必须由 Windows PowerShell 5.x 执行（实际 {version or '未报告'}，"
+        f"引擎路径 {powershell}）：pwsh 7 无 BOM 默认按 UTF-8 解码，"
+        "测不出 5.1 的 ANSI 解码问题，守卫将静默失效（Issue #157）"
+    )
+    count, errors = _parse_output(stdout)
+    assert count != -1, (
+        f"原生解码解析脚本未输出错误计数（{AUTOSTART_PS1.name}）：stdout={stdout!r}"
+    )
+    assert count == 0, (
+        f"{AUTOSTART_PS1.name} 在 PS 原生解码下有 {count} 个解析错误（必须为 0；"
+        "常见根因 = BOM 被去掉后中文内容按 GBK 误解码破坏语法）：\n"
+        + "\n".join(errors)
     )

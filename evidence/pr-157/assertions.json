@@ -1,0 +1,28 @@
+{
+  "assertions": [
+    {
+      "description": "BOM 加法且内容零改动：scripts/localdots_autostart.ps1 现以 EF BB BF（UTF-8 BOM）开头（python 断言前 3 字节 = ef bb bf，文件 6844 字节）；去 BOM 后 6841 字节与 git show e53b970:scripts/localdots_autostart.ps1（6686 字节 blob，LF）经同一 autocrlf 检出转换（LF→CRLF，本仓库 core.autocrlf=true、该文件 i/lf w/crlf）后逐字节一致（sha256 均为 c20a02592af39d2a49bba6194e641cbb1c5087f59d7fb7cf7cc75b90235c82d3）；直接对比 blob 与去 BOM 工作区文件仅差 155 个 CR（eol 转换所致），无内容差异",
+      "passed": true
+    },
+    {
+      "description": "新守卫双向证明（tests/test_ps1_parse_guard.py 新增 test_autostart_ps1_parses_with_zero_errors_under_native_decode + test_autostart_ps1_starts_with_utf8_bom，ParseFile 原生解码与 -File 同路径）。坏例子（红）：临时向真实文件写入无 BOM 版 + 注入行「$h = @{ a=国}」（国=E5 9B BD，GBK 下 (BD,7D) 成双字节吞掉 }），pytest 实测原生解码守卫 FAILED（ERR|156|14 哈希文本不完整，1 错）、BOM 守卫 FAILED；同时既有守卫（显式 UTF8+ParseInput）对该文件 PASSED 0 错——实证 issue 所述缺口：旧守卫 catch 不住「5.1 原生解码破坏语法」类。对照（证明修复机制）：BOM + 同一注入内容 → 7 例全 PASSED（BOM 强制 UTF-8 解码，免疫 GBK 破坏）。好例子（绿）：恢复 BOM+原内容后 7 例全 PASSED。最终提交无坏例子残留（python 断言文件不含注入串、body sha256 与原版一致）。附加发现并已修：守卫首版复用 shutil.which(\"powershell\") 命中 PATH 垫片 C:\\Tools\\powershell.bat（转发 pwsh 7，无 BOM 默认 UTF-8）致坏例子被静默判 0 错；现 _find_powershell_51 显式定位 %WINDIR%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe 且测试断言宿主 PSVERSION 主版本为 5（已按纪律登记 docs/agent-mistakes.md）",
+      "passed": true
+    },
+    {
+      "description": "既有守卫对加 BOM 后的文件仍全绿：tests/test_ps1_parse_guard.py 原 5 例（含 test_ps1_parses_with_zero_errors[localdots_autostart.ps1]）对加 BOM 后文件全部 PASSED（所有 ps1 0 解析错误）。U+FEFF 疑虑实测排除：[System.IO.File]::ReadAllText(显式 UTF8) 自动剥离 BOM（PowerShell 实测首字符为 U+003C '<' 而非 U+FEFF），ParseInput 不会见到前导 BOM 字符，故 PARSER_PS1 无需改动（对无 BOM 文件亦无影响）",
+      "passed": true
+    },
+    {
+      "description": "统一检查：python scripts/check.py --fast 全绿（[check] PASSED，ruff + architecture-gate，日志见 evidence/pr-157/check-output.txt）；交付前 python scripts/check.py --full 实跑（688s）：1235 passed / 2 skipped / 1 failed——唯一失败 tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored 为环境噪音而非回归：本 worktree 缺少本机提供的 gitignored cloudflared.exe（新 worktree 不随 git 携带），git stash 本单全部改动后在干净 e53b970 上重跑该例同样 FAILED（0.41s），与本 diff 无关；CI（ubuntu）该例经 os.name != nt skip，不受影响。定性依据 DECISION_LOG local-full-pytest-env-noise-20261228 判据（conftest 会话级已自动清 tests/tmp_workspace，复跑失败非目录残留类，属二进制缺失）",
+      "passed": true
+    },
+    {
+      "description": "证据目录合格：evidence/pr-157/ 含 check-output.txt（scripts/check.py --fast 现场生成，末尾含 [check] PASSED 行）与本 assertions.json（6 条对应验收标准）；不涉及 web/ 前端，按规则无需截图。python scripts/check_pr.py evidence/pr-157 --changed-from origin/master 本地自验通过（提交后运行，revision 绑定本提交；CI 证据门禁以 GITHUB_SHA 复跑校验）",
+      "passed": true
+    },
+    {
+      "description": "登录自启行为不变：① 两条 Startup bat 未动——d:\\uida0712\\Start Menu\\Programs\\Startup\\localdots_autostart.bat（2026-11-04 13:12）与 localdots_tunnel_autostart.bat（2026-11-05 09:24）时间戳均早于本单，本单未执行 register/remove、未写 Startup 目录；scripts/cloudflare_quick_autostart.bat 亦未改动（git 改动集仅 scripts/localdots_autostart.ps1、tests/test_ps1_parse_guard.py、docs/agent-mistakes.md、evidence/pr-157/）。② localdots_autostart.ps1 仅加 3 字节 BOM、正文逐字节一致（sha256 见断言 1）→ 其生成的 Startup bat（Get-LauncherText ASCII here-string）内容不变，register 重跑亦幂等生成相同内容；该脚本仍仅由手动管理命令（register/remove/status，见脚本 .EXAMPLE）使用",
+      "passed": true
+    }
+  ]
+}
