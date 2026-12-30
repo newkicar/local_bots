@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Local Dots V1.0 Cloudflare 隧道管理（票 09）—— setup / run / quick / status / register / remove。
 
