@@ -3,6 +3,17 @@
 Usage:
     python scripts/check_pr.py <evidence-dir> [--expected-scenario NAME]
     python scripts/check_pr.py --exception <marker.json>
+    python scripts/check_pr.py --locate-evidence-dir --changed-from origin/master
+
+定位模式（--locate-evidence-dir，CI 薄调用）：从**本 PR 改动集**打印唯一的
+证据目录路径（改动文件中出现的 ``evidence/pr-*/`` 前缀，去重）。为什么必须
+按改动集定位而不能 glob 工作树：master 会永久累积已合并的证据目录，glob +
+唯一性断言会让本 PR 合并后的**每个**后续 PR 常红且无法化解；改动集
+（``git diff --name-only <base>...HEAD``）只含本 PR 的改动——历史目录天然
+不干扰，「PR 评审后更新自己证据再 force-push」也天然覆盖。改动集里
+0 个证据目录 → 缺证据报错（消息口径不变）；≥2 个 → 歧义报错。
+ci.yml「Evidence gate」步先以本模式定位，再复跑统一检查生成
+check-output.txt，最后以显式目录调用本脚本校验。
 
 #140：证据格式从 TypeScript/Web 时代（trace.zip + screenshots/final.png 硬要求）
 适配为本仓库「Python 后端 + 原生 Web UI」的现实，并接进 CI
@@ -67,6 +78,16 @@ WEB_PREFIX = "web/"
 #: 例外标记必填字符串字段（机器可判定，不接受自由文本）
 EXCEPTION_FIELDS = ("reason", "approver")
 
+#: 证据目录路径前缀（仓库约定：evidence/pr-<issue编号>/）
+EVIDENCE_DIR_PREFIX = "evidence/pr-"
+
+#: 缺证据消息（CI 步旧 bash 分支与 locate 模式共用，口径固定不变）
+PR_EVIDENCE_MISSING_MESSAGE = (
+    "PR 证据缺失：需要唯一的 evidence/pr-<编号>/assertions.json"
+    "（格式见 AGENTS.md「PR 证据生成与自验」）；"
+    "确需无证据合并走 evidence/exception.json 例外通道"
+)
+
 
 def resolve_revision(cli_value: str | None = None,
                      env: dict[str, str] | None = None,
@@ -112,6 +133,29 @@ def changed_files_from_file(path: Path) -> list[str]:
     """--changed-from 的替代：从文件按行读取改动清单（空行忽略）。"""
     return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
             if line.strip()]
+
+
+def locate_evidence_dirs(changed_files: list[str]) -> list[str]:
+    """从本 PR 改动集定位属于本 PR 的证据目录（去重，按出现顺序）。
+
+    规则：改动路径归一化为 / 分隔后，以 ``evidence/pr-`` 开头且该目录下
+    至少还有一层文件（≥3 段）才算证据目录成员，取其前两段
+    （``evidence/pr-<编号>``）去重。master 累积的历史已合并证据目录不在
+    本 PR 改动集中，天然不干扰（见模块 docstring 定位模式节）。
+    调用方语义：空列表 → 缺证据报错；多于一个 → 歧义报错。
+    """
+    found: list[str] = []
+    for raw in changed_files:
+        path = raw.replace("\\", "/")
+        if not path.startswith(EVIDENCE_DIR_PREFIX):
+            continue
+        segments = path.split("/")
+        if len(segments) < 3:
+            continue
+        directory = "/".join(segments[:2])
+        if directory not in found:
+            found.append(directory)
+    return found
 
 
 def _read_json_object(path: Path) -> dict:
@@ -309,6 +353,43 @@ def _run_exception(path: Path) -> int:
     return 0
 
 
+def _resolve_changed_files(args) -> list[str] | None:
+    """从 CLI 参数解析本 PR 改动集；两者都未提供时返回 None。"""
+    if args.changed_from:
+        return changed_files_from_git(args.changed_from)
+    if args.changed_files:
+        return changed_files_from_file(Path(args.changed_files))
+    return None
+
+
+def _run_locate(args) -> int:
+    """定位模式：stdout 只打印唯一证据目录路径（供 ci.yml 捕获），
+    任何失败都打印原因到 stderr 并返回 1（拒绝不静默）。"""
+    if args.evidence_dir:
+        print("--locate-evidence-dir 定位模式与显式证据目录参数互斥",
+              file=sys.stderr)
+        return 1
+    try:
+        changed = _resolve_changed_files(args)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    if changed is None:
+        print("--locate-evidence-dir 需要 --changed-from 或 --changed-files "
+              "提供本 PR 改动集", file=sys.stderr)
+        return 1
+    dirs = locate_evidence_dirs(changed)
+    if not dirs:
+        print(PR_EVIDENCE_MISSING_MESSAGE, file=sys.stderr)
+        return 1
+    if len(dirs) > 1:
+        print(f"证据目录不唯一（应恰有一个 evidence/pr-<编号>/）："
+              f"{'、'.join(dirs)}", file=sys.stderr)
+        return 1
+    print(dirs[0])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify PR evidence")
     parser.add_argument("evidence_dir", nargs="?",
@@ -327,11 +408,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exception", default=None,
                         help="临时例外标记文件（reason/approver/expires_at），"
                              "校验通过打印警告并跳过证据校验")
+    parser.add_argument("--locate-evidence-dir", action="store_true",
+                        help="定位模式：从本 PR 改动集（--changed-from / "
+                             "--changed-files）打印唯一证据目录路径；"
+                             "master 累积的历史已合并证据目录不在改动集、"
+                             "不干扰（ci.yml 证据门禁薄调用）")
     args = parser.parse_args(argv)
 
     # 例外通道：无需证据目录，revision 校验跳过（但打印警告）
     if args.exception:
         return _run_exception(Path(args.exception))
+
+    # 定位模式：只打印证据目录路径，不做校验（CI 第一步薄调用）
+    if args.locate_evidence_dir:
+        return _run_locate(args)
 
     if not args.evidence_dir:
         print("Provide a generated evidence directory", file=sys.stderr)
@@ -350,11 +440,7 @@ def main(argv: list[str] | None = None) -> int:
                 "无法确定当前 revision（--revision / GITHUB_SHA / "
                 "git rev-parse HEAD 均不可得），拒绝放行"
             )
-        changed: list[str] | None = None
-        if args.changed_from:
-            changed = changed_files_from_git(args.changed_from)
-        elif args.changed_files:
-            changed = changed_files_from_file(Path(args.changed_files))
+        changed = _resolve_changed_files(args)
         evidence = verify_evidence(directory, revision, args.expected_scenario,
                                    changed)
     except (ValueError, TypeError, json.JSONDecodeError) as error:

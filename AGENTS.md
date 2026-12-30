@@ -78,4 +78,6 @@ Single-context: `CONTEXT.md` + `docs/adr/` at the repo root, created lazily by `
    `python scripts/check_pr.py evidence/pr-<issue编号> --changed-from origin/master`
 5. 提交证据目录并 push。CI 会复跑统一检查覆盖生成 `check-output.txt`，并把 revision 绑定到当前提交（`GITHUB_SHA`）——旧证据、过期日志无法通过，不必手工维护 revision。
 
+本 PR 证据目录的判定方式：master 会永久累积已合并的 `evidence/pr-<编号>/` 目录，但 CI **不 glob 工作树**——用 `check_pr.py --locate-evidence-dir` 从**本 PR 改动集**（`git diff --name-only origin/<base>...HEAD`，即本 PR 改动文件中出现的 `evidence/pr-*/` 目录）定位。历史已合并目录不在改动集、不干扰本 PR；PR 评审后更新自己的证据再 force-push 也天然覆盖。本 PR 未改动任何证据目录 → 缺证据报错；改动 ≥2 个 → 歧义报错（均拒绝不静默）。
+
 例外通道（紧急修复等确需无证据合并）：提交 `evidence/exception.json`（`{"reason": "...", "approver": "...", "expires_at": "YYYY-MM-DD"}`，机器可判定、过期自动失效），并在 PR 模板「临时例外」栏填写同样内容；CI 识别后放行但打印警告。

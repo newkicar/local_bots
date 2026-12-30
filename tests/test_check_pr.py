@@ -427,6 +427,119 @@ def test_changed_files_from_git_failure_raises():
         check_pr.changed_files_from_git("origin/nope", runner=runner)
 
 
+# ---------- 本 PR 证据目录定位（累积缺陷修复：按改动集，不 glob 工作树） ----------
+#
+# 缺陷背景：旧 ci.yml 用全工作树 glob evidence/pr-*/assertions.json + 唯一性
+# 断言——本 PR 合并后 master 永久累积 evidence/pr-140/，之后每个后续 PR 的
+# 工作树都含旧目录+新目录 → 门禁常红且无指引化解。修复：证据目录 = 本 PR
+# 改动集（git diff --name-only <base>...HEAD）中出现的 evidence/pr-*/ 前缀。
+
+def test_locate_evidence_dirs_single_new_dir():
+    """累积场景核心回归（单元面）：改动集只含本 PR 新增目录；
+    历史已合并目录不在改动集（base 已有、文件未动），天然不干扰。"""
+    changed = ["app/main.py", "scripts/check_pr.py",
+               "evidence/pr-141/assertions.json"]
+    assert check_pr.locate_evidence_dirs(changed) == ["evidence/pr-141"]
+
+
+def test_locate_evidence_dirs_windows_separators():
+    """Windows 反斜杠路径归一化为 / 后定位。"""
+    changed = [r"evidence\pr-141\screenshots\final.png"]
+    assert check_pr.locate_evidence_dirs(changed) == ["evidence/pr-141"]
+
+
+def test_locate_evidence_dirs_ignores_legacy_evidence_dirs():
+    """仓库存量 evidence/e2e-02/、evidence/issue-46-e2e/ 非 pr-* 约定，不计入。"""
+    changed = ["evidence/e2e-02/INDEX.md", "evidence/issue-46-e2e/INDEX.md",
+               "evidence/pr-141/assertions.json"]
+    assert check_pr.locate_evidence_dirs(changed) == ["evidence/pr-141"]
+
+
+def test_locate_evidence_dirs_multiple_dirs_for_caller_to_reject():
+    """改动集触及两个证据目录 → 全部返回，由调用方判歧义报错。"""
+    changed = ["evidence/pr-141/assertions.json",
+               "evidence/pr-142/assertions.json"]
+    assert check_pr.locate_evidence_dirs(changed) == ["evidence/pr-141",
+                                                      "evidence/pr-142"]
+
+
+def test_locate_evidence_dirs_same_dir_multiple_files_dedup():
+    """同目录多个文件（含嵌套截图）去重为单个目录。"""
+    changed = ["evidence/pr-141/assertions.json",
+               "evidence/pr-141/check-output.txt",
+               "evidence/pr-141/screenshots/final.png"]
+    assert check_pr.locate_evidence_dirs(changed) == ["evidence/pr-141"]
+
+
+def test_locate_evidence_dirs_file_named_like_pr_dir_not_counted():
+    """evidence/pr-140 本身作为文件（无下层文件）不算证据目录成员。"""
+    assert check_pr.locate_evidence_dirs(["evidence/pr-140"]) == []
+
+
+def test_locate_cli_missing_evidence_error(capsys):
+    """验收【本 PR 未改动任何证据 → 缺证据报错，消息口径不变】。"""
+    source = _evidence_dir("locate-missing") / "changed.txt"
+    source.write_text("app/main.py\ndocs/RULES.md\n", encoding="utf-8")
+    assert check_pr.main(["--locate-evidence-dir",
+                          "--changed-files", str(source)]) == 1
+    err = capsys.readouterr().err
+    assert "PR 证据缺失" in err
+    assert "evidence/pr-<编号>/assertions.json" in err
+    assert "evidence/exception.json" in err
+
+
+def test_locate_cli_ambiguous_error(capsys):
+    """验收【本 PR 改动两个证据目录 → 歧义报错】。"""
+    source = _evidence_dir("locate-ambiguous") / "changed.txt"
+    source.write_text("evidence/pr-141/assertions.json\n"
+                      "evidence/pr-142/assertions.json\n", encoding="utf-8")
+    assert check_pr.main(["--locate-evidence-dir",
+                          "--changed-files", str(source)]) == 1
+    err = capsys.readouterr().err
+    assert "证据目录不唯一" in err
+    assert "evidence/pr-141" in err and "evidence/pr-142" in err
+
+
+def test_locate_cli_requires_changed_set(capsys):
+    """定位模式缺少改动集来源 → 明确报错（拒绝不静默）。"""
+    assert check_pr.main(["--locate-evidence-dir"]) == 1
+    assert "--changed-from" in capsys.readouterr().err
+
+
+def test_locate_cli_mutually_exclusive_with_explicit_dir(capsys):
+    """定位模式与显式目录参数互斥（错误组合大声失败）。"""
+    assert check_pr.main(["--locate-evidence-dir", "evidence/pr-140"]) == 1
+    assert "互斥" in capsys.readouterr().err
+
+
+def test_locate_cli_cumulative_scenario_end_to_end(capsys):
+    """验收【累积场景核心回归（端到端）】：工作树含旧已合并目录 + 本 PR 新增
+    一个目录 → 定位只命中新目录，且新目录合格证据完整校验通过。"""
+    repo = TMP / "check-pr-cumulative"
+    old_dir = repo / "evidence" / "pr-140"   # base 已存在（历史已合并）
+    new_dir = repo / "evidence" / "pr-141"   # 本 PR 新增
+    old_dir.mkdir(parents=True, exist_ok=True)
+    new_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(old_dir / "assertions.json",
+                {"assertions": [{"description": "历史 PR 的断言",
+                                 "passed": True}]})
+    (old_dir / "check-output.txt").write_text(PASSED_OUTPUT, encoding="utf-8")
+    _developer_evidence(new_dir)
+    # 本 PR 改动集：只含新目录文件 + 代码；旧目录文件在 base，不出现在 diff
+    changed = repo / "changed.txt"
+    changed.write_text("app/main.py\n"
+                       "evidence/pr-141/assertions.json\n"
+                       "evidence/pr-141/check-output.txt\n", encoding="utf-8")
+    # ① 定位（ci.yml 第一步薄调用）：stdout 恰为新目录路径
+    assert check_pr.main(["--locate-evidence-dir",
+                          "--changed-files", str(changed)]) == 0
+    assert capsys.readouterr().out.strip() == "evidence/pr-141"
+    # ② 完整校验（ci.yml 第三步）：定位到的目录合格 → 通过
+    assert check_pr.main([str(new_dir), "--changed-files",
+                          str(changed)]) == 0
+    assert "Evidence gate passed" in capsys.readouterr().out
+
+
 # ---------- CLI 调用形态保留（subprocess 冒烟） ----------
 
 def test_cli_form_preserved_end_to_end():
