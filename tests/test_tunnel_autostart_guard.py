@@ -28,7 +28,10 @@
   主题不变）→ exit 0；任一步失败写原因（含 tailscale stderr 尾部）→
   exit 1；成功路径（拿到 CF URL）不触碰 Tailscale；
 - bat 头部注释同步（保持 ASCII-only，写明定点停标记、60s 等待与 Tailscale
-  兜底说明）。
+  兜底说明）；
+- bat 不得预检 cloudflared.exe 后直接退出（#144）：缺失场景由 ps1 接管
+  （日志留痕 + Tailscale 兜底），bat 只作启动入口，任何提前退出都会再次
+  挡住兜底链。
 """
 from __future__ import annotations
 
@@ -258,3 +261,28 @@ def test_bat_header_stays_in_sync():
     assert "kills any stale" not in text, "bat 头部注释未同步（仍描述全杀行为）"
     assert "cf_quick.log" in text, "bat 头部注释须写明定点停标记"
     assert "60s" in text, "bat 头部注释须写明 60s 网络等待"
+
+
+def test_bat_does_not_precheck_cloudflared_binary():
+    r"""#144 回归：bat 不得预检 cloudflared.exe 缺失后直接退出。
+
+    旧预检 `if not exist "%REPO%\cloudflared.exe" exit /b 1` 使启动文件夹
+    bat 链路在 cloudflared.exe 缺失时于 bat 层直接退出，到不了 ps1 的
+    「缺失 → Start-TailscaleFallback」出口（#131 设计行为，由本文件
+    test_tailscale_fallback_wired_at_cf_failure_exits 锁定）。修复后缺失
+    场景由 ps1 接管（日志留痕 + Tailscale 兜底）；bat 只作启动入口，
+    不得再有任何提前退出挡住兜底链。
+    """
+    text = BAT.read_bytes().decode("ascii")
+    offenders = [
+        line for line in text.splitlines()
+        if "if not exist" in line.lower() and "cloudflared" in line.lower()
+    ]
+    assert not offenders, (
+        "bat 不得预检 cloudflared.exe 存在性后直接退出"
+        f"（会挡住 ps1 的 Tailscale 兜底，#144）：{offenders}"
+    )
+    assert "exit /b 1" not in text, (
+        "bat 不得含提前退出 exit /b 1（bat 应始终放行进入 ps1；"
+        "任何提前退出都会挡住兜底链，#144）"
+    )
