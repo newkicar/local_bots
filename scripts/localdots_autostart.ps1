@@ -36,7 +36,7 @@
 [CmdletBinding()]
 param(
   [Parameter(Position = 0)][ValidateSet("register", "remove", "status")]
-  [string]$Action = "status"
+  [string]$Action = "status",
   [string]$Python = ""
 )
 
