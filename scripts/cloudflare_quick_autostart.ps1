@@ -8,15 +8,26 @@
 # started by localdots_autostart.bat (separate Startup entry).
 #
 # Outputs (repo root):
-#   cf_quick.log      cloudflared log (fresh each run)
-#   cf_quick_err.log  cloudflared stderr (fresh each run; quick-tunnel errors
-#                     like "status 429" land ONLY here, never in cf_quick.log)
-#   cf_quick_url.txt  the fresh URL, written when the tunnel is up
+#   cf_quick.log       cloudflared log (fresh each run)
+#   cf_quick_err.log   cloudflared stderr (fresh each run; quick-tunnel errors
+#                      like "status 429" land ONLY here, never in cf_quick.log)
+#   cf_quick_url.txt   the fresh URL, written when the tunnel is up
+#   tailscale_url.txt  fallback URL (https://<machine>.<tailnet>.ts.net),
+#                      written only when the Tailscale fallback publishes
 #
 # Fast-fail (#129): if our own cloudflared exits without giving a URL (e.g.
 # Cloudflare's HTTP 429 quick-tunnel rate limit), the script skips the HTTP/2
 # retry and the 600s watcher instead of waiting on a dead process, and dumps
 # the stderr tail at the failure exit so the cause lands in cf_autostart.log.
+#
+# Tailscale fallback (#131, umbrella #128): every Cloudflare failure exit
+# (cloudflared.exe missing, fast-fail, or the 600s watcher timeout) hands over
+# to Start-TailscaleFallback, which serves 127.0.0.1:8000 to the tailnet via
+# `tailscale serve --bg 8000` (idempotent; tailnet-only - public exposure is
+# off the table per the security baseline), writes tailscale_url.txt and pushes
+# it to the phone via ntfy (same topic; the message body says it came via
+# Tailscale). The success path (quick-tunnel URL obtained) never touches
+# Tailscale.
 #
 # The URL is also pushed to the phone via ntfy (topic local_dots-thomas8717);
 # the push is best-effort - on failure the URL file remains the fallback.
@@ -31,6 +42,7 @@ $Cf      = Join-Path $Repo "cloudflared.exe"
 $Log     = Join-Path $Repo "cf_quick.log"
 $ErrLog  = Join-Path $Repo "cf_quick_err.log"
 $UrlFile = Join-Path $Repo "cf_quick_url.txt"
+$TsUrlFile = Join-Path $Repo "tailscale_url.txt"
 $NtfyTopic = "local_dots-thomas8717"
 
 # Targeted stop (NOT a blanket kill): only our own quick-tunnel cloudflared
@@ -115,14 +127,131 @@ function Get-TunnelUrl([int]$Seconds) {
 # 5) Best-effort push of the fresh URL to the phone via ntfy: the phone side
 # subscribes to https://ntfy.sh/local_dots-thomas8717 in the ntfy app; a
 # failed push never blocks the autostart flow (the URL file stays the fallback).
-function Send-NtfyPush([string]$PushUrl) {
+# $Message lets the caller label the URL source (quick tunnel vs Tailscale);
+# the topic stays fixed (#128 decision 2). Empty message = quick tunnel default.
+function Send-NtfyPush([string]$PushUrl, [string]$Message) {
+    if ([string]::IsNullOrWhiteSpace($Message)) {
+        $Message = "Local Dots quick tunnel is up: $PushUrl"
+    }
     try {
         Invoke-RestMethod -Method Post -Uri "https://ntfy.sh/$NtfyTopic" `
-            -Body "Local Dots quick tunnel is up: $PushUrl" -TimeoutSec 10 -ErrorAction Stop | Out-Null
+            -Body $Message -TimeoutSec 10 -ErrorAction Stop | Out-Null
         Write-Host "[OK] pushed URL to phone (ntfy topic: $NtfyTopic)"
     } catch {
-        Write-Host "[..] ntfy push failed (network issue?) - URL is still in $UrlFile"
+        Write-Host "[..] ntfy push failed (network issue?) - URL is still in the URL file"
     }
+}
+
+# Runs a tailscale subcommand and captures stdout+stderr plus the exit code.
+# Native stderr is merged into the pipeline (2>&1) so failure exits can dump a
+# tail; Out-String flattens the (possibly error-record) stream into plain text.
+# Never throws: callers decide what a non-zero exit means.
+function Invoke-Tailscale([string]$Exe, [string[]]$TailscaleArgs) {
+    $output = & $Exe @TailscaleArgs 2>&1
+    return [pscustomobject]@{
+        Output   = ($output | Out-String).Trim()
+        ExitCode = $LASTEXITCODE
+    }
+}
+
+# Prints the last N non-empty lines of captured command output (the stderr tail
+# that lands in cf_autostart.log via the bat redirection).
+function Write-OutputTail([string]$Text, [int]$Lines) {
+    $parts = $Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+    foreach ($p in ($parts | Select-Object -Last $Lines)) { Write-Host $p }
+}
+
+# Tailscale fallback segment (#131, umbrella #128): runs ONLY when the
+# Cloudflare segment failed (cloudflared.exe missing, fast-fail, or the 600s
+# watcher timed out without a URL). Publishes the local service to the tailnet
+# via `tailscale serve --bg 8000` - tailnet-only (WireGuard + account auth),
+# never public - writes tailscale_url.txt and pushes it via ntfy (same topic,
+# message body labels the source). Any failure logs the reason (with the
+# tailscale stderr tail) and exits 1: the machine keeps 127.0.0.1:8000 only.
+function Start-TailscaleFallback {
+    # 1) Locate the binary: installed path first, then PATH.
+    $exe = "C:\Program Files\Tailscale\tailscale.exe"
+    if (-not (Test-Path $exe)) {
+        $cmd = Get-Command tailscale -ErrorAction SilentlyContinue
+        if ($cmd) { $exe = $cmd.Source } else { $exe = $null }
+    }
+    if (-not $exe) {
+        Write-Host "[X] tailscale not installed - no Tailscale fallback possible"
+        exit 1
+    }
+
+    # 2) Wait for BackendState=Running (bounded: 12 x 5s = 60s, covers the
+    #    service/network not being up yet at boot). Stopped / NeedsLogin are
+    #    terminal: log the actual state and the fix, then abandon.
+    Write-Host "[..] Tailscale fallback: waiting for BackendState=Running (budget 60s) ..."
+    $state = ""
+    for ($i = 0; $i -lt 12; $i++) {
+        $status = Invoke-Tailscale $exe @("status", "--json")
+        if ($status.ExitCode -eq 0) {
+            try {
+                $state = [string](($status.Output | ConvertFrom-Json).BackendState)
+            } catch {
+                $state = ""
+            }
+        }
+        if ($state -eq "Running") { break }
+        if ($state -eq "Stopped") {
+            Write-Host "[X] tailscale BackendState=Stopped - service not running; start Tailscale (tray icon / 'tailscale up') then retry; abandoning fallback"
+            exit 1
+        }
+        if ($state -eq "NeedsLogin") {
+            Write-Host "[X] tailscale BackendState=NeedsLogin - not logged in; run 'tailscale up' / log in to the tailnet; abandoning fallback"
+            exit 1
+        }
+        Start-Sleep -Seconds 5
+    }
+    if ($state -ne "Running") {
+        Write-Host "[X] tailscale not Running after 60s (last state: '$state') - check the Tailscale service and login, then retry; abandoning fallback"
+        exit 1
+    }
+
+    # 3) Publish: serve 127.0.0.1:8000 to the tailnet (idempotent, safe to
+    #    repeat). Serve-only is a hard requirement - the security baseline
+    #    forbids public exposure of this machine.
+    $serve = Invoke-Tailscale $exe @("serve", "--bg", "8000")
+    if ($serve.ExitCode -ne 0) {
+        Write-Host "[X] 'tailscale serve --bg 8000' failed (exit $($serve.ExitCode)) - stderr tail:"
+        Write-OutputTail $serve.Output 10
+        exit 1
+    }
+
+    # 4) Resolve the URL: the HTTPS entry of 'tailscale serve status --json'
+    #    first (regex keeps it robust against JSON shape changes); if that
+    #    yields nothing, build https:// + Self.DNSName (the trailing dot of
+    #    the MagicDNS name is stripped).
+    $url = $null
+    $serveStatus = Invoke-Tailscale $exe @("serve", "status", "--json")
+    if ($serveStatus.ExitCode -eq 0) {
+        $m = [regex]::Match($serveStatus.Output, 'https://[a-zA-Z0-9\-.]+\.ts\.net')
+        if ($m.Success) { $url = $m.Value }
+    }
+    if (-not $url) {
+        $status = Invoke-Tailscale $exe @("status", "--json")
+        if ($status.ExitCode -eq 0) {
+            try {
+                $dns = ([string](($status.Output | ConvertFrom-Json).Self.DNSName)).TrimEnd(".")
+                if ($dns) { $url = "https://$dns" }
+            } catch { }
+        }
+    }
+    if (-not $url) {
+        Write-Host "[X] no Tailscale URL available (serve status and Self.DNSName both empty) - abandoning fallback"
+        exit 1
+    }
+
+    # 5) Success: write tailscale_url.txt (same treatment as cf_quick_url.txt)
+    #    and push it via ntfy (same topic; message body says Tailscale so the
+    #    two URL sources stay distinguishable on the phone).
+    Set-Content -Path $TsUrlFile -Value $url -Encoding ASCII
+    Write-Host "[OK] Tailscale serve URL: $url"
+    Write-Host "[OK] saved to $TsUrlFile"
+    Send-NtfyPush $url "Local Dots via Tailscale: $url"
+    exit 0
 }
 
 # 1.5) Network-readiness probe: at boot Wi-Fi may not be up yet. Try the
@@ -153,6 +282,9 @@ Write-Host "[LocalDots] quick-tunnel autostart"
 
 if (-not (Test-Path $Cf)) {
     Write-Host "[X] cloudflared.exe not found at $Cf"
+    # Cloudflare segment cannot run at all - hand over to the Tailscale
+    # fallback (#131); it exits 0 on success, 1 when it cannot publish.
+    Start-TailscaleFallback
     exit 1
 }
 
@@ -249,14 +381,16 @@ if ($Url) {
             exit 0
         }
     }
-    # Failure exit (fast-fail or 600s timeout): stays exit 1 - the Tailscale
-    # fallback segment is a later ticket (umbrella issue #128). Dump the
-    # cloudflared stderr tail so the real cause (e.g. "status 429") lands in
-    # cf_autostart.log via the bat redirection.
-    Write-Host "[X] Cloudflare segment failed - reason in the stderr tail above; fallback segment not yet wired (see umbrella issue #128)"
+    # Failure exit (fast-fail or 600s timeout): dump the cloudflared stderr
+    # tail first so the real cause (e.g. "status 429") lands in cf_autostart.log
+    # via the bat redirection, then hand over to the Tailscale fallback (#131).
+    # Start-TailscaleFallback exits 0 on success or 1 when it cannot publish -
+    # the machine keeps 127.0.0.1:8000 only and the script exits non-zero.
+    Write-Host "[X] Cloudflare segment failed - reason in the stderr tail below"
     Write-Host "[X] cloudflared stderr tail (cf_quick_err.log):"
     if (Test-Path $ErrLog) { Get-Content $ErrLog -Tail 20 }
     Write-Host "[X] cloudflared log tail (cf_quick.log):"
     if (Test-Path $Log) { Get-Content $Log -Tail 12 }
+    Start-TailscaleFallback
     exit 1
 }
