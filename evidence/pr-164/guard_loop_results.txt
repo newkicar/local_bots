@@ -1,0 +1,21 @@
+run 01: exit=0 | 2 passed, 1 warning in 14.60s
+run 02: exit=0 | 2 passed, 1 warning in 6.86s
+run 03: exit=0 | 2 passed, 1 warning in 7.79s
+run 04: exit=0 | 2 passed, 1 warning in 6.12s
+run 05: exit=0 | 2 passed, 1 warning in 6.58s
+run 06: exit=0 | 2 passed, 1 warning in 7.44s
+run 07: exit=0 | 2 passed, 1 warning in 7.80s
+run 08: exit=0 | 2 passed, 1 warning in 7.22s
+run 09: exit=0 | 2 passed, 1 warning in 6.51s
+run 10: exit=0 | 2 passed, 1 warning in 6.95s
+run 11: exit=0 | 2 passed, 1 warning in 7.30s
+run 12: exit=0 | 2 passed, 1 warning in 7.52s
+run 13: exit=0 | 2 passed, 1 warning in 7.14s
+run 14: exit=0 | 2 passed, 1 warning in 7.29s
+run 15: exit=0 | 2 passed, 1 warning in 6.80s
+run 16: exit=0 | 2 passed, 1 warning in 7.04s
+run 17: exit=0 | 2 passed, 1 warning in 7.31s
+run 18: exit=0 | 2 passed, 1 warning in 7.66s
+run 19: exit=0 | 2 passed, 1 warning in 8.63s
+run 20: exit=0 | 2 passed, 1 warning in 7.89s
+SUMMARY: 20/20 runs passed, 0 failed
