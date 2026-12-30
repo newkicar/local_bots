@@ -1,4 +1,4 @@
-# issue #4 §5 有界试点 bootstrap：隔离实例 + 独立端口，不触碰正式 factory 实例
+﻿# issue #4 §5 有界试点 bootstrap：隔离实例 + 独立端口，不触碰正式 factory 实例
 # 前置：gh 已认证；codex CLI 可用；uvicorn/fastapi 在 python 环境；测试仓克隆存在
 # 用法：pwsh .\pilot_bootstrap.ps1 [-TimeoutMin 25]
 param(

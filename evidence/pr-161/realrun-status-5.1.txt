@@ -1,0 +1,7 @@
+=== Local Dots Cloudflare 状态（只读）===
+[i ] cloudflared 进程未运行。
+[OK] 8000 仅 127.0.0.1 回环 LISTEN。
+[i ] 8788 未监听（mimo2codex 当前未运行；守卫通过）。
+[OK] 隧道配置 D:\Python Project\local_dots-wt-161\scripts\cloudflare_tunnel.json 无 8788/密钥类字段。
+[i ] 无凭据文件（命名隧道未 setup；quick 无需凭据）。
+[OK] 隧道自启入口存在: d:\uida0712\Start Menu\Programs\Startup\localdots_tunnel_autostart.bat
