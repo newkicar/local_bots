@@ -850,9 +850,11 @@ def test_wait_reason_new_code_end_to_end_gets_label():
 # ---------- #93：Agent 目录面板（消费票 02 端点 + #92 词表清单，零新后端） ----------
 
 def test_frontend_agent_catalog_markers():
-    """#93：Agent 目录面板——入口 tab + 面板容器（index.html）+ app.js 对 /api/agents
-    有真实消费（列表/审批/拒绝/启停，grep 可证）+ 状态标签消费词表清单字段；
-    静态 marker 守门。"""
+    """#93/#127：Agent 目录面板——入口 tab + 面板容器（index.html）+ app.js 对
+    /api/agents 有真实消费（列表/审批/拒绝/启停，grep 可证）+ 状态标签消费词表
+    清单字段；#127：操作按钮只按后端 actions 清单渲染（动作→按钮外观表 +
+    清单消费，清单缺失不渲染按钮）——静态 marker 守门，DOM 桩行为回归见
+    test_agent_catalog_panel_four_operations。"""
     with TestClient(create_app(_settings("web93agents"))) as c:
         html = c.get("/").text
         for marker in ('data-panel="agents"', 'id="panel-agents"', 'id="agent-list"',
@@ -861,8 +863,8 @@ def test_frontend_agent_catalog_markers():
         js = c.get("/app.js").text
         for marker in ('api("/api/agents")', "refreshAgents", "renderAgents", "agentCard",
                        "agentAction", "agentStatusLabel", "agentStatusLabels",
-                       'data-act="approve"', 'data-act="reject"',
-                       'data-act="enable"', 'data-act="disable"'):
+                       # #127：按钮按后端 actions 清单渲染（外观表 + 清单消费 + data-act 绑定）
+                       "AGENT_ACTION_BUTTONS", "a.actions", 'data-act="'):
             assert marker in js, marker
         css = c.get("/style.css").text
         assert ".agent-group-head" in css
@@ -885,7 +887,7 @@ _AGENT_PANEL_DRIVER_JS = r"""(async () => {
   const kids = box.children || [];
   const heads = kids.filter((k) => k.className.indexOf("agent-group-head") >= 0);
   const cards = kids.filter((k) => k.className.indexOf("agent-card") >= 0);
-  const grouped = heads.length === 3 && cards.length === 3;  // 三状态 → 三组头 + 三卡
+  const grouped = heads.length === 3 && cards.length === 4;  // 三状态 → 三组头 + 四卡（含无 actions 的 ghost 卡）
   const h0 = heads.length ? heads[0].innerHTML : "";
   const h2 = heads.length === 3 ? heads[2].innerHTML : "";
   const vocabLabel = h0.indexOf("待审批") >= 0;             // 登记码 → 中文（真清单，#112 后端发布）
@@ -894,12 +896,21 @@ _AGENT_PANEL_DRIVER_JS = r"""(async () => {
   const fallbackRaw = agentStatusLabel("never_registered_code") === "never_registered_code";
   const cardOf = (aid) => cards.find((c) => c.innerHTML.indexOf(aid) >= 0);
   const cNew = cardOf("codex:newone"), cWork = cardOf("codex:worker");
+  const cJarvis = cardOf("jarvis:default"), cGhost = cardOf("codex:ghost");
+  // 按钮只按后端 actions 清单渲染（#127）：清单内按钮齐备，清单外按钮不出现
   const newoneOps = !!cNew && cNew.innerHTML.indexOf('data-act="approve"') >= 0
     && cNew.innerHTML.indexOf('data-act="reject"') >= 0
     && cNew.innerHTML.indexOf('data-act="disable"') >= 0
     && cNew.innerHTML.indexOf('data-act="enable"') < 0;
   const workerToggle = !!cWork && cWork.innerHTML.indexOf('data-act="enable"') >= 0
     && cWork.innerHTML.indexOf('data-act="disable"') < 0;   // 已停用 → 开关位显「启用」
+  // #127 本单价值：available 内建（jarvis:default）清单无 approve → 不再显示
+  // 「审批通过」（再批必 409）；reject/启停仍在清单内照常渲染
+  const jarvisNoApprove = !!cJarvis && cJarvis.innerHTML.indexOf('data-act="approve"') < 0
+    && cJarvis.innerHTML.indexOf('data-act="reject"') >= 0
+    && cJarvis.innerHTML.indexOf('data-act="disable"') >= 0;
+  // fail-closed：无 actions 字段的卡片不渲染任何操作按钮（好过必败按钮）
+  const ghostFailClosed = !!cGhost && cGhost.innerHTML.indexOf("data-act=") < 0;
   // 四操作各打各的端点（agent_id 经 encodeURIComponent，冒号 → %3A，同 tasks/approvals 纪律）
   await agentAction("codex:newone", "approve");
   await agentAction("codex:newone", "reject");
@@ -908,30 +919,39 @@ _AGENT_PANEL_DRIVER_JS = r"""(async () => {
   const want = ["/api/agents/codex%3Anewone/approve", "/api/agents/codex%3Anewone/reject",
     "/api/agents/codex%3Aworker/disable", "/api/agents/jarvis%3Adefault/enable"];
   const opsOk = want.every((w) => posts.indexOf(w) >= 0);
-  process.stdout.write(JSON.stringify({ grouped, vocabLabel, disabledLabel, fallbackRaw, newoneOps, workerToggle, opsOk, posts }));
-  process.exit(grouped && vocabLabel && disabledLabel && fallbackRaw && newoneOps && workerToggle && opsOk ? 0 : 1);
+  process.stdout.write(JSON.stringify({ grouped, vocabLabel, disabledLabel, fallbackRaw, newoneOps, workerToggle, jarvisNoApprove, ghostFailClosed, opsOk, posts }));
+  process.exit(grouped && vocabLabel && disabledLabel && fallbackRaw && newoneOps && workerToggle && jarvisNoApprove && ghostFailClosed && opsOk ? 0 : 1);
 })().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e)); process.exit(2); });"""
 
 _AGENT_FIXTURE_JS = r"""const AGENTS_FIXTURE = [
   { agent_id: "codex:newone", engine: "codex", engine_profile_id: "newone", name: "New One",
     description: "user profile", source_scope: "user", source_id: "newone",
     invocation_mode: "delegated_only", discovery_status: "pending_review",
-    trust_state: "pending", override: {}, effective_status: "pending_review" },
+    trust_state: "pending", override: {}, effective_status: "pending_review",
+    actions: ["approve", "reject", "disable"] },
   { agent_id: "jarvis:default", engine: "jarvis", engine_profile_id: "default", name: "Jarvis 默认",
     source_scope: "builtin", source_id: "default", invocation_mode: "direct",
-    discovery_status: "available", trust_state: "trusted", override: {}, effective_status: "available" },
+    discovery_status: "available", trust_state: "trusted", override: {}, effective_status: "available",
+    actions: ["reject", "disable"] },
   { agent_id: "codex:worker", engine: "codex", engine_profile_id: "worker", name: "Codex Worker",
     source_scope: "builtin", source_id: "worker", invocation_mode: "delegated_only",
     discovery_status: "available", trust_state: "trusted",
     override: { enabled: false, alias: null, extra_capabilities: [], routing_priority: 0,
                 auto_route_allowed: false },
-    effective_status: "disabled" },
+    effective_status: "disabled",
+    actions: ["reject", "enable"] },
+  // #127 fail-closed 对照：故意不带 actions 字段（如旧后端/字段缺口）→ 无操作按钮
+  { agent_id: "codex:ghost", engine: "codex", engine_profile_id: "ghost", name: "Ghost",
+    source_scope: "user", source_id: "ghost", invocation_mode: "direct",
+    discovery_status: "available", trust_state: "pending", override: {}, effective_status: "available" },
 ];"""
 
 
 def test_agent_catalog_panel_four_operations():
-    """#93（DOM 桩 driver）：列表按状态分组渲染 + 审批/拒绝/启停四操作各打各的
-    /api/agents 端点；状态标签消费词表清单 agent_status_labels——#112 后端已真实
+    """#93/#127（DOM 桩 driver）：列表按状态分组渲染 + 审批/拒绝/启停四操作各打各的
+    /api/agents 端点 + 按钮只按后端 actions 清单渲染（#127）：available 内建不显
+    「审批通过」（再批必 409），无 actions 字段的卡片不渲染任何操作按钮
+    （fail-closed）；状态标签消费词表清单 agent_status_labels——#112 后端已真实
     发布七态，本测用真清单端到端验证「登记 → 发布 → 前端零改动渲染中文」；
     表外码如实回退原状态码（不造假标签）。"""
     node = shutil.which("node")
@@ -952,12 +972,14 @@ def test_agent_catalog_panel_four_operations():
     out = (proc.stdout or "").strip()
     assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
     rep = json.loads(out)
-    assert rep["grouped"], "list must render grouped by status (3 groups + 3 cards): " + out
+    assert rep["grouped"], "list must render grouped by status (3 groups + 4 cards): " + out
     assert rep["vocabLabel"], "registered status label must come from the real vocabulary manifest: " + out
     assert rep["disabledLabel"], "newly registered status (disabled) must render its Chinese label: " + out
     assert rep["fallbackRaw"], "unregistered status code must fall back to raw code: " + out
-    assert rep["newoneOps"], "agent card must carry approve/reject/disable actions: " + out
+    assert rep["newoneOps"], "pending_review agent card must carry approve/reject/disable actions: " + out
     assert rep["workerToggle"], "disabled agent toggle must offer enable: " + out
+    assert rep["jarvisNoApprove"], "available builtin must not offer approve (would 409): " + out
+    assert rep["ghostFailClosed"], "agent without actions must render no operation buttons (fail-closed): " + out
     assert rep["opsOk"], "four operations must hit their endpoints: " + out
 
 

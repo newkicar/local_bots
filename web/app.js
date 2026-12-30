@@ -819,8 +819,12 @@ H("btn-refresh-results").addEventListener("click", refreshResults);
    标签纪律（#92）：状态标签只经 /api/vocabulary 词表清单消费（agentStatusLabels
    ← 清单字段 agent_status_labels，后端登记处发布后前端零改动自动生效）；清单未
    发布该字段前如实回退原状态码，不手工镜像标签表（字段缺口见 PR #93，后端另单）。
-   操作按钮恒显：迁移合法性由后端状态机唯一裁决（非法迁移 409 → 提示），前端不
-   复制迁移表。POST /api/agents/sync（发现同步）不在本票四操作清单——同步入口
+   操作按钮按清单渲染（#127，取代原「操作按钮恒显」）：按钮只按后端发布的
+   a.actions 清单渲染（approve/reject/enable/disable，由 AGENT_STATUS_TRANSITIONS
+   与 override 位派生）；清单缺失/为空 → 不渲染任何操作按钮（fail-closed，好过
+   必败按钮）。迁移合法性仍由后端状态机唯一裁决（非法迁移 409 → 提示，守卫保留
+   为双保险），前端不复制迁移表、不判断状态。
+   POST /api/agents/sync（发现同步）不在本票四操作清单——同步入口
    未建，归后续（PR 已注明）。 ---------- */
 async function refreshAgents() {
   let d;
@@ -852,11 +856,26 @@ function renderAgents(agents) {
     for (const a of list) box.appendChild(agentCard(a));
   }
 }
+/* #127：动作 → 按钮外观唯一表（label/class）。动作清单本身由后端发布（a.actions，
+   由 AGENT_STATUS_TRANSITIONS 与 override 位派生）；前端只渲染、不判断状态、
+   不复制迁移表。表外动作码如实丢弃（后端只会发布上列四种）。 */
+const AGENT_ACTION_BUTTONS = {
+  approve: { label: "审批通过", cls: "primary" },
+  reject: { label: "拒绝", cls: "warn" },
+  enable: { label: "启用", cls: "primary agent-toggle" },
+  disable: { label: "停用", cls: "danger agent-toggle" },
+};
 function agentCard(a) {
   const card = document.createElement("div");
   card.className = "card agent-card";
   const st = a.effective_status || a.discovery_status || "unknown";
-  const off = st === "disabled";  // 启停为单一开关位：已停用显「启用」，否则显「停用」
+  // #127：按钮只按后端 actions 清单渲染；清单缺失/为空 → 不渲染任何操作按钮
+  // （fail-closed，好过必败按钮）。合法性仍由后端状态机/override 唯一裁决。
+  const acts = (Array.isArray(a.actions) ? a.actions : [])
+    .map((act) => [act, AGENT_ACTION_BUTTONS[act]])
+    .filter((pair) => !!pair[1]);
+  const buttons = acts.map(([act, b]) =>
+    '<button class="' + b.cls + '" data-act="' + act + '">' + b.label + "</button>").join("");
   card.innerHTML =
     '<div class="kv"><span class="status ' + esc(st) + '">' + esc(agentStatusLabel(st)) + "</span> " +
     "<b>" + esc(a.name || a.agent_id) + "</b> " +
@@ -867,17 +886,11 @@ function agentCard(a) {
     "　<b>调用</b> " + esc(a.invocation_mode || "—") +
     "　<b>信任</b> " + esc(a.trust_state || "—") + "</div>" +
     (a.description ? '<div class="kv muted">' + esc(a.description) + "</div>" : "") +
-    '<div class="actions">' +
-    '<button class="primary" data-act="approve">审批通过</button>' +
-    '<button class="warn" data-act="reject">拒绝</button>' +
-    (off
-      ? '<button class="primary agent-toggle" data-act="enable">启用</button>'
-      : '<button class="danger agent-toggle" data-act="disable">停用</button>') +
-    "</div>";
-  card.querySelector('[data-act="approve"]').addEventListener("click", () => agentAction(a.agent_id, "approve"));
-  card.querySelector('[data-act="reject"]').addEventListener("click", () => agentAction(a.agent_id, "reject"));
-  card.querySelector(".agent-toggle").addEventListener("click",
-    () => agentAction(a.agent_id, off ? "enable" : "disable"));
+    (buttons ? '<div class="actions">' + buttons + "</div>" : "");
+  for (const [act] of acts) {
+    card.querySelector('[data-act="' + act + '"]').addEventListener("click",
+      () => agentAction(a.agent_id, act));
+  }
   return card;
 }
 async function agentAction(agentId, act) {
