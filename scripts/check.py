@@ -5,31 +5,65 @@ Usage:
     python scripts/check.py --full
     python scripts/check.py --fast --tests tests/test_x.py
 
---fast: Ruff checker + complexity gate (if present) + targeted tests (if given)
+--fast: Ruff checker + architecture gate (import-linter) + complexity gate
+        (if present) + targeted tests (if given)
 --full: --fast + full pytest suite
 """
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+#: import-linter pin, identical to the CI install step (.github/workflows/ci.yml)
+IMPORT_LINTER_PIN = "import-linter==2.15"
 
-def run(label: str, cmd: list[str]) -> int:
+
+def run(label: str, cmd: list[str] | None) -> int:
+    if cmd is None:
+        # Only the architecture gate can resolve to None (import-linter
+        # missing). Fail loudly with install guidance: a silent skip would
+        # reopen the local-green-but-CI-red gap this script exists to close.
+        print(f"\n[check] {label}: import-linter is not installed", flush=True)
+        print(f"[check] {label}: install it with `python -m pip install {IMPORT_LINTER_PIN}`"
+              " (version pinned by CI) and re-run", flush=True)
+        return 1
     print(f"\n[check] {label}: {' '.join(cmd)}", flush=True)
     result = subprocess.run(cmd, cwd=ROOT, check=False)
     print(f"[check] {label}: exit {result.returncode}", flush=True)
     return result.returncode
 
 
-def planned_checks(full: bool, tests: list[str]) -> list[tuple[str, list[str]]]:
+def architecture_gate_cmd() -> list[str] | None:
+    """Resolve the import-linter CLI command, mirroring the CI `lint-imports` step.
+
+    Verified against import-linter 2.15 (2026-12-30): the package ships no
+    ``__main__``, so ``python -m importlinter`` fails; its entry point is the
+    ``lint-imports`` console script. Prefer the script of the current
+    interpreter's environment (``sysconfig`` resolves venv and system layouts),
+    then fall back to PATH -- the same bare command CI runs. Returns None when
+    neither is available; callers must fail loudly, never skip silently.
+    """
+    scripts_dir = Path(sysconfig.get_path("scripts"))
+    script = scripts_dir / ("lint-imports.exe" if os.name == "nt" else "lint-imports")
+    if script.is_file():
+        return [str(script)]
+    if shutil.which("lint-imports") is not None:
+        return ["lint-imports"]
+    return None
+
+
+def planned_checks(full: bool, tests: list[str]) -> list[tuple[str, list[str] | None]]:
     checker = ROOT / ".engineering-kit" / "python-style"
     ruff_cmd = ([sys.executable, str(checker)] if checker.is_file()
                 else [sys.executable, "-m", "ruff", "check", "."])
-    checks = [("ruff", ruff_cmd)]
+    checks = [("ruff", ruff_cmd), ("architecture-gate", architecture_gate_cmd())]
     gate = ROOT / "scripts" / "lint_gate.py"
     if gate.is_file():
         checks.append(("complexity-gate", [sys.executable, str(gate)]))
