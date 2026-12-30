@@ -246,6 +246,36 @@ def _scheduler(store, gw, wtm, tm, git, **kw):
     return FactoryScheduler(store, gw, wtm, tm, git_runner=git, submission=make_submission(tm), **kw)
 
 
+async def _await_factory_chain_done(store: FactoryStore,
+                                    chain_done: dict[str, asyncio.Event],
+                                    issue_ids: list[str], *,
+                                    timeout: float = 15.0) -> None:
+    """#142：事件等待工厂终态链收尾；超时仅兜底，正常路径由事件唤醒。
+
+    chain_done 事件由测试 _notify 包装器在 on_task_state（含
+    finish_dev_task 全链：push → PR → 身份复读 → issue 状态迁移）完整
+    返回后置位。任务状态先 commit 落库、随后才同步通知（task_manager
+    transition_task），因此「DB 里看到 completed」不代表链已跑完——
+    跨协程断言 issue 状态前必须等本事件，否则高负载下偶发读到
+    DEVELOPING（#142 竞态）。超时则打印实际状态与事件台账尾部助定位。
+    """
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(ev.wait() for ev in chain_done.values())),
+            timeout=timeout)
+    except TimeoutError:
+        parts = []
+        for iid in issue_ids:
+            got = await store.get_issue(iid)
+            evs = await store.list_events(object_ids=[iid], limit=8)
+            tail = [(e["kind"], e["from_state"], e["to_state"])
+                    for e in sorted(evs, key=lambda e: e["event_id"])]
+            parts.append(f"issue={iid} state={got['state'] if got else 'missing'} "
+                         f"events_tail={tail}")
+        raise AssertionError(
+            f"工厂终态链未在 {timeout}s 内收尾: " + "; ".join(parts)) from None
+
+
 # ============================================================
 # Box 1: Non-ready NOT dispatched
 # ============================================================
@@ -979,11 +1009,19 @@ class TestT10RollingConcurrency:
         i2 = await _make_ready_issue(store, gh_no=2)
 
         holder: dict[str, Any] = {}
+        # #142：工厂任务终态链收尾事件——_notify 在 on_task_state（含
+        # finish_dev_task 全链）完整返回后置位；替代旧「DB 见 completed
+        # 即断言 issue 状态」的时序猜测（状态先 commit 后通知，高负载下
+        # 断言落在链收尾之前 → issue 仍 DEVELOPING 的偶发失败）
+        chain_done: dict[str, asyncio.Event] = {}
 
         async def _notify(event: dict[str, Any]) -> None:
             sched = holder.get("sched")
             if sched is not None:
                 await sched.on_task_state(event)
+            done = chain_done.get(event.get("task_id"))
+            if done is not None and event.get("to") in ("completed", "failed"):
+                done.set()
 
         tm2 = TaskManager(tmp_dir / "tasks6.db", notify=_notify)
         await tm2.open()
@@ -1011,6 +1049,9 @@ class TestT10RollingConcurrency:
             res = await sched.poll()
             dispatched = [r["issue_id"] for r in res if r["dispatched"]]
             assert dispatched == [i1, i2]
+            for r in res:
+                if r["dispatched"]:
+                    chain_done[r["task_id"]] = asyncio.Event()
             all_ids = ([r["task_id"] for r in res if r["dispatched"]]
                        + [t["task_id"] for t in normal])
 
@@ -1025,6 +1066,11 @@ class TestT10RollingConcurrency:
                     await asyncio.sleep(0.05)
                 rows = [await tm2.get_task(t) for t in all_ids]
                 assert [r["status"] for r in rows] == ["completed"] * 10
+                # #142：终态链收尾事件等待——上面的状态循环只保证「执行
+                # 完成」（状态先于通知 commit 落库）；issue 状态与 PR 调用
+                # 断言必须等 finish_dev_task 全链真正跑完（正常路径由事件
+                # 即刻唤醒，超时兜底并打印实际状态 + 事件台账尾部）
+                await _await_factory_chain_done(store, chain_done, [i1, i2])
                 # 共享池语义（确定性断言）：8 普通 + 2 工厂任务全部由同一 Dispatcher
                 # 与单一引擎实例执行，工厂没有独立执行池。引擎 high_water 受机器 DB
                 # 争用的时序扩散影响（引擎启动时刻差可能超过 50ms 窗口），不作断言；
