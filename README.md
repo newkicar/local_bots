@@ -131,7 +131,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/health -Headers @{ Authorization = "
 | 任务 | 查看任务列表和详情：状态、结果、副作用清单。运行中的任务可点击「取消任务」 |
 | 审批 | 处理等待审批的任务。也可切换代审模式：手动、有限代审、YOLO 全放行 |
 | 结果 | 查看已完成任务的输出 |
-| Agent | 查看 Agent 目录：审批、拒绝、启动、停止 |
+| Agent | 查看和管理 Agent 目录：审批、拒绝、启停。字段与自定义 Agent 见第 10 节 |
 | 工厂 | 软件工厂的监控与控制。用法见第 9 节 |
 
 发任务的方法：在秘书输入框里用中文写指令，可以指定引擎（codex 或 jarvis）。默认引擎是 jarvis。要用 codex，必须在消息里写明。
@@ -227,6 +227,7 @@ powershell -File scripts\cloudflare_tunnel.ps1 run
 - 主分支验证失败时，系统触发熔断，停止派发该仓库的新任务。解除方法见 9.8。
 - 经秘书提交的请求，终态结果回推来源对话。其余请求只记录，不回推。
 - 清理器定期扫描已完成的工作区。默认只列出可删除项，实删要 9 项安全条件全部通过。
+- 每个环节的执行者登记在 Agent 目录里（captain 写代码、reviewer 评审、planner 规划、triage 分诊）。身份与配合关系见第 10 节。
 
 ### 9.2 前置条件
 
@@ -387,8 +388,66 @@ Issue 进入 BLOCKED 状态时，系统暂停该 Issue 并记录原因。你在 
 
 证据：`evidence/e2e-02/`，共 19 个文件，入口是 `INDEX.md`。机器完成 9 项自动能力。4 项操作员桥接与 1 项数据修正如实记录在 `INDEX.md`。
 
+### 9.13 测试战役与测试配置
+
+工厂面板的「测试战役」区显示战役列表。「手动触发战役」对指定提交跑一轮测试。合并后若仓库配置开了合并后审计，系统自动派一轮审计。
+
+仓库行的「测试配置」按钮打开每仓库的测试配置。配置按仓库保存，热生效，每次派战役时重读。
+
+- 维度：测试员写测试的角度，共 7 个。前 4 个（功能正确性、边界条件、异常与恢复、回归验证）默认开；并发与资源、集成验证、性能验证默认关，按仓库开。性能或并发即使开了，也只记「风险」，不直接定缺陷。
+- 合并后审计：PR 合并后自动跑一轮。默认开。
+- 合并前门禁：打开时，确认级 CRITICAL 缺陷阻断合并，HIGH 只警告。默认关。
+- 确认缺陷外化：打开时，确认的缺陷自动建 GitHub issue。默认开。
+- 滚动并发上限：测试流自己的并发额度，1 至 8，默认 2，不与开发流共享。
+- 用例预算：每个维度的用例数建议上限，默认 40，最大 500。
+
+测试员只许写测试代码和报告目录 `.swarm-test/`。越界改动该轮判无效。这道门靠机器查 diff，提示词只负责产出质量。
+
 ### 参考文档
 
 - `docs/factory-dev-guide.md`：写给开发者和 Agent 的工厂指南。
 - 设计基线：仓库根 `Local_Dots_Software_Factory_Implementation_Handoff_V1.0.md`。
 - 领域术语表：`CONTEXT.md`。
+
+## 10. Agent 目录
+
+Agent 目录是系统能执行的全部 Agent 的花名册。一张卡片一个 Agent，按状态分组显示。花名册由系统维护：内建 Agent 启动时写入，自定义 Agent 靠同步扫描目录发现并登记。
+
+### 10.1 一张卡片怎么读
+
+- 引擎：这个 Agent 使用的引擎和配置档。
+- 来源：`builtin` 是内建；`user` 是用户自定义；`project` 是从项目目录发现的。
+- 调用：`direct` 能直接当顶层执行体启动；`delegated_only` 只能接受上层 Agent 的委派调用，当顶层直接启动会返回错误。
+- 信任：`trusted` / `pending` / `revoked`。内建起步即 `trusted`；用户级和项目级起步 `pending`，审批通过后变 `trusted`。
+- 状态：只有 `available`（可用）进入路由候选。其余包括 `pending_review`（待审批）、`disabled`（已停用）、`rejected`（已拒绝）、`stale`（同步源缺失）、`unavailable`（发现失败）。
+
+### 10.2 四个按钮
+
+- 审批通过：把 `pending_review` 改成 `available`，同时把信任改成 `trusted`。
+- 拒绝：改成 `rejected`。
+- 停用 / 启用：一个开关。未停用显示「停用」，点击后状态变 `disabled`，按钮变「启用」。
+
+按钮恒显，点击是否合法由后端状态机裁决。非法操作返回 409。例如对已可用的 Agent 再点「审批通过」就触发这个错误。
+
+### 10.3 自定义 Agent
+
+系统不提供创建界面。自己写 TOML，靠同步登记。
+
+1. 用户级文件放 `$CODEX_HOME/agents/`（`$CODEX_HOME` 默认 `~/.codex`）；项目级文件放项目根目录的 `.codex/agents/`。项目级要求所属项目的信任为 `trusted`。
+2. 填全 3 个必填字段：`name`、`description`、`developer_instructions`。
+3. `name` 不用 `default`、`worker`、`explorer`。冲突时系统跳过该文件。
+4. 运行 `python -m app.cli agents sync` 触发一轮同步。
+5. 打开 Agent 目录，点「审批通过」。
+
+规则：
+
+- 系统只解析 TOML 元数据，绝不执行内容。TOML 损坏或缺必填字段时，系统跳过该文件并记录错误，不阻塞同目录其余文件。
+- 自定义 Agent 一律 `delegated_only`，只能接受上层 Agent 的委派调用。
+- 修改 TOML 后再次同步。文件 hash 变化且 Agent 已可用时，系统把它拉回 `pending_review` 重新审批。
+- 自动启用开关默认关闭。打开时新发现的 Agent 直接 `available`，跳过审批。两个环境变量是 `LD_AGENT_AUTO_ENABLE_USER_PROFILES` 和 `LD_AGENT_AUTO_ENABLE_PROJECT_PROFILES`。
+
+### 10.4 和工厂的关系
+
+工厂的角色以内建身份登记在这份目录里：captain 在 worktree 写代码，reviewer 只读评审，planner 只读规划，triage 只读分诊，测试战役另有 coordinator 和 tester。引擎前缀跟随 `LD_FACTORY_ENGINE`。
+
+工厂任务带 agent_id，走和秘书任务同一条路由与任务队列。某个身份被停用或不可用时，工厂派发在路由层被挡。
