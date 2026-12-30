@@ -503,6 +503,9 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
                 timeout=RECONCILE_TIMEOUT_S,
             )
         except TimeoutError:
+            # #164：崩溃前把 reconcile 步耗时写入 app.state 供测试与观测（崩溃即终止，
+            # 仅超期分支有值；与上方 CRITICAL 日志同口径）
+            app.state.reconcile_elapsed_s = time.perf_counter() - t1
             logger.critical(
                 "lifespan reconcile_on_startup 超限时 %.0fs，中止启动（崩溃→launcher 重启）",
                 RECONCILE_TIMEOUT_S,
@@ -529,6 +532,9 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
                 logger.exception("agent 启动 sync 失败（不阻断启动）")
             else:
                 logger.info("lifespan agent-sync 耗时 %.3fs", time.perf_counter() - t2)
+            # #164：无论成功/超时/异常，把 sync 步耗时写入 app.state 供测试与观测——
+            # 步级计时剥离 app 初始化开销（与上方日志同口径）
+            app.state.agent_sync_elapsed_s = time.perf_counter() - t2
         dispatcher.start()
         gate.start()
         janitor_stop = asyncio.Event()

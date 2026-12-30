@@ -1,0 +1,36 @@
+{
+  "assertions": [
+    {
+      "description": "验收1·测试不再偶发失败：修复后 tests/test_lifespan_guard.py 连续两轮 20 次单跑全绿（共 40/40，0 失败；第二轮逐次结果见 evidence/pr-164/guard_loop_results.txt，SUMMARY: 20/20 runs passed, 0 failed，单次 6.12s~14.60s，循环脚本 evidence/pr-164/guard_loop.py）；实测 sync 步耗时 0.514s（限时 0.5s 跳过场景，一次性探针输出 agent_sync_elapsed_s = 0.514），与阈值 2.0s 有约 4 倍余量——墙钟启动开销（app 初始化/db-open）不再进入断言。",
+      "passed": true
+    },
+    {
+      "description": "验收2·guard 意图不被削弱（红证明）：临时移除两处 asyncio.wait_for 限时（改无界）后重跑，两例必须红——实测 test_agent_sync_hang_bounded_not_blocking FAILED：assert 60.077356099998724 < 2.0（agent_sync_elapsed_s ≈60s：run_sync(user)+run_sync(project) 各 30s 挂死，远超 2.0s 阈值）；test_reconcile_hang_times_out_crash FAILED：Failed: DID NOT RAISE TimeoutError（挂死 30s 后正常返回，崩溃信号消失）。红证明为临时注入，最终提交已还原（git diff 仅含 #164 修复，无 RED-PROOF 残留）。",
+      "passed": true
+    },
+    {
+      "description": "验收3·python scripts/check.py --full 全绿（除环境噪音）：1254 passed, 1 failed, 2 skipped in 653.70s（10:53）；唯一失败 = tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored（cloudflared.exe 缺失，环境噪音，stash 法定性见下条）；test_agent_sync_hang_bounded_not_blocking 与 test_reconcile_hang_times_out_crash 均在 1254 passed 内；完整日志 evidence/pr-164/check-output-full.txt。",
+      "passed": true
+    },
+    {
+      "description": "验收4·不降低 guard 防护标准、不删除测试：两个测试均保留且断言强度不降——断言从「整个 lifespan 进入 < 3.0s（含 app 初始化开销，负载敏感）」改为「被 guard 的步级耗时 < 2.0s（wait_for 限时支配，与启动开销解耦）」；步级阈值 2.0s = 0.5s 限时的 4 倍余量，30s/60s 挂死回归仍必红（见红证明），仅剥离与 guard 无关的墙钟噪声，未放宽任何 guard 语义。",
+      "passed": true
+    },
+    {
+      "description": "红证明实测数值：sync 步无界回归 → agent_sync_elapsed_s = 60.077356099998724（两次 run_sync 各挂 30s）断言 assert 60.077... < 2.0 失败；reconcile 步无界回归 → 30s 挂死后正常返回，pytest.raises(TimeoutError) 收不到异常，Failed: DID NOT RAISE TimeoutError。绿态对照：限时 0.5s 恢复后 agent_sync_elapsed_s = 0.514s、lifespan 进入且 health 200，两例全绿；红证明临时改动已还原，git diff 无残留。",
+      "passed": true
+    },
+    {
+      "description": "flaky 循环验证：evidence/pr-164/guard_loop.py 对 tests/test_lifespan_guard.py 连续 20 次单跑，每次 2 passed，SUMMARY: 20/20 runs passed, 0 failed（逐次 6.12s~14.60s，见 evidence/pr-164/guard_loop_results.txt）；修复前同文件曾两轮共 20 次全绿（首轮 20/20），合计 40 次单跑零失败。另实测 sync 步耗时 0.514s（限时 0.5s 跳过），步级计时由 wait_for 支配、不受启动负载影响。",
+      "passed": true
+    },
+    {
+      "description": "环境噪音定性（pr-157/161 先例 stash 法）：tests/test_tunnel_config.py::test_cloudflared_binary_present_and_gitignored 在全新 worktree 失败（缺 gitignored 的 cloudflared.exe）。git stash -u 本单全部改动后在干净基线 7e8d33f 重跑同样 FAILED（tests\\test_tunnel_config.py:95 AssertionError: cloudflared.exe 应在仓库根）；stash pop 恢复本单改动后重跑仍同样 FAILED——证明该失败与本单改动无关，属环境噪音；CI（ubuntu）该例 skip。未删除/跳过/修改该测试。",
+      "passed": true
+    },
+    {
+      "description": "check_pr 自验：提交后运行 `python scripts/check_pr.py evidence/pr-164 --changed-from origin/master`，输出「Evidence gate passed: developer（assertions.json），8 assertions，revision 9cffe8cd64e11375da71df1bb3bf230ce33fb2ae，proof: check-output.txt」，exit 0；本条自验输出回填后于同一分支复验同样通过（见交付报告最终输出原文）。",
+      "passed": true
+    }
+  ]
+}

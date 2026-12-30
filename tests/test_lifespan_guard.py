@@ -8,11 +8,16 @@ LISTENING 会跳过重启 → 僵尸状态永久持续到人工干预。
 - agent sync provider 挂起 → 该步限时跳过（记日志继续启动），health 可达；
 - 重启核对挂起 → 限时超期直接崩（崩溃→launcher 重启；DB 状态是持久化
   输入可重入），绝不变成"端口听着但全挂"的僵尸。
+
+#164：guard 断言收窄到被 guard 的启动步本身（lifespan 把步级耗时写入
+app.state），不再断言"整个 lifespan 进入 < 3s"——总进入耗时混入 app 初始化、
+db-open 等与 guard 无关的开销，负载高时偶发越界（flaky）；步级耗时由
+wait_for 限时支配，与启动开销解耦。30s 挂死回归下步级耗时 ≈30s，仍远超
+阈值必红，guard 意图不削弱。
 """
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Any
 
 import pytest
@@ -25,7 +30,9 @@ from tests.fakes import FakeEngine
 from tests.test_api_skeleton import _headers, _settings, _submit
 from tests.test_reconcile import _restart_settings, _seed_running, _wait_running
 
-_MAX_ENTRY_S = 3.0  # 修后 lifespan 进入耗时上限（两处限时均被 monkeypatch 到 0.5s）
+# #164：guard 步级上限——两处限时均 monkeypatch 到 0.5s，取 4 倍余量；
+# 30s 挂死回归下步级耗时 ≈30s ≫ 2.0 必红，负载波动不影响步级计时。
+_MAX_STEP_S = 2.0
 
 
 class _HangProvider:
@@ -42,14 +49,13 @@ def test_agent_sync_hang_bounded_not_blocking(monkeypatch):
     """provider 挂起 → agent sync 限时内跳过（不阻断启动），lifespan 进入且 health 可达。"""
     monkeypatch.setattr(app_main, "AGENT_SYNC_TIMEOUT_S", 0.5)
     settings = _settings("lifespan-sync-hang")
-    t0 = time.perf_counter()
-    with TestClient(
-        create_app(settings, {"fake": FakeEngine()}, agent_sync_providers=[_HangProvider()])
-    ) as c:
-        entry_s = time.perf_counter() - t0
+    app = create_app(settings, {"fake": FakeEngine()}, agent_sync_providers=[_HangProvider()])
+    with TestClient(app) as c:
+        # health 可达 = lifespan 已完整进入（sync 步限时跳过未阻断启动）
         assert c.get("/api/health", headers=_headers()).status_code == 200
-    # 修前：lifespan 等 provider 睡满 30s；修后：限时 0.5s 跳过 → 进入 <3s
-    assert entry_s < _MAX_ENTRY_S
+    # #164：断言只反映被 guard 的 sync 步（app.state 记录，成功/超时/异常分支均写）：
+    # 限时 0.5s 跳过 → ≈0.5s；30s 挂死回归 → ≈30s ≫ 2.0 必红
+    assert app.state.agent_sync_elapsed_s < _MAX_STEP_S
 
 
 class _HangReconcileEngine(FakeEngine):
@@ -70,10 +76,9 @@ def test_reconcile_hang_times_out_crash(monkeypatch):
     _seed_running(settings, t["task_id"], t["runs"][0]["run_id"])
 
     monkeypatch.setattr(app_main, "RECONCILE_TIMEOUT_S", 0.5)
-    t0 = time.perf_counter()
-    with pytest.raises(TimeoutError), TestClient(
-        create_app(_restart_settings(settings), {"hang": _HangReconcileEngine()})
-    ):
+    app = create_app(_restart_settings(settings), {"hang": _HangReconcileEngine()})
+    with pytest.raises(TimeoutError), TestClient(app):
         pass
-    # 修前：lifespan 卡满 30s（或更久）才继续；修后：限时 0.5s 崩 → <3s
-    assert time.perf_counter() - t0 < _MAX_ENTRY_S
+    # #164：断言只反映被 guard 的 reconcile 步（崩溃前 app.state 记录）：
+    # 限时 0.5s 崩 → ≈0.5s；30s 挂死回归下无 TimeoutError，pytest.raises 已红
+    assert app.state.reconcile_elapsed_s < _MAX_STEP_S
