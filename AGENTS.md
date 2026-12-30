@@ -62,4 +62,6 @@ Single-context: `CONTEXT.md` + `docs/adr/` at the repo root, created lazily by `
 
 ## Python 代码规范
 
-- 改动 Python 代码后，运行 `python .engineering-kit/python-style` 检查。提交前会运行同一个检查，规则沿用项目中的 Ruff 配置。重复错误记入 `docs/RULES.md`，决策和例外记入 `docs/DECISION_LOG.tsv`。
+- 改动 Python 代码后，运行 `python scripts/check.py --fast`；涉及行为改动或交付前，运行 `python scripts/check.py --full`（或全量 pytest）。
+- `scripts/check.py` 内部串联 Ruff 检查器（`.engineering-kit/python-style`）与架构门禁（import-linter，契约 `.importlinter`），规则沿用项目中的 Ruff 配置；Agent 不需要单独跑旧入口。
+- 错误记入 `docs/agent-mistakes.md`（第一次出现即登记、第二次出现转化为自动检查，流程见该文件头部）；决策和例外记入 `docs/DECISION_LOG.tsv`。
