@@ -47,6 +47,26 @@ AGENT_STATUS_TRANSITIONS: dict[str, set[str]] = {
 INVOCATION_MODES = ("direct", "delegated_only", "default", "metadata_only")
 PROJECT_TRUST_STATES = ("pending", "trusted", "revoked")
 
+
+def _agent_actions(agent: dict[str, Any]) -> list[str]:
+    """#127：按 Agent 当前状态发布可行动作清单（前端只渲染清单内按钮）。
+
+    派生与 transition_agent 守卫同源（AGENT_STATUS_TRANSITIONS），消灭必然
+    409 的入口：approve ⇔ "available" 在当前状态的目标集，reject ⇔ "rejected"
+    在目标集。启停走 set_override 不经状态机、恒合法——随当前 override.enabled
+    位发布 enable/disable 之一（无 override 行 = 缺省启用），保持现语义。
+    """
+    allowed = AGENT_STATUS_TRANSITIONS.get(agent["discovery_status"], set())
+    actions: list[str] = []
+    if "available" in allowed:
+        actions.append("approve")
+    if "rejected" in allowed:
+        actions.append("reject")
+    override = agent.get("override") or {}
+    actions.append("disable" if override.get("enabled", True) else "enable")
+    return actions
+
+
 # 内建种子（能力矩阵审计结论，docs/agent-organization/01）：
 # Jarvis 无 profile API → 只有 default；Codex 0.170.0 无 --agent，内建 default=direct。
 # #51：opencode / cline 接入目录（沿用既有种子形态，幂等 upsert）；两者的 discovery
@@ -359,6 +379,9 @@ class AgentCatalog:
         else:
             d["override"] = {}
             d["effective_status"] = d["discovery_status"]
+        # #127：可行动作清单（get_agent/list_agents 共用 → 两个 GET 端点都带；
+        # 与 transition_agent 守卫同源，前端按清单渲染按钮，不再恒显必败入口）
+        d["actions"] = _agent_actions(d)
         return d
 
     async def get_agent(self, agent_id: str) -> dict[str, Any] | None:
