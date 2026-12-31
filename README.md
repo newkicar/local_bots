@@ -383,6 +383,7 @@ Issue 进入 BLOCKED 状态时，系统暂停该 Issue 并记录原因。你在 
 | `GET /api/factory/campaigns` | 战役列表 |
 | `GET /api/factory/testing/config` | 读取每仓库测试配置 |
 | `POST /api/factory/testing/config` | 写入每仓库测试配置 |
+| `POST /api/factory/external-agents/report` | 外部代理会话上报（见 9.14） |
 
 ### 9.12 验收状态（2026-12-17）
 
@@ -404,6 +405,68 @@ Issue 进入 BLOCKED 状态时，系统暂停该 Issue 并记录原因。你在 
 - 用例预算：每个维度的用例数建议上限，默认 40，最大 500。
 
 测试员只许写测试代码和报告目录 `.swarm-test/`。越界改动该轮判无效。这道门靠机器查 diff，提示词只负责产出质量。
+
+### 9.14 外部代理上报
+
+工厂流水线之外的代理（OpenCode、Qwen、手工脚本等）也可以进入同一监控台：调用受鉴权上报接口登记会话，监控台「代理」区即显示外部行，与工厂内部代理同屏、来源可区分（行上徽章显示上报来源）。外部上报只写外部会话台账，不推进工厂 Issue 状态机，不触发合并、审批或命令执行。
+
+接口：`POST /api/factory/external-agents/report`，Bearer Token 认证（与其余接口相同；token 只放 `Authorization` 头，不放请求体或 URL）。
+
+请求字段：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `session_id` | 是 | 会话幂等键（≤128 字符）。同一 `session_id` 重复上报只更新同一行 |
+| `source` | 是 | `opencode` / `codex` / `manual` |
+| `status` | 是 | `running` / `waiting` / `blocked` / `completed` / `failed` / `cancelled` |
+| `name` | 否 | 代理名（≤120 字符），显示用 |
+| `role` | 否 | 角色（≤120 字符） |
+| `repo_id` | 否 | 关联仓库（≤256 字符） |
+| `issue_number` / `pr_number` | 否 | 正整数 |
+| `current_action` | 否 | 当前动作短文本（≤120 字符）。只报动作，不报提示词、密钥、完整工具参数 |
+| `started_at` | 否 | 客户端自报开始时间（ISO-8601）。心跳时间以服务端为准 |
+
+响应只回 `session_id` / `status` / `last_heartbeat_at` / `expires_at`。
+
+生命周期用法：
+
+1. 开始干活：报 `status=running`（可带 `name`、`current_action`）。
+2. 阶段变化或干活期间：每 30–60 秒报一次心跳（裸 `status=running` 即可，身份字段自动保留）；阶段变化时更新 `current_action`。
+3. 结束：报终态 `completed` / `failed` / `cancelled`。终态行保留 24 小时（`LD_FACTORY_EXTERNAL_AGENT_RETENTION_MIN` 可配）后自动清理。
+4. 卡滞判定：`running` 会话心跳停跳超 30 分钟，监控台标「需要关注」；恢复上报后自动解除。`waiting` / `blocked` 是安静状态，不算卡滞。
+
+PowerShell 示例（token 从环境变量读，不落盘不打日志）：
+
+```powershell
+$env:LD_TOKEN = "你的 token"
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/factory/external-agents/report" `
+  -Headers @{ Authorization = "Bearer $env:LD_TOKEN" } `
+  -ContentType "application/json" `
+  -Body '{"session_id":"opencode-demo-1","source":"opencode","status":"running","name":"op-code","current_action":"写测试"}'
+```
+
+curl 示例：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/api/factory/external-agents/report" \
+  -H "Authorization: Bearer $LD_TOKEN" -H "Content-Type: application/json" \
+  -d '{"session_id":"opencode-demo-1","source":"opencode","status":"running","name":"op-code","current_action":"写测试"}'
+```
+
+拒绝口径：未带或带错 token → 401；字段缺失、枚举外取值、超长、类型不符、未知字段 → 422 且不落库。
+
+给外部代理的指令模板（贴进代理会话即可）：
+
+```text
+你在工作开始时、每个阶段变化时、以及工作期间每 30-60 秒，向
+http://127.0.0.1:8000/api/factory/external-agents/report 上报一次心跳：
+- 方法 POST，请求头 Authorization: Bearer <token>（token 由操作员单独给你，不要写进代码或日志）
+- 请求体 JSON：session_id 固定用你的会话标识；source 填 opencode 或 codex 或 manual；
+  status 填 running / waiting / blocked / completed / failed / cancelled 之一；
+  current_action 填一句当前动作短文本（不要填提示词、密钥或完整工具参数）。
+- 开始时 status=running 并带 name；结束时 status=completed（或 failed / cancelled）。
+上报响应只回 session_id / status / last_heartbeat_at / expires_at，收到即可，无需重试成功响应。
+```
 
 ### 参考文档
 
