@@ -322,9 +322,10 @@ def test_report_idempotent_single_row_with_updates() -> None:
         assert row["issue_number"] == 7
         assert row["pr_number"] == 3
         assert row["started_at"] == "2026-12-31T00:00:00Z"
-        # created_at 保留首报时间
-        assert row["created_at"] == r1.json()["last_heartbeat_at"] or \
-            row["created_at"] <= row["updated_at"]
+        # created_at 与首次上报时间精确相等（首报 INSERT 路径 created_at 与
+        # last_heartbeat_at 为同一服务端时间戳；upsert 误重置即偏离转红——
+        # 宽松 or 回退 created_at<=updated_at 在重置后恒真，防不住回归）
+        assert row["created_at"] == r1.json()["last_heartbeat_at"]
 
 
 def test_report_bare_heartbeat_keeps_last_action() -> None:
