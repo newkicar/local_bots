@@ -6,8 +6,14 @@ TaskManager、ApprovalGate 与 GitHubGateway，聚合工厂整体执行态势；
 MergeController/Janitor 的执行链路一律不动）。拿不到的部分
 （GitHub 不可达、任务缺失、时间戳不可解析）统一返回 Unknown/Unavailable，
 绝不填虚构状态。
+
+快照契约延伸（#166 子任务 1 / #167）：顶层 summary 汇总、issue 统一阶段
+（stage/stage_label/stage_index/waiting_reason/next_action）、agent 角色
+的 issue 归属/时间/关注原因（current_action 与 last_heartbeat_at 为心跳
+子任务 3 预留契约，现阶段恒 None，不按运行时长猜动作）。
 """
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -42,6 +48,86 @@ _ISSUE_STATE_LABELS: dict[str, str] = {
 
 _COMPLETED_STATES = {"DONE", "CLEANED"}
 _WAITING_STATES = {"WAITING_DEPENDENCY", "WAITING_CI", "NEEDS_REBASE"}
+
+# ---- issue 统一阶段（#167 子任务 1）----
+# stage 词表固定：planning|developing|pr|review|ci|merge|done|blocked|
+# paused|cancelled。stage_index 仅正常流水线六阶段取 0–5；done/blocked/
+# paused/cancelled 一律 None。映射表覆盖 KNOWN_ISSUE_STATES 全集
+# （store._ISSUE_TRANSITIONS 键 ∪ 终态，测试锁定防漂移）；未知态一律
+# 映射 blocked（fail-closed，不静默丢弃——原始 state 原样保留在简报）。
+_STAGE_LABELS: dict[str, str] = {
+    "planning": "规划",
+    "developing": "开发",
+    "pr": "开 PR",
+    "review": "评审",
+    "ci": "CI",
+    "merge": "合并",
+    "done": "完成",
+    "blocked": "阻塞",
+    "paused": "暂停",
+    "cancelled": "取消",
+}
+
+_STAGE_INDEX: dict[str, int | None] = {
+    "planning": 0,
+    "developing": 1,
+    "pr": 2,
+    "review": 3,
+    "ci": 4,
+    "merge": 5,
+    "done": None,
+    "blocked": None,
+    "paused": None,
+    "cancelled": None,
+}
+
+# state → (stage, waiting_reason, next_action)。waiting_reason 仅在 issue
+# 确实不在推进时非 None（口径与旧 `waiting` 字段 = _WAITING_STATES 一致，
+# 新旧字段语义不冲突）；next_action 只由状态机事实派生（规则表，
+# 不是模型猜测）。
+_STATE_STAGE: dict[str, tuple[str, str | None, str]] = {
+    "PLANNING": ("planning", None, "等待规划完成"),
+    "WAITING_DEPENDENCY": ("planning", "上游依赖", "等待上游依赖"),
+    "READY": ("planning", None, "等待派发"),
+    "CLAIMED": ("planning", None, "等待开发启动"),
+    "DEVELOPING": ("developing", None, "等待开发完成"),
+    "PR_OPEN": ("pr", None, "等待评审"),
+    "REVIEWING": ("review", None, "等待评审"),
+    "WAITING_CI": ("ci", "CI", "等待 CI"),
+    "NEEDS_FIX": ("developing", None, "等待修复"),
+    "MERGE_READY": ("merge", None, "等待合并"),
+    "NEEDS_REBASE": ("merge", "变基", "等待变基"),
+    "MERGING": ("merge", None, "合并中"),
+    "VERIFYING_BASE": ("merge", None, "校验基线"),
+    "DONE": ("done", None, "无"),
+    "CLEANUP_ELIGIBLE": ("done", None, "等待清理"),
+    "CLEANED": ("done", None, "无"),
+    "PAUSED": ("paused", None, "等待恢复"),
+    "BLOCKED": ("blocked", None, "需要解除阻塞"),
+    "CANCELLED": ("cancelled", None, "无"),
+    "INTEGRATION_FAILED": ("blocked", None, "需要解除阻塞"),
+}
+
+
+def _stage_view(state: str | None) -> dict[str, Any]:
+    """issue 主态 → 统一阶段视图（纯函数，#167 子任务 1）。
+
+    未知态（含 None）一律映射 blocked：stage_index=None、
+    next_action="需要解除阻塞"；原始 state 由调用方原样保留，不丢弃。
+    """
+    mapped = _STATE_STAGE.get(state)
+    if mapped is None:
+        stage, waiting_reason = "blocked", None
+        next_action = "需要解除阻塞"
+    else:
+        stage, waiting_reason, next_action = mapped
+    return {
+        "stage": stage,
+        "stage_label": _STAGE_LABELS[stage],
+        "stage_index": _STAGE_INDEX[stage],
+        "waiting_reason": waiting_reason,
+        "next_action": next_action,
+    }
 
 _TASK_STATE_LABELS: dict[str, str] = {
     "queued": "排队中",
@@ -268,6 +354,118 @@ def _role_entry(role: str, task_id: str, task: dict | None) -> dict:
     return entry
 
 
+# ---------- #167 子任务 1：角色时间/关注原因 与 顶层 summary ----------
+
+def _gated_ts(value: str | None) -> str | None:
+    """时间戳：可解析 → 返回原值；缺失/不可解析 → None（不猜、
+    不拿当前时间冒充）。"""
+    return value if _parse_iso(value) is not None else None
+
+
+def _earliest_run_start(task: dict[str, Any] | None) -> str | None:
+    """角色开始时间 = runs 中最早的非空 started_at（该角色首次启动；
+    tasks 表无 started_at 列，启动事实只在 runs）；任务缺失 / 无可解析
+    run → None。返回最早那条的原值。"""
+    runs = (task or {}).get("runs")
+    if not isinstance(runs, list):
+        return None
+    best: str | None = None
+    best_dt: datetime | None = None
+    for r in runs:
+        if not isinstance(r, dict):
+            continue
+        parsed = _parse_iso(r.get("started_at"))
+        if parsed is None:
+            continue
+        if best_dt is None or parsed < best_dt:
+            best_dt, best = parsed, r.get("started_at")
+    return best
+
+
+def _elapsed_seconds(now: datetime, started_at: str | None) -> int | None:
+    """开始至今的时长（整秒）；开始时间缺失/不可解析 → None（不猜）。"""
+    parsed = _parse_iso(started_at)
+    if parsed is None:
+        return None
+    return int((now - parsed).total_seconds())
+
+
+def _attention_reason(status: str | None, stalled: bool | None,
+                      task_missing: bool) -> str | None:
+    """关注原因枚举词（#167 子任务 1）；None = 无需关注。
+
+    优先级（具体事实先于通用卡滞）：unknown_task > waiting_approval >
+    failed > unknown_time > stalled。unknown_time = 任务仍在活动状态但
+    台账时间缺失/不可解析，无法判定死活（不猜，attention 仍为 true）。
+    """
+    if task_missing:
+        return "unknown_task"
+    if status == "waiting-approval":
+        return "waiting_approval"
+    if status == "failed":
+        return "failed"
+    if stalled is None:
+        return "unknown_time"
+    if stalled is True:
+        return "stalled"
+    return None
+
+
+def _issue_title(request: dict | None, gh_no: int | None) -> str | None:
+    """issue 标题：经 request 的 plan_json 与 issues_created 位置对应
+    取得（intake.create_issues 按同序建 issue，issues_created[k] ↔
+    plan.issues[k].title）；无 request 的发现类 issue、JSON 非法、
+    位置越界 → None（不猜）。"""
+    if request is None or gh_no is None:
+        return None
+    try:
+        plan = json.loads(request.get("plan_json") or "{}")
+        nums = json.loads(request.get("issues_created") or "[]")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(plan, dict) or not isinstance(nums, list):
+        return None
+    items = plan.get("issues")
+    if not isinstance(items, list):
+        return None
+    for idx, no in enumerate(nums):
+        if no == gh_no and idx < len(items):
+            item = items[idx]
+            title = item.get("title") if isinstance(item, dict) else None
+            return str(title) if title else None
+    return None
+
+
+def _summary(briefs: list[dict], agents: list[dict], repos: list[dict],
+             now: datetime) -> dict[str, Any]:
+    """顶层汇总（纯函数，#167 子任务 1；口径由单测锁定）。
+
+    - running_agents：任务状态 == "running" 的 agent 角色数（按角色计，
+      同一 issue 多角色分别计；queued / waiting-approval 不算运行中）；
+    - active_issues：处于正常流水线（stage_index 0–5）的 issue 数
+      （issue 只计一次；done/blocked/paused/cancelled 不计）；
+    - attention_count：attention=True 的 agent 角色数（口径同角色
+      attention_reason）；
+    - waiting_ci_or_review：stage ∈ {review, ci} 的 issue 数；
+    - breaker_active：任一可见项目主分支熔断（与 status() 同口径：
+      对话视图随可见行聚合）；
+    - generated_at：快照生成时间（与顶层字段同值）。
+    """
+    return {
+        "running_agents": sum(
+            1 for row in agents for r in row["roles"]
+            if r["status"] == "running"),
+        "active_issues": sum(
+            1 for b in briefs if b["stage_index"] is not None),
+        "attention_count": sum(
+            1 for row in agents for r in row["roles"] if r["attention"]),
+        "waiting_ci_or_review": sum(
+            1 for b in briefs if b["stage"] in ("review", "ci")),
+        "breaker_active": any(r["integration_breaker"] for r in repos),
+        "generated_at": now.isoformat(),
+    }
+
+
 # ---------- 恢复呈现（#38 子单 D；纯函数、只读、脱敏） ----------
 
 def _safe_cause(value: Any) -> str | None:
@@ -412,7 +610,11 @@ class FactoryDashboard:
     async def snapshot(
             self, *, conversation_id: str | None = None,
             now: datetime | None = None) -> dict[str, Any]:
-        """全量（或对话圈定）监控快照。"""
+        """全量（或对话圈定）监控快照。
+
+        summary / agents 一律基于同一圈定口径的 briefs 聚合：
+        conversation 视图不混入其他对话的计数（#167）。
+        """
         now = now or datetime.now(UTC)
         bundle = await self._gather(conversation_id)
         cache: dict[str, Any] = {}
@@ -422,12 +624,13 @@ class FactoryDashboard:
         prs = await self._prs_view(bundle["merges"], briefs)
         worktrees = await self._worktrees_view(
             bundle["worktrees"], bundle["issues_by_id"])
-        agents = await self._agents_view(briefs, cache, now)
+        agents = await self._agents_view(briefs, cache, now, bundle)
         repos = await self._repos_view(bundle, conversation_id)
         return {
             "generated_at": now.isoformat(),
             "conversation": conversation_id,
             "stall_threshold_min": self._stall_after_min,
+            "summary": _summary(briefs, agents, repos, now),
             "event_coverage":
                 "truncated" if bundle["truncated"] else "complete",
             "repos": repos,
@@ -823,6 +1026,8 @@ class FactoryDashboard:
                                  issue["issue_id"], []))
         dev_task = await self._dev_fields(pool, cache)
         review_task = self._review_fields(pool)
+        waiting_view = _waiting_view(pool, now, self._stall_after_min)
+        stage_view = _stage_view(issue.get("state"))
         return {
             "issue_id": issue["issue_id"],
             "repo_id": issue["repo_id"],
@@ -847,8 +1052,14 @@ class FactoryDashboard:
             "head_sha": review_task["head_sha"],
             "upstreams": self._upstreams(issue, bundle),
             "blocked_evidence": _blocked_evidence(pool),
-            "waiting_view": _waiting_view(
-                pool, now, self._stall_after_min),
+            "stage": stage_view["stage"],
+            "stage_label": stage_view["stage_label"],
+            "stage_index": stage_view["stage_index"],
+            "last_event_at": (waiting_view["last_event_at"]
+                              if waiting_view else None),
+            "waiting_reason": stage_view["waiting_reason"],
+            "next_action": stage_view["next_action"],
+            "waiting_view": waiting_view,
             "recovery": recovery_view(issue, pool),
         }
 
@@ -931,25 +1142,33 @@ class FactoryDashboard:
 
     # ---------- agent 角色视图 ----------
     async def _agents_view(self, briefs: list[dict], cache: dict,
-                           now: datetime) -> list[dict]:
+                           now: datetime,
+                           bundle: dict[str, Any]) -> list[dict]:
         """agent 视图：每行一个至少带一个角色（planner / dev /
-        reviewer）的 issue；无角色的 issue 不出现。"""
+        reviewer）的 issue；无角色的 issue 不出现。issue 归属字段
+        （issue_number / issue_title）逐角色携带；标题取不到 → None
+        （#167 子任务 1）。"""
         rows: list[dict] = []
         for b in briefs:
+            request = (bundle["requests_by_id"].get(b["request_id"])
+                       if b["request_id"] else None)
+            gh_no = b["gh_issue_number"]
+            title = _issue_title(request, gh_no)
             roles: list[dict] = []
             if b["planner_task_id"]:
                 t = await self._load_task(b["planner_task_id"], cache)
-                roles.append(
-                    self._agent_row("planner", b["planner_task_id"], t, now))
+                roles.append(self._agent_row(
+                    "planner", b["planner_task_id"], t, now, gh_no, title))
             if b["dev_task"].get("task_id"):
                 t = await self._load_task(b["dev_task"]["task_id"], cache)
-                roles.append(
-                    self._agent_row("dev", b["dev_task"]["task_id"], t, now))
+                roles.append(self._agent_row(
+                    "dev", b["dev_task"]["task_id"], t, now, gh_no, title))
             if b["review_task"].get("task_id"):
                 t = await self._load_task(
                     b["review_task"]["task_id"], cache)
                 roles.append(self._agent_row(
-                    "reviewer", b["review_task"]["task_id"], t, now))
+                    "reviewer", b["review_task"]["task_id"], t, now,
+                    gh_no, title))
             if not roles:
                 continue
             rows.append({
@@ -963,10 +1182,20 @@ class FactoryDashboard:
         return rows
 
     def _agent_row(self, role: str, task_id: str,
-                   task: dict[str, Any] | None,
-                   now: datetime) -> dict[str, Any]:
+                   task: dict[str, Any] | None, now: datetime,
+                   issue_number: int | None,
+                   issue_title: str | None) -> dict[str, Any]:
         """单角色行：状态 / agent / 审批挂起 + 卡滞判定
-        （非 active → False；active 但无时间戳 → None；否则比阈值）。"""
+        （非 active → False；active 但无时间戳 → None；否则比阈值）
+        + #167 子任务 1 契约字段。
+
+        时间字段只取任务台账事实：started_at = runs 最早非空
+        started_at（该角色首次启动），updated_at / last_activity_at =
+        任务台账 updated_at（子任务 3 接心跳后 last_activity_at 改由
+        心跳时间承担）；缺失/不可解析 → None，不拿当前时间冒充。
+        current_action / last_heartbeat_at 为子任务 3 预留契约，现阶段
+        恒 None（不按运行时长猜动作）。
+        """
         entry = _role_entry(role, task_id, task)
         if entry["status"] not in _ACTIVE_TASK_STATES:
             entry["stalled"] = False
@@ -975,6 +1204,23 @@ class FactoryDashboard:
         else:
             entry["stalled"] = _stalled(
                 now, task["updated_at"], self._stall_after_min)
+        started = _earliest_run_start(task)
+        updated = _gated_ts((task or {}).get("updated_at"))
+        reason = _attention_reason(
+            entry["status"], entry["stalled"], task is None)
+        entry.update({
+            "issue_number": issue_number,
+            "issue_title": issue_title,
+            "source": "factory",
+            "started_at": started,
+            "updated_at": updated,
+            "elapsed_seconds": _elapsed_seconds(now, started),
+            "last_activity_at": updated,
+            "attention": reason is not None,
+            "attention_reason": reason,
+            "current_action": None,
+            "last_heartbeat_at": None,
+        })
         return entry
 
     # ---------- worktree 视图 ----------
