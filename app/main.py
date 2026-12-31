@@ -317,6 +317,13 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     factory_git_runner: GitRunner | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
+    # #175 弱点 2：LD_API_TOKEN 空/纯空白 → 拒绝启动（fail-closed）。此前空 token
+    # 让共享 _auth 静默放行所有无凭证请求（#170 审查实测 200 + 落库）；校验置于
+    # create_app 最前（早于建库/建目录等副作用），uvicorn app.main:app 导入期即失败。
+    if not settings.ld_api_token.strip():
+        raise RuntimeError(
+            "LD_API_TOKEN 为空或纯空白：拒绝启动（#175 fail-closed）。"
+            "请在 .env 配置非空 LD_API_TOKEN 后重启。")
     settings.ld_data_dir.mkdir(parents=True, exist_ok=True)
     settings.ld_workspace_dir.mkdir(parents=True, exist_ok=True)
     # 粗粒度黑名单文件缺省初始化（[]）；运行期追加即时生效（permissions.Blacklist 每次重读）
@@ -768,6 +775,19 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     app.state.factory_breaker = breaker      # #82 单实例接线（breaker-clear 路由）
 
     async def _auth(request: Request) -> None:
+        """#175 弱点 1：只认 Authorization: Bearer 头，不再回退 ?token= 查询参数。
+
+        token 进 URL 会留痕于 uvicorn 访问日志、反向代理日志、浏览器历史等
+        渠道；查询参数回退仅 SSE 路由需要（EventSource 设不了请求头），
+        由 _auth_sse 单独承载。"""
+        header = request.headers.get("authorization", "")
+        got = header[7:].strip() if header.lower().startswith("bearer ") else None
+        if got is None or got != settings.ld_api_token:
+            raise HTTPException(status_code=401, detail="missing or invalid token")
+
+    async def _auth_sse(request: Request) -> None:
+        """#175：SSE 路由（/api/events）专用——EventSource 不能设请求头，
+        保留 ?token= 查询参数回退（头优先，无头时才读查询参数）；其余接口一律 _auth。"""
         header = request.headers.get("authorization", "")
         got = (
             header[7:].strip()
@@ -778,6 +798,7 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
             raise HTTPException(status_code=401, detail="missing or invalid token")
 
     auth = Depends(_auth)
+    auth_sse = Depends(_auth_sse)
 
     @app.post("/api/tasks", status_code=201, dependencies=[auth])
     async def submit_task(body: SubmitTask) -> dict[str, Any]:
@@ -1150,9 +1171,9 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
         """#170 外部代理受鉴权上报（OpenCode/Qwen 等进入同一监控台）。
 
         复用既有 Bearer 鉴权（未鉴权/错误 token → 401，不新增免鉴权入口；
-        token 传输纪律同全站：Authorization 头，既有鉴权亦容 ?token= 查询
-        参数但文档示例一律不用）；字段校验失败 → 422 且不落库（未知字段
-        同拒——token 塞 body 等形态一律拒绝）；响应只回
+        token 只经 Authorization 头传输——#175 起 ?token= 查询参数回退仅限
+        SSE 路由 /api/events，本接口拒绝）；字段校验失败 → 422 且不落库
+        （未知字段同拒——token 塞 body 等形态一律拒绝）；响应只回
         session_id/status/last_heartbeat_at/expires_at，不回显敏感输入；
         last_heartbeat_at 以服务端时间为权威值（不信任客户端时钟）。
         同一 session_id 重复上报 = 更新（幂等）；终态保留可配置时长后
@@ -1383,7 +1404,7 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
             kinds=kind_list, limit=limit)
         return {"events": rows}
 
-    @app.get("/api/events", dependencies=[auth])
+    @app.get("/api/events", dependencies=[auth_sse])  # #175：SSE 专用，保留 ?token= 回退
     async def events() -> StreamingResponse:
         q = hub.subscribe()
 
