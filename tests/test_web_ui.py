@@ -992,8 +992,8 @@ def test_agent_catalog_panel_four_operations():
 # 徽章数据流：refreshFactory 并行读既有 GET /api/factory/repo/autonomy（不加新后端）
 # → factoryRow 渲染徽章；切换档位后刷新即更新；表外码如实回退；读取失败不渲染。
 # driver 内将 refreshFactoryDashboard / refreshFactoryCampaigns 置 no-op：两者属
-# 兄弟子系统（监控台/战役区，目标元素不在最小 DOM 桩内），与徽章数据流无关，
-# 隔离掉以免最小桩下的无关 unhandled rejection 掩盖本用例断言。
+# 兄弟子系统（监控台/战役区），与徽章数据流无关（#168 起 factory-dashboard 容器
+# 已入最小 DOM 桩，隔离仍保留：避免无关刷新路径掩盖本用例断言）。
 _TIER_BADGE_DRIVER_JS = r"""(async () => {
   refreshFactoryDashboard = async () => {};
   refreshFactoryCampaigns = async () => {};
@@ -1742,3 +1742,177 @@ def test_factory_issue_detail_expansion_survives_refresh():
     rep = json.loads(out)
     for k, v in rep.items():
         assert v, "issue detail expansion check failed: " + k + " -> " + out
+
+
+# ---------- #168 验证修复：title 属性引号逃逸（esc 纯字符串转义）+ 过期失败不挂横幅 ----------
+# 恶意值注入 agent_id / issue_title / 分支 / 路径：渲染后不得产生属性逃逸
+# （onmouseover=" / " onload 等事件属性形态不出现），title 值以转义形态完整保留；
+# 同时锁定 issue_number=null（「无关联 Issue」）与 issue_title=null（仅编号）两条路径。
+_FACTORY_ESC_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  const EVIL_ID = 'x" onmouseover="alert(1)';
+  const EVIL_TITLE = '标题" onload="x';
+  const EVIL_BRANCH = 'feature/x" onmouseover="alert(1)';
+  const EVIL_WT_BRANCH = 'feature/wt" onload="x';
+  const EVIL_PATH = 'D:\\ws\\" onmouseover="x';
+  const snap = Object.assign({}, FDASH_SNAP, {
+    agents: [
+      { issue_id: "iss-dev", state: "DEVELOPING", state_label: "开发中", active: true,
+        roles: [
+          { role: "dev", task_id: "t1", status: "running", status_label: "运行中",
+            agent_id: EVIL_ID, stalled: false, issue_number: 101,
+            issue_title: EVIL_TITLE, source: "factory",
+            started_at: null, updated_at: null, elapsed_seconds: null,
+            last_activity_at: null, attention: false, attention_reason: null,
+            current_action: null, last_heartbeat_at: null },
+          { role: "dev", task_id: "t2", status: "running", status_label: "运行中",
+            agent_id: "codex:plain-2", stalled: false, issue_number: null,
+            issue_title: null, source: "factory",
+            started_at: null, updated_at: null, elapsed_seconds: null,
+            last_activity_at: null, attention: false, attention_reason: null,
+            current_action: null, last_heartbeat_at: null },
+          { role: "dev", task_id: "t3", status: "running", status_label: "运行中",
+            agent_id: "codex:plain-3", stalled: false, issue_number: 202,
+            issue_title: null, source: "factory",
+            started_at: null, updated_at: null, elapsed_seconds: null,
+            last_activity_at: null, attention: false, attention_reason: null,
+            current_action: null, last_heartbeat_at: null },
+        ] },
+    ],
+    issues: [Object.assign({}, FDASH_SNAP.issues[0], {
+      dev_task: Object.assign({}, FDASH_SNAP.issues[0].dev_task, { branch: EVIL_BRANCH }),
+    })],
+    worktrees: [Object.assign({}, FDASH_SNAP.worktrees[0], {
+      branch: EVIL_WT_BRANCH, path: EVIL_PATH,
+    })],
+  });
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return { ok: true, status: 200, json: async () => snap };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const box = document.getElementById("factory-dashboard");
+  await refreshFactoryDashboard();
+  // 收集全部 innerHTML（app.js 侧已 esc 的形态）——属性逃逸检查只针对它
+  const allHtml = [];
+  const walk = (el) => {
+    if (el._html) allHtml.push(el._html);
+    (el.children || []).forEach(walk);
+  };
+  walk(box);
+  const joined = allHtml.join("\n");
+  // 注入形态不得出现：事件属性需要未转义的引号成对；转义后是 &quot;，形态被破坏
+  const noEscape = joined.indexOf('onmouseover="') < 0
+    && joined.indexOf('" onmouseover') < 0
+    && joined.indexOf('onload="') < 0
+    && joined.indexOf('" onload') < 0;
+  // title 值完整保留为原文（转义形态）：agent_id / issue_title / 分支 / worktree 分支与路径
+  const titleKept = joined.indexOf('title="x&quot; onmouseover=&quot;alert(1)"') >= 0
+    && joined.indexOf('title="标题&quot; onload=&quot;x"') >= 0
+    && joined.indexOf('title="feature/x&quot; onmouseover=&quot;alert(1)"') >= 0
+    && joined.indexOf('title="feature/wt&quot; onload=&quot;x"') >= 0
+    && joined.indexOf('title="D:\\ws\\&quot; onmouseover=&quot;x"') >= 0;
+  const text = _fdashAllText(box);
+  // NOTES-4：issue_number=null → 「无关联 Issue」；issue_title=null → 仅编号不崩
+  const noIssueCopy = text.indexOf("无关联 Issue") >= 0;
+  const numberOnlyCopy = text.indexOf("#202") >= 0;
+  const clean = text.indexOf("undefined") < 0 && text.indexOf("NaN") < 0;
+  const ok = noEscape && titleKept && noIssueCopy && numberOnlyCopy && clean;
+  process.stdout.write(JSON.stringify({ noEscape, titleKept, noIssueCopy, numberOnlyCopy, clean }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_dashboard_escapes_quotes_in_attributes():
+    """#168 验证修复（DOM 桩 driver）：esc() 纯字符串转义引号（" 与 '）后，
+    动态值进 title 属性不再可被引号逃逸——恶意 agent_id / issue_title / 分支 /
+    路径渲染后无事件属性形态（onmouseover=" / " onload 等），title 值以转义形态
+    完整保留；同时锁定 issue_number=null（「无关联 Issue」）与 issue_title=null
+    （仅编号）两条渲染路径；全程无 undefined/NaN。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168esc")
+    d = os.path.join(BASE, "dom-fdash-esc")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_ESC_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "quote-escape check failed: " + k + " -> " + out
+
+
+_FACTORY_STALE_FAIL_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  const pending = [];
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return new Promise((res) => pending.push(res));
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const box = document.getElementById("factory-dashboard");
+  const text = () => _fdashAllText(box);
+  // 阶段一：旧请求（seq=1）后失败，新请求（seq=2）先成功——旧失败不得挂横幅
+  const p1 = refreshFactoryDashboard();
+  const p2 = refreshFactoryDashboard();
+  pending[1]({ ok: true, status: 200, json: async () => FDASH_SNAP });
+  await p2;
+  pending[0]({ ok: false, status: 500, text: async () => "boom" });
+  await p1;
+  const t = text();
+  const dataKept = t.indexOf("开发任务甲") >= 0;
+  const staleNoBanner = t.indexOf("刷新失败") < 0 && t.indexOf("首次加载即失败") < 0;
+  // 阶段二：最新请求（seq=3）真失败——横幅必须出现（守卫不得误伤正常失败提示）
+  const p3 = refreshFactoryDashboard();
+  pending[2]({ ok: false, status: 500, text: async () => "boom" });
+  await p3;
+  const t2 = text();
+  const latestBanner = t2.indexOf("刷新失败") >= 0 && t2.indexOf("最后成功时间") >= 0;
+  const clean = t2.indexOf("undefined") < 0 && t2.indexOf("NaN") < 0;
+  const ok = dataKept && staleNoBanner && latestBanner && clean;
+  process.stdout.write(JSON.stringify({ dataKept, staleNoBanner, latestBanner, clean }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_stale_failure_does_not_banner():
+    """#168 验证修复（DOM 桩 driver）：刷新失败横幅的序号守卫——旧请求在新请求
+    成功之后才失败时，不在新数据上挂「刷新失败」横幅（失败事实由最新一次请求的
+    结局决定）；最新请求真失败时横幅必须正常出现（守卫不误伤），旧数据保留。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168stalefail")
+    d = os.path.join(BASE, "dom-fdash-stalefail")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_STALE_FAIL_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "stale-failure banner check failed: " + k + " -> " + out

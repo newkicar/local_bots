@@ -69,10 +69,13 @@ function restoreChatUI() {
 }
 loadHistory();
 
+/* #168 安全修复：纯字符串转义（不经 DOM 序列化）。浏览器 textContent→innerHTML
+   只转义 & < > 不转义引号，动态值进 title 等属性时可被引号逃逸；这里显式转义
+   引号（" 与 '），文本节点上下文无害（实体在文本中正常解码回原字符）。 */
 function esc(s) {
-  const d = document.createElement("div");
-  d.textContent = s == null ? "" : String(s);
-  return d.innerHTML;
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 /* ---------- 零依赖 Markdown 渲染（票 10）：先 esc 再转换，链接 URL 白名单 ---------- */
 function mdSafeUrl(u) {
@@ -1757,7 +1760,13 @@ async function refreshFactoryDashboard(preserve) {
   const seq = ++fdash.seq;
   let snap;
   try { snap = await api("/api/factory/dashboard" + q); }
-  catch { fdashFailBar(box); return; }
+  catch {
+    // #168 验证修复：过期请求晚失败不挂横幅（新请求已成功/接管时，失败事实由
+    // 最新一次请求的结局决定），否则旧数据上会错误出现「刷新失败」
+    if (seq !== fdash.seq) return;
+    fdashFailBar(box);
+    return;
+  }
   if (seq !== fdash.seq) return;  // 过期响应：已有更新的刷新接管，丢弃
   fdash.lastOkAt = new Date().toISOString();
   const wrap = H("wrap");
