@@ -1,0 +1,36 @@
+
+[check] ruff: D:\python_env\python.exe D:\Python Project\local_dots-wt\issue-167\.engineering-kit\python-style
+All checks passed!
+[check] ruff: exit 0
+
+[check] architecture-gate: D:\python_env\Scripts\lint-imports.exe
+
+╔══╗─────────▶╔╗ ╔╗      ╔╗◀───┐
+╚╣╠╝◀─────┐  ╔╝╚╗║║────▶╔╝╚╗   │
+ ║║   ╔══╦══╦╩╗╔╝║║  ╔╦═╩╗╔╝╔═╦══╗
+ ║║╔══╣╔╗║╔╗║╔╣║ ║║ ╔╬╣╔╗║║ ║│║╔═╝
+╔╣╠╣║║║╚╝║╚╝║║║╚╗║╚═╝║║║║║╚╗║═╣║
+╚══╩╩╩╣╔═╩══╩╝╚═╝╚═══╩╩╝╚╩═╩╩═╩╝
+  └──▶║║                    ▲ 
+      ╚╝────────────────────┘
+
+
+---------
+Contracts
+---------
+
+Analyzed 102 files, 490 dependencies.
+-------------------------------------
+
+app must not directly import engine internals (src/skills); only the jarvis 
+facade is allowed KEPT
+
+Contracts: 1 kept, 0 broken.
+[check] architecture-gate: exit 0
+
+[check] pytest-targeted: D:\python_env\python.exe -m pytest tests/test_factory_dashboard.py -q
+.........................................                                [100%]
+41 passed in 0.19s
+[check] pytest-targeted: exit 0
+
+[check] PASSED
