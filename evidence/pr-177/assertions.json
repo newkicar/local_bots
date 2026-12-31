@@ -1,0 +1,16 @@
+{
+  "assertions": [
+    {
+      "description": "验收1 收紧后的 created_at 断言在「upsert 重置 created_at」注入下转红——独立 verify 变异验证：向 store UPSERT 的 DO UPDATE SET 注入 created_at=excluded.created_at → 1 failed 37 passed，转红的正是收紧断言（test_factory_external_agents.py:328，二报时间戳覆盖首报）；还原后 git diff 为空、复跑 38 passed；断言比较 DB 行与首报响应 JSON 两个独立来源，非套套逻辑",
+      "passed": true
+    },
+    {
+      "description": "验收2 README 新行与实际语义一致——§9.14 生命周期第 3 条补「非终态外部行不过期（卡滞标记即清理信号；仅终态行受保留期清理、读时惰性清理）」；与 store 实现核对：非终态 expires_at=NULL 永不被 purge，list_external_agent_sessions 读时 DELETE 仅清过期终态行，全仓唯一 DELETE 路径；统一检查 python scripts/check.py --fast → [check] PASSED（check-output.txt）",
+      "passed": true
+    },
+    {
+      "description": "独立验证（verify ≠ dev）：PASS+NOTES——定向 38 passed 复跑一致；README/store 语义核对、断言牙齿确认、--fast、纪律（仅 2 文件、无行为代码、无删测试、tree clean）全绿；NOTES 为观察记录（断言依赖 INSERT 路径同源时间戳，测试注释即文档；变异仅使单测转红属修复范围）",
+      "passed": true
+    }
+  ]
+}
