@@ -43,6 +43,7 @@ const state = {
   detailCache: new Map(),   // 展开时的完整任务对象（含 runs/notifications）：重建恢复优先用它，不再重新 fetch
   activeConv: null,          // 票 13：选中的对话 conversation_id（null=未选，全量显示）
   convTaskIds: new Set(),   // 票 13：当前对话派发过的 task_id（筛选域）
+  factoryFilter: "all",     // #168：代理工作台筛选（all|running|attention|done；自动刷新后保持）
 };
 
 /* ---------- 聊天记录持久化（方案 A）：localStorage，刷新页面不丢对话 ---------- */
@@ -220,13 +221,16 @@ function setConn(ok) {
 const POLL_MS = 10000;
 let pollTimer = null;
 function catchUp() { refreshAll(); loadConversations(); }
+/* #168：轮询 tick 提为具名函数（可测）；工厂面板接入周期刷新——停留在工厂页
+   才随 tick 刷新（refreshCurrent 按当前面板分发），切走不产生额外请求。 */
+function pollTick() {
+  refreshBadges();
+  if (state.panel === "tasks" || state.panel === "results" || state.panel === "approvals"
+    || state.panel === "agents" || state.panel === "factory") refreshCurrent();
+}
 function startPolling() {
   if (pollTimer) return;
-  pollTimer = setInterval(() => {
-    refreshBadges();
-    if (state.panel === "tasks" || state.panel === "results" || state.panel === "approvals"
-      || state.panel === "agents") refreshCurrent();
-  }, POLL_MS);
+  pollTimer = setInterval(pollTick, POLL_MS);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) catchUp(); });
   window.addEventListener("focus", catchUp);
 }
@@ -297,13 +301,13 @@ function refreshCurrent() {
   if (state.panel === "tasks") refreshTasks(true);
   else if (state.panel === "approvals") refreshApprovals();
   else if (state.panel === "results") refreshResults();
-  else if (state.panel === "factory") refreshFactory();
+  else if (state.panel === "factory") refreshFactory({ preserve: true }); // #168：轮询/追平保留阅读位置
   else if (state.panel === "agents") refreshAgents();
 }
 function refreshAll() {
   ensureVocabulary();  // #92：清单未就绪时随全局刷新重试装载（已装载即 no-op）
   refreshTasks(true); refreshApprovals(); refreshResults(); refreshBadges(); refreshAutoMode();
-  refreshFactory(); // T13：工厂熔断状态随全局刷新（内部吞 api 失败，不影响其他面板）
+  refreshFactory({ preserve: true }); // T13：工厂熔断状态随全局刷新（内部吞 api 失败，不影响其他面板；#168：追平路径保留监控台阅读位置）
   refreshEngines(); // #51：引擎可见性状态条随全局刷新（同吞错纪律）
   refreshAgents();  // #93：Agent 目录随全局刷新（同吞错纪律）
 }
@@ -905,8 +909,10 @@ async function agentAction(agentId, act) {
 H("btn-refresh-agents").addEventListener("click", refreshAgents);
 
 /* ---------- 工厂面板 ---------- */
-async function refreshFactory() {
-  refreshFactoryDashboard();
+/* #168：opts.preserve（轮询 tick / 追平路径传 true）——监控台后台全量重建
+   保留阅读滚动位置；面板切换路径不传（switchPanel 统一滚顶，不得被重建写回）。 */
+async function refreshFactory(opts) {
+  refreshFactoryDashboard(!!(opts && opts.preserve));
   refreshFactoryCampaigns();
   // 工单 factory-conv-filter：随左侧对话圈定——activeConv 非空时按对话统计 issue
   const conv = state.activeConv;
@@ -1648,8 +1654,49 @@ if (state.token) {
 } else {
   showLogin("");
 }
-/* ---------- 票 14：端到端执行监控台（只读） ---------- */
-const fdash = { cursor: null, limit: 50 };
+/* ---------- 票 14：端到端执行监控台（只读）；#168 重做 ---------- */
+/* #168：前端呈现常量（只渲染、不造数）：角色/关注原因/CI/事件类型中文标签，
+   表外码一律如实回退原值（#92 纪律）。流水线六阶段名按 Issue #168 验收口径；
+   issue 自身阶段标签仍消费后端 stage_label（后端单一来源，前端不重映射）。 */
+const FDASH_ROLE_LABELS = { planner: "规划", dev: "开发", reviewer: "评审" };
+const FDASH_ATTENTION_LABELS = {
+  unknown_task: "任务未知", waiting_approval: "等待审批",
+  failed: "任务失败", unknown_time: "时间未知", stalled: "卡滞",
+};
+const FDASH_FILTERS = [["all", "全部"], ["running", "运行中"],
+  ["attention", "需要关注"], ["done", "已完成"]];
+const FDASH_STAGES = ["规划", "开发", "提 PR", "评审", "CI", "合并"];
+const FDASH_CI_LABELS = { passed: "通过", failed: "失败", pending: "进行中", unavailable: "不可用" };
+/* 事件类型 → 中文动作（时间线可读性）；表外 kind 原样保留（不造假标签）。 */
+const FDASH_KIND_LABELS = {
+  task_created: "创建任务", task_retry: "重试任务", task_retry_scheduled: "安排重试",
+  task_retry_exhausted: "重试耗尽", task_failed: "任务失败",
+  review_task_created: "创建评审任务", review_task_failed: "评审任务失败",
+  review_passed: "评审通过", review_redispatched: "评审重派",
+  machine_transition: "机器状态转移", machine_release: "机器释放",
+  recovery_attempt: "恢复尝试", recovery_verify_failed: "恢复验证失败",
+  merged: "已合并", merge_started: "开始合并", merge_failed: "合并失败",
+  merge_ready: "可合并", merge_refused: "合并被拒", merge_uncertain: "合并不确定",
+  pr_open: "PR 已开", pr_failed: "PR 失败", pr_missing: "PR 缺失",
+  push_failed: "推送失败", issues_created: "批量建 Issue",
+  planning_promoted: "规划升级", human_transition: "人工转移",
+  factory_report: "工厂上报", delivery_report: "交付上报",
+  integration_breaker_set: "熔断置位", integration_breaker_cleared: "熔断解除",
+  worktree: "工作树变更", worktree_failed: "工作树失败",
+  restart_reconciled: "重启对账", base_verified: "基线已验证",
+  base_verify_failed: "基线验证失败",
+};
+
+const fdash = {
+  cursor: null, limit: 50,
+  seq: 0,                 // #168：快照请求序号——过期响应丢弃，防旧盖新（竞态）
+  tlSeq: 0,               // #168：时间线请求序号（同纪律；重置/加载更多互不踩踏）
+  lastOkAt: null,         // #168：最后一次成功刷新时间（失败横幅「最后成功时间」）
+  failSlot: null,         // #168：失败横幅槽引用（成功重建随整板重置）
+  tlHead: null,           // #168：时间线事件容器引用（重建后指向新节点）
+  openIssues: new Set(),  // #168：已展开详情的 issue——自动刷新全量重建后恢复
+  detailCache: new Map(), // #168：issue_id → 详情节点（重建恢复直接复用，不重新 fetch）
+};
 
 function fdashSec(id, title) {
   const s = document.createElement("section");
@@ -1660,44 +1707,198 @@ function fdashSec(id, title) {
   return s;
 }
 
-async function refreshFactoryDashboard() {
-  const conv = state.activeConv;
-  const q = conv ? "?conversation_id=" + encodeURIComponent(conv) : "";
-  let snap;
-  try { snap = await api("/api/factory/dashboard" + q); } catch { return; }
-  const box = H("factory-dashboard");
-  box.innerHTML = "";
-  fdash.cursor = null;
-  renderFdashOverview(snap, fdashSec("fdash-overview", "总览"));
-  renderFdashIssues(snap, fdashSec("fdash-issues", "Issue 列表"));
-  renderFdashApprovals(snap, fdashSec("fdash-approvals", "审批等待"));
-  renderFdashTimelineHead(snap, fdashSec("fdash-timeline", "时间线"));
-  fdashLoadTimeline(true);
+/* #168：时间戳/时长/字段值渲染——缺失一律「未知」，不拿当前时间冒充（后端同纪律）。 */
+function fdashTs(ts) {
+  if (ts === null || ts === undefined || ts === "") return "未知";
+  return String(ts).replace("T", " ").slice(0, 16);
+}
+function fdashDur(sec) {
+  const n = Number(sec);
+  if (sec === null || sec === undefined || !isFinite(n) || n < 0) return "未知";
+  if (n < 60) return Math.floor(n) + " 秒";
+  if (n < 3600) return Math.floor(n / 60) + " 分钟";
+  return Math.floor(n / 3600) + " 小时 " + Math.floor((n % 3600) / 60) + " 分钟";
+}
+function fdashVal(v) {  // KPI/字段值：缺失 → 「未知」（0 是事实，不吞）
+  return v === null || v === undefined ? "未知" : String(v);
+}
+function fdashNum(v) {  // 编号类：缺失 → 「?」（与既有 issue 行口径一致）
+  return v === null || v === undefined ? "?" : String(v);
 }
 
-function renderFdashOverview(s, sec) {
-  const ts = s.task_status || {};
-  const cov = s.event_coverage === "truncated" ? "截断" : "完整";
+/* #168：刷新失败横幅——不清旧数据，只在面板顶部槽位提示「最后成功时间」。
+   槽位策略：成功重建时先建空槽（首子元素）并记引用；失败时槽还在直接填充，
+   不在（首次加载即失败）则新建。 */
+function fdashFailBar(box) {
+  let slot = fdash.failSlot;
+  if (!slot) {
+    slot = document.createElement("div");
+    slot.className = "fdash-fail-slot";
+    fdash.failSlot = slot;
+    box.appendChild(slot);
+  }
+  slot.innerHTML = "";
+  const bar = document.createElement("div");
+  bar.className = "fdash-fail";
+  bar.textContent = fdash.lastOkAt
+    ? "刷新失败，最后成功时间：" + fdashTs(fdash.lastOkAt) + "，已保留上次数据。"
+    : "刷新失败，最后成功时间：无（首次加载即失败）。";
+  slot.appendChild(bar);
+}
+
+/* #168：监控台刷新（自动刷新与手动刷新共用同一全量重建路径）。
+   preserve=true（轮询 tick / 追平）保留阅读滚动位置；失败保留旧数据只挂横幅；
+   序号守卫丢弃过期响应（旧请求晚到不得盖掉新数据）。 */
+async function refreshFactoryDashboard(preserve) {
+  const box = H("factory-dashboard");
+  if (!box) return;  // 面板未挂载（最小 DOM 桩/异常布局）：直接跳过
+  const conv = state.activeConv;
+  const q = conv ? "?conversation_id=" + encodeURIComponent(conv) : "";
+  const seq = ++fdash.seq;
+  let snap;
+  try { snap = await api("/api/factory/dashboard" + q); }
+  catch { fdashFailBar(box); return; }
+  if (seq !== fdash.seq) return;  // 过期响应：已有更新的刷新接管，丢弃
+  fdash.lastOkAt = new Date().toISOString();
+  const wrap = H("wrap");
+  const top = wrap && preserve ? wrap.scrollTop : 0;
+  box.innerHTML = "";
+  fdash.cursor = null;
+  fdash.failSlot = null;
+  const slot = document.createElement("div");
+  slot.className = "fdash-fail-slot";
+  box.appendChild(slot);
+  fdash.failSlot = slot;
+  renderFdashStatusBar(snap, fdashSec("fdash-status", "产线状态"));
+  renderFdashAgents(snap, fdashSec("fdash-agents", "代理工作台"));
+  renderFdashIssues(snap, fdashSec("fdash-issues", "Issue 流水线"));
+  renderFdashPrs(snap, fdashSec("fdash-prs", "PR / CI"));
+  renderFdashWorktrees(snap, fdashSec("fdash-worktrees", "Worktree"));
+  renderFdashApprovals(snap, fdashSec("fdash-approvals", "审批等待"));
+  renderFdashTimelineHead(snap, fdashSec("fdash-timeline", "时间线"));
+  if (wrap && preserve) wrap.scrollTop = top;  // 后台刷新全量重建不打断阅读位置
+  await fdashLoadTimeline(true);  // 等待时间线装载完成：刷新语义完整、测试可判定
+}
+
+/* #168：顶部状态条 + KPI。状态条三态：熔断 > 需要关注 > 产线正常（文字标签，
+   不只靠颜色）；summary 缺失整体降级「未知」，不造数。KPI 前四项消费顶层
+   summary（#167 契约），后四项沿用既有 task_status/阈值/覆盖口径。 */
+function renderFdashStatusBar(s, sec) {
+  const sm = s.summary || null;
+  let cls = "ok", txt = "产线正常";
+  if (!sm) { cls = "warn"; txt = "未知"; }
+  else if (sm.breaker_active) { cls = "bad"; txt = "熔断"; }
+  else if (sm.attention_count > 0) { cls = "warn"; txt = "需要关注"; }
+  const bar = document.createElement("div");
+  bar.className = "fdash-statusbar";
+  bar.innerHTML = '<span class="fdash-line ' + cls + '">' + esc(txt) + "</span>"
+    + ' <span class="muted">最后刷新 ' + esc(fdashTs(fdash.lastOkAt || s.generated_at)) + "</span>";
+  sec.appendChild(bar);
   const grid = document.createElement("div");
   grid.className = "fdash-grid";
-  [["活跃任务", ts.active], ["排队任务", ts.queued],
+  [["运行中代理", sm ? sm.running_agents : null],
+   ["进行中 Issue", sm ? sm.active_issues : null],
+   ["需要关注", sm ? sm.attention_count : null],
+   ["等待 CI / 评审", sm ? sm.waiting_ci_or_review : null],
+   ["活跃任务", (s.task_status || {}).active],
+   ["排队任务", (s.task_status || {}).queued],
    ["卡滞阈值（分钟）", s.stall_threshold_min],
-   ["事件覆盖", cov], ["生成时间", s.generated_at]]
+   ["事件覆盖", s.event_coverage === "truncated" ? "截断"
+     : s.event_coverage === "complete" ? "完整" : null]]
   .forEach(([k, v]) => {
     const c = document.createElement("div");
     c.className = "card fdash-kpi";
     c.innerHTML = "<div class=\"kv\"><b>" + esc(String(k)) + "</b></div>"
-      + "<div class=\"kv fdash-state\">" + esc(String(v === null || v === undefined ? "未知" : v)) + "</div>";
+      + "<div class=\"kv fdash-state\">" + esc(fdashVal(v)) + "</div>";
     grid.appendChild(c);
   });
   sec.appendChild(grid);
-  const n = (s.issues || []).length + (s.approvals || []).length + (s.prs || []).length;
+  const n = (s.issues || []).length + (s.approvals || []).length
+    + (s.prs || []).length + (s.agents || []).length;
   if (n === 0) {
     const e = document.createElement("div");
     e.className = "empty";
     e.textContent = "暂无监控数据";
     sec.appendChild(e);
   }
+}
+
+/* #168：代理工作台——按角色卡渲染（snap.agents[].roles[]）。筛选（全部/运行中/
+   需要关注/已完成）存前端状态 state.factoryFilter：自动刷新全量重建后保持，
+   切换筛选只重绘卡片、不重发请求；显式空态（有数据被筛掉 / 本来就没有）。 */
+function fdashRoleMatchFilter(r, f) {
+  if (f === "running") return r.status === "running";
+  if (f === "attention") return !!r.attention;
+  if (f === "done") return vocab().settled.has(r.status);  // #92：终态集消费词表清单
+  return true;
+}
+function renderFdashAgents(s, sec) {
+  const bar = document.createElement("div");
+  bar.className = "fdash-filter";
+  FDASH_FILTERS.forEach(([val, label]) => {
+    const b = document.createElement("button");
+    b.type = "button";  // 原生 <button>：键盘可操作（无障碍要求）
+    b.className = "ghost fdash-filter-btn" + (state.factoryFilter === val ? " active" : "");
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      if (state.factoryFilter === val) return;
+      state.factoryFilter = val;
+      Array.prototype.forEach.call(bar.children, (x) => x.classList.toggle("active", x === b));
+      paint();
+    });
+    bar.appendChild(b);
+  });
+  sec.appendChild(bar);
+  const cards = document.createElement("div");
+  cards.className = "fdash-agent-grid";
+  sec.appendChild(cards);
+  const paint = () => {
+    cards.innerHTML = "";
+    const all = [];
+    (s.agents || []).forEach((row) => {
+      (row.roles || []).forEach((r) => all.push({ row: row, r: r }));
+    });
+    const shown = all.filter((x) => fdashRoleMatchFilter(x.r, state.factoryFilter));
+    if (!shown.length) {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = all.length ? "无符合筛选的代理" : "暂无代理活动";
+      cards.appendChild(e);
+      return;
+    }
+    shown.forEach((x) => cards.appendChild(fdashAgentCard(x.r)));
+  };
+  paint();
+}
+
+/* #168：单角色卡。current_action / last_heartbeat_at 为心跳契约预留字段（#169），
+   现阶段恒 null → 如实显示「暂无动作上报」/「无」，不按运行时长猜动作。
+   source ≠ factory → 外部代理徽标（如实显示来源原值）。所有后端字符串经 esc()。 */
+function fdashAgentCard(r) {
+  const c = document.createElement("div");
+  const att = !!r.attention;
+  c.className = "card fdash-agent" + (att ? " fdash-attention" : "");
+  const aid = r.agent_id === null || r.agent_id === undefined ? "" : String(r.agent_id);
+  const src = r.source && r.source !== "factory"
+    ? ' <span class="fdash-src" title="外部代理">' + esc(r.source) + "</span>" : "";
+  const hasIssue = r.issue_number !== null && r.issue_number !== undefined;
+  c.innerHTML =
+    '<div class="kv"><b>' + esc(FDASH_ROLE_LABELS[r.role] || r.role || "未知") + "</b>"
+    + ' <span class="fdash-state' + (att ? " bad" : "") + '">'
+    + esc(r.status_label || r.status || "未知") + "</span>" + src + "</div>"
+    + '<div class="kv fdash-mut fdash-trunc" title="' + esc(aid) + '">代理 ' + esc(aid || "未知") + "</div>"
+    + '<div class="kv fdash-trunc" title="' + esc(r.issue_title || "") + '">'
+    + (hasIssue ? "#" + esc(String(r.issue_number)) : "无关联 Issue")
+    + (r.issue_title ? " " + esc(r.issue_title) : "") + "</div>"
+    + '<div class="kv fdash-mut">当前动作：' + esc(r.current_action || "暂无动作上报") + "</div>"
+    + '<div class="kv fdash-mut">运行 ' + esc(fdashDur(r.elapsed_seconds))
+    + " · 最后活动 " + esc(fdashTs(r.last_activity_at))
+    + " · 心跳 " + esc(r.last_heartbeat_at ? fdashTs(r.last_heartbeat_at) : "无") + "</div>"
+    + (att ? '<div class="kv fdash-reason">关注：'
+      + esc(FDASH_ATTENTION_LABELS[r.attention_reason] || r.attention_reason || "未知") + "</div>" : "")
+    + (r.stalled === true && r.attention_reason !== "stalled"
+      ? '<div class="kv fdash-reason">卡滞：超过阈值无活动</div>' : "");
+  return c;
 }
 
 async function fdashIssueDetail(iid) {
@@ -1732,6 +1933,10 @@ async function fdashIssueDetail(iid) {
   }
 }
 
+/* #168：Issue 流水线——正常六阶段（stage_index 0–5）：当前高亮、过往完成色；
+   done/blocked/paused/cancelled（stage_index=null）不硬塞流水线：醒目标签 +
+   等待原因 + 下一步（有则渲染）。详情展开状态存 fdash.openIssues，自动刷新
+   全量重建后恢复（缓存节点直接挂回，不重新 fetch）。 */
 function renderFdashIssues(s, sec) {
   const list = s.issues || [];
   if (!list.length) {
@@ -1743,30 +1948,68 @@ function renderFdashIssues(s, sec) {
   }
   list.forEach(b => {
     const c = document.createElement("div");
-    c.className = "card fdash-issue";
+    const idx = b.stage_index;
+    const normal = idx !== null && idx !== undefined;
+    c.className = "card fdash-issue" + (normal ? "" : " fdash-issue-abn");
+    let html = "<div class=\"kv\"><b>" + esc(b.repo_id || "未知")
+      + "</b> #" + esc(fdashNum(b.gh_issue_number))
+      + ' <span class="fdash-state">' + esc(b.stage_label || b.state_label || b.state || "未知") + "</span></div>";
+    if (normal) {
+      html += '<div class="fdash-pipe">';
+      FDASH_STAGES.forEach((name, i) => {
+        const cls = i === idx ? " cur" : (i < idx ? " done" : " todo");
+        html += '<span class="fdash-stage' + cls + '">' + esc(name) + "</span>";
+      });
+      html += "</div>";
+    } else {
+      const flag = b.stage === "blocked" ? " bad"
+        : (b.stage === "paused" || b.stage === "cancelled") ? " warn" : " ok";
+      html += '<div class="kv"><span class="fdash-flag' + flag + '">'
+        + esc(b.stage_label || b.state || "未知") + "</span></div>";
+    }
+    if (b.waiting_reason) html += '<div class="kv fdash-mut">等待原因：' + esc(b.waiting_reason) + "</div>";
+    if (b.next_action) html += '<div class="kv fdash-mut">下一步：' + esc(b.next_action) + "</div>";
     const dev = b.dev_task || {};
-    const pr = b.pr_number ? " PR#" + b.pr_number : "";
-    c.innerHTML = "<div class=\"kv\"><b>" + esc(b.repo_id)
-      + "</b> #" + esc(String(b.gh_issue_number === null ? "?" : b.gh_issue_number))
-      + " <span class=\"fdash-state\">" + esc(b.state_label || b.state || "未知") + "</span></div>"
-      + "<div class=\"kv fdash-mut\">分支 " + esc(dev.branch || "无")
+    const pr = b.pr_number ? " PR#" + esc(String(b.pr_number)) : "";
+    html += "<div class=\"kv fdash-mut fdash-trunc\" title=\"" + esc(dev.branch || "") + "\">分支 "
+      + esc(dev.branch || "无")
       + " · 任务 " + esc(dev.status_label || dev.status || "未知")
-      + (dev.retry_count ? " · 重试×" + dev.retry_count : "") + pr + "</div>";
+      + (dev.retry_count ? " · 重试×" + esc(String(dev.retry_count)) : "") + pr + "</div>";
+    c.innerHTML = html;
     c.style.cursor = "pointer";
     c.title = "点击查看全貌";
     const iid = b.issue_id;
-    c.addEventListener("click", () => {
-      let p = H("fdash-detail-" + iid);
-      if (!p) {
-        p = document.createElement("div");
-        p.className = "fdash-detail";
-        p.id = "fdash-detail-" + iid;
-        c.after(p);
-        fdashIssueDetail(iid);
-      } else { p.style.display = p.style.display === "none" ? "" : "none"; }
-    });
+    c.addEventListener("click", () => fdashToggleIssue(iid, c));
+    // #168：自动刷新恢复——已展开的详情把缓存节点挂回新卡片（不重新 fetch）
+    if (fdash.openIssues.has(iid) && fdash.detailCache.has(iid)) {
+      c.appendChild(fdash.detailCache.get(iid));
+    }
     sec.appendChild(c);
   });
+}
+
+/* #168：详情展开/收起。面板节点按 issue_id 缓存在 fdash.detailCache：收起只
+   隐藏不丢弃；再展开/刷新重建直接复用，避免每次自动刷新重打详情接口。 */
+function fdashToggleIssue(iid, card) {
+  if (fdash.openIssues.has(iid)) {  // 已展开 → 收起
+    fdash.openIssues.delete(iid);
+    const p = fdash.detailCache.get(iid);
+    if (p) p.style.display = "none";
+    return;
+  }
+  fdash.openIssues.add(iid);
+  let p = fdash.detailCache.get(iid);
+  if (!p) {
+    p = document.createElement("div");
+    p.className = "fdash-detail";
+    p.id = "fdash-detail-" + iid;
+    fdash.detailCache.set(iid, p);
+    card.appendChild(p);
+    fdashIssueDetail(iid);
+    return;
+  }
+  p.style.display = "";
+  card.appendChild(p);  // 缓存节点挂回（真实 DOM 移动节点；桩下追加即可）
 }
 
 function renderFdashApprovals(s, sec) {
@@ -1794,44 +2037,115 @@ function renderFdashApprovals(s, sec) {
   });
 }
 
+/* #168：PR / CI 区块——只呈现 merge 台账与 checks 事实；checks 缺失/不可用
+   一律「未知/不可用 + 原因」，绝不猜 git 实况。长 sha 截断显示、title 全量。 */
+function renderFdashPrs(s, sec) {
+  const list = s.prs || [];
+  if (!list.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "暂无 PR";
+    sec.appendChild(e);
+    return;
+  }
+  list.forEach(p => {
+    const c = document.createElement("div");
+    c.className = "card fdash-pr";
+    const ck = p.checks || null;
+    let ci = "未知";
+    if (ck && ck.status) {
+      ci = FDASH_CI_LABELS[ck.status] || ck.status;
+      if (ck.status === "unavailable" && ck.reason) ci += "（" + ck.reason + "）";
+    }
+    const sha = p.head_sha ? String(p.head_sha) : "";
+    c.innerHTML = "<div class=\"kv\"><b>" + esc(p.repo_id || "未知") + "</b> PR#"
+      + esc(fdashNum(p.pr_number))
+      + ' <span class="fdash-state">' + esc(p.state_label || p.state || "未知") + "</span></div>"
+      + '<div class="kv fdash-mut">CI ' + esc(ci)
+      + (sha ? ' · <span title="' + esc(sha) + '">' + esc(sha.slice(0, 7)) + "</span>" : "")
+      + "</div>";
+    sec.appendChild(c);
+  });
+}
+
+/* #168：Worktree 区块——台账 + 租约占用；git_state 后端恒 unknown（不探测），
+   如实显示「未知」，不猜 git 实况。长分支/路径截断显示、title 全量。 */
+function renderFdashWorktrees(s, sec) {
+  const list = s.worktrees || [];
+  if (!list.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "暂无 worktree";
+    sec.appendChild(e);
+    return;
+  }
+  list.forEach(w => {
+    const c = document.createElement("div");
+    c.className = "card fdash-wt" + (w.occupied ? " fdash-wt-busy" : "");
+    const branch = w.branch || "";
+    const git = w.git_state && w.git_state !== "unknown" ? w.git_state : "未知";
+    c.innerHTML = "<div class=\"kv\"><b>" + esc(w.repo_id || "未知仓库") + "</b>"
+      + (w.occupied ? ' <span class="fdash-state warn">占用</span>'
+        : ' <span class="fdash-state">空闲</span>')
+      + (w.lease_holder ? ' <span class="fdash-mut">租约 ' + esc(w.lease_holder) + "</span>" : "") + "</div>"
+      + '<div class="kv fdash-trunc" title="' + esc(branch) + '">分支 ' + esc(branch || "未知") + "</div>"
+      + '<div class="kv fdash-mut fdash-trunc" title="' + esc(w.path || "") + '">'
+      + esc(w.path || "路径未知") + "</div>"
+      + '<div class="kv fdash-mut">台账状态 ' + esc(w.state || "未知")
+      + " · git 实况 " + esc(git) + "</div>";
+    sec.appendChild(c);
+  });
+}
+
 function renderFdashTimelineHead(s, sec) {
   const head = document.createElement("div");
   head.className = "fdash-tl";
   sec.appendChild(head);
+  fdash.tlHead = head;  // #168：引用留存——重建后指向新节点，加载器不再 querySelector
   const more = document.createElement("button");
   more.className = "ghost fdash-more";
+  more.type = "button";
   more.textContent = "加载更多";
   more.addEventListener("click", () => fdashLoadTimeline(false));
   sec.appendChild(more);
   fdash.more = more;
 }
 
+/* #168：时间线加载——序号守卫（过期响应丢弃，不踩新重建的 DOM）；失败/过期
+   不清空旧事件（先取后清）；事件动作消费中文标签表，表外 kind 原样保留。 */
 async function fdashLoadTimeline(reset) {
-  if (reset) fdash.cursor = null;
   const sec = H("fdash-timeline");
-  const head = sec.querySelector(".fdash-tl");
-  if (reset) head.innerHTML = "";
+  if (!sec) return;
+  const head = fdash.tlHead;
+  if (!head) return;
   const more = fdash.more;
+  const snapSeq = fdash.seq;
+  const tlSeq = ++fdash.tlSeq;
+  if (reset) fdash.cursor = null;
   const conv = state.activeConv;
   let q = "?limit=" + fdash.limit;
   if (fdash.cursor !== null) q += "&before=" + fdash.cursor;
   if (conv) q += "&conversation_id=" + encodeURIComponent(conv);
   let t;
-  try { t = await api("/api/factory/dashboard/timeline" + q); } catch { return; }
-  if (reset) more.style.display = "none";
+  try { t = await api("/api/factory/dashboard/timeline" + q); }
+  catch { return; }  // 失败：保留旧事件与按钮状态，不清空
+  if (snapSeq !== fdash.seq || tlSeq !== fdash.tlSeq) return;  // 过期响应：丢弃
+  if (reset) head.innerHTML = "";
   (t.events || []).forEach(e => {
     const d = document.createElement("div");
     // #38 子单 D：恢复泳道（machine_transition / recovery_attempt /
     // machine_release / recovery_verify_failed）高亮标记
     const isRec = e.lane === "recovery";
     d.className = "kv" + (isRec ? " fdash-recovery" : "");
-    const at = e.ts ? String(e.ts).slice(5, 16) : "";
-    d.innerHTML = "<b>" + esc(at) + "</b> " + esc(e.object_id || "")
-      + " [" + esc(e.kind || "") + "] → " + esc(e.to_state || "-")
+    const kind = e.kind || "";
+    const action = FDASH_KIND_LABELS[kind] || kind || "未知事件";
+    const trans = (e.from_state || e.to_state)
+      ? "：" + esc(e.from_state || "?") + " → " + esc(e.to_state || "?") : "";
+    d.innerHTML = "<b>" + esc(fdashTs(e.ts)) + "</b> " + esc(e.object_id || "未知对象")
+      + " [" + esc(action) + "]" + trans
       + (isRec ? ' <span class="fdash-lane">恢复</span>' : "");
     head.appendChild(d);
   });
-  if (!reset) more.style.display = "none";
   fdash.cursor = t.next_cursor;
   if (more) more.style.display = t.next_cursor ? "" : "none";
 }
