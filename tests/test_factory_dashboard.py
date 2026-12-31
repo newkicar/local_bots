@@ -17,21 +17,27 @@ from typing import Any
 import app.factory.dashboard as _dash_mod
 from app.factory.dashboard import (
     FactoryDashboard,
+    _attention_reason,
     _blocked_evidence,
     _classify_checks,
+    _elapsed_seconds,
     _issue_events,
+    _issue_title,
     _label_issue,
     _label_task,
     _minutes_since,
     _newer,
     _parse_result,
     _role_entry,
+    _stage_view,
     _stalled,
+    _summary,
     _timed_out,
     _unknown_task_fields,
     _waiting_view,
 )
 from app.factory.github import GhError
+from app.factory.store import KNOWN_ISSUE_STATES
 
 NOW = datetime(2026, 12, 21, 2, 0, 0, tzinfo=UTC)
 
@@ -186,6 +192,74 @@ def make_world() -> dict[str, Any]:
 
 
 # ---------- 内存 fakes ----------
+
+def make_three_role_world() -> dict[str, Any]:
+    """#167 验收世界：planner + dev + reviewer 三角色同属一个 issue
+    （i9 / gh 301 / DEVELOPING），request 带 plan_json + issues_created
+    （标题「重构小部件」经位置对应可解析）。三角色任务齐备、状态各异：
+    planner=reported / dev=running / reviewer=queued（updated_at 卡滞）。
+    """
+    projects = [
+        {"repo_id": "a/r1", "name": "a/r1", "default_branch": "main",
+         "local_clone_path": r"C:\clones\r1",
+         "worktree_root": r"C:\clones\r1\wts", "base_ref": "main",
+         "feature_flags": {"enabled": True, "auto_merge": False,
+                           "auto_clean": True,
+                           "integration_breaker": False},
+         "required_checks": ["pytest"],
+         "created_at": "2026-12-20T00:00:00Z",
+         "updated_at": "2026-12-20T00:00:00Z"},
+    ]
+    issues = {
+        "i9": {"issue_id": "i9", "repo_id": "a/r1", "request_id": "FRQ-9",
+               "gh_issue_number": 301, "state": "DEVELOPING",
+               "prior_state": None,
+               "created_at": "2026-12-21T00:00:00Z",
+               "updated_at": "2026-12-21T01:00:00Z"},
+    }
+    requests = [{
+        "request_id": "FRQ-9", "repo_id": "a/r1", "kind": "dev",
+        "spec_ref": "spec-9", "idem_key": "k9", "state": "planned",
+        "planner_task_id": "T-p-9",
+        "plan_json": ('{"issues": [{"title": "重构小部件", "body": "b"}]}'),
+        "issues_created": "[301]", "conversation_id": "conv-9",
+        "created_at": "2026-12-21T00:00:00Z",
+        "updated_at": "2026-12-21T00:00:00Z"}]
+    events = [
+        _ev(1, "task_created", "i9",
+            "task_id=T-d-9; run_id=R9; branch=fix/issue-301; worktree=WT-9",
+            "2026-12-21T00:40:00Z", None, "DEVELOPING",
+            task_id="T-d-9", run_id="R9"),
+        _ev(2, "review_task_created", "i9",
+            "review_task_id=T-r-9; pr_number=31; head_sha=aaa111",
+            "2026-12-21T00:50:00Z",
+            task_id="T-r-9", pr_number=31, head_sha="aaa111"),
+    ]
+    return {
+        "projects": projects, "issues": issues, "requests": requests,
+        "worktrees": [], "merges": [], "events": events,
+        "edges": {"a/r1": []},
+        "leases": {},
+        "conv_issues": {"conv-9": ["i9"]},
+        "tasks": {
+            "T-p-9": {"task_id": "T-p-9", "status": "reported",
+                      "agent_id": "agent-P", "engine": "codex",
+                      "updated_at": "2026-12-21T00:30:00Z",
+                      "runs": [{"started_at": "2026-12-21T00:05:00Z",
+                                "finished_at": "2026-12-21T00:30:00Z"}]},
+            "T-d-9": {"task_id": "T-d-9", "status": "running",
+                      "agent_id": "agent-D", "engine": "codex",
+                      "updated_at": "2026-12-21T01:50:00Z",
+                      "runs": [{"started_at": "2026-12-21T00:40:00Z"}]},
+            "T-r-9": {"task_id": "T-r-9", "status": "queued",
+                      "agent_id": None, "engine": "codex",
+                      "updated_at": "2026-12-21T01:00:00Z",
+                      "runs": []},
+        },
+        "active": {"T-d-9"}, "queued": 1,
+        "pending": [],
+    }
+
 
 class FakeStore:
     def __init__(self, world: dict[str, Any]) -> None:
@@ -423,6 +497,133 @@ def test_waiting_view_empty_pool_none() -> None:
         "stalled_suspected": False}
 
 
+# ---------- #167 子任务 1：阶段映射 / summary 口径 / 标题 / 关注原因 ----------
+
+# issue state 全集 → (stage, stage_index, waiting_reason, next_action)；
+# 全集锁定 = KNOWN_ISSUE_STATES（store 迁移表键 ∪ 终态），新增状态未登记 → 红
+_EXPECTED_STAGES: dict[str, tuple[str, int | None, str | None, str]] = {
+    "PLANNING": ("planning", 0, None, "等待规划完成"),
+    "WAITING_DEPENDENCY": ("planning", 0, "上游依赖", "等待上游依赖"),
+    "READY": ("planning", 0, None, "等待派发"),
+    "CLAIMED": ("planning", 0, None, "等待开发启动"),
+    "DEVELOPING": ("developing", 1, None, "等待开发完成"),
+    "PR_OPEN": ("pr", 2, None, "等待评审"),
+    "REVIEWING": ("review", 3, None, "等待评审"),
+    "WAITING_CI": ("ci", 4, "CI", "等待 CI"),
+    "NEEDS_FIX": ("developing", 1, None, "等待修复"),
+    "MERGE_READY": ("merge", 5, None, "等待合并"),
+    "NEEDS_REBASE": ("merge", 5, "变基", "等待变基"),
+    "MERGING": ("merge", 5, None, "合并中"),
+    "VERIFYING_BASE": ("merge", 5, None, "校验基线"),
+    "DONE": ("done", None, None, "无"),
+    "CLEANUP_ELIGIBLE": ("done", None, None, "等待清理"),
+    "CLEANED": ("done", None, None, "无"),
+    "PAUSED": ("paused", None, None, "等待恢复"),
+    "BLOCKED": ("blocked", None, None, "需要解除阻塞"),
+    "CANCELLED": ("cancelled", None, None, "无"),
+    "INTEGRATION_FAILED": ("blocked", None, None, "需要解除阻塞"),
+}
+
+
+def test_stage_view_all_known_states() -> None:
+    # 映射覆盖 issue state 全集（不凭空猜状态集合，也不许漏）
+    assert set(_EXPECTED_STAGES) == set(KNOWN_ISSUE_STATES)
+    for state, (stage, idx, reason, action) in _EXPECTED_STAGES.items():
+        v = _stage_view(state)
+        assert v["stage"] == stage
+        assert v["stage_index"] == idx
+        assert v["waiting_reason"] == reason
+        assert v["next_action"] == action
+        assert v["stage_label"] == _dash_mod._STAGE_LABELS[stage]
+    # 正常流水线六阶段 = 0–5 连续；异常/终态阶段 index 一律 None
+    pipeline_stages = {"planning", "developing", "pr", "review", "ci",
+                       "merge"}
+    assert {v[1] for v in _EXPECTED_STAGES.values()
+            if v[0] in pipeline_stages} == {0, 1, 2, 3, 4, 5}
+    assert all(v[1] is None for v in _EXPECTED_STAGES.values()
+               if v[0] not in pipeline_stages)
+
+
+def test_stage_view_unknown_and_none() -> None:
+    # 未知 state → blocked（fail-closed），原始 state 由调用方保留
+    for state in ("WEIRD", "", "PLANNING2", "blocked"):
+        assert _stage_view(state) == {
+            "stage": "blocked", "stage_label": "阻塞", "stage_index": None,
+            "waiting_reason": None, "next_action": "需要解除阻塞"}
+    assert _stage_view(None)["stage"] == "blocked"
+
+
+def test_summary_counts_pure() -> None:
+    briefs = [
+        {"stage": "developing", "stage_index": 1},
+        {"stage": "review", "stage_index": 3},
+        {"stage": "ci", "stage_index": 4},
+        {"stage": "done", "stage_index": None},
+        {"stage": "blocked", "stage_index": None},
+    ]
+    # 两个 issue 行：首行双角色（一 running 一 attention），次行单角色
+    agents = [
+        {"roles": [{"status": "running", "attention": False},
+                   {"status": "waiting-approval", "attention": True}]},
+        {"roles": [{"status": "running", "attention": False}]},
+    ]
+    repos = [{"integration_breaker": False},
+             {"integration_breaker": True}]
+    s = _summary(briefs, agents, repos, NOW)
+    assert s == {
+        "running_agents": 2,       # 按角色计：同 issue 多角色分别计
+        "active_issues": 3,        # issue 只计一次；done/blocked 不计
+        "attention_count": 1,
+        "waiting_ci_or_review": 2,  # review + ci；pr 阶段不计
+        "breaker_active": True,
+        "generated_at": NOW.isoformat(),
+    }
+    assert _summary([], [], [], NOW)["active_issues"] == 0
+
+
+def test_issue_title_from_request_plan() -> None:
+    req = {
+        "plan_json": ('{"issues": [{"title": "甲", "body": "b1"},'
+                      '{"title": "乙", "body": "b2"}]}'),
+        "issues_created": "[101, 102]",
+    }
+    assert _issue_title(req, 101) == "甲"   # 位置对应：issues_created[k]
+    assert _issue_title(req, 102) == "乙"
+    assert _issue_title(req, 999) is None   # gh 号不在台账
+    assert _issue_title(None, 101) is None  # 发现类 issue 无 request
+    assert _issue_title(req, None) is None
+    # fail-soft：JSON 非法 / 形态错误 / 非 dict plan → None，不猜
+    assert _issue_title({"plan_json": "{bad", "issues_created": "[101]"},
+                        101) is None
+    assert _issue_title({"plan_json": "{}", "issues_created": 1},
+                        101) is None
+    assert _issue_title({"plan_json": "[]", "issues_created": "[101]"},
+                        101) is None
+    assert _issue_title({"plan_json": '{"issues": "x"}',
+                         "issues_created": "[101]"}, 101) is None
+
+
+def test_attention_reason_precedence() -> None:
+    # 具体事实先于通用卡滞：unknown_task > waiting_approval > failed >
+    # unknown_time > stalled
+    assert _attention_reason("unknown", None, True) == "unknown_task"
+    assert _attention_reason("waiting-approval", None, False) == \
+        "waiting_approval"
+    assert _attention_reason("waiting-approval", True, False) == \
+        "waiting_approval"
+    assert _attention_reason("failed", False, False) == "failed"
+    assert _attention_reason("running", None, False) == "unknown_time"
+    assert _attention_reason("running", True, False) == "stalled"
+    assert _attention_reason("running", False, False) is None
+    assert _attention_reason("reported", False, False) is None
+
+
+def test_elapsed_seconds_boundaries() -> None:
+    assert _elapsed_seconds(NOW, "2026-12-21T01:30:00Z") == 1800
+    assert _elapsed_seconds(NOW, None) is None       # 不拿当前时间冒充
+    assert _elapsed_seconds(NOW, "garbage") is None  # 不可解析 → None
+
+
 # ---------- snapshot：顶层形状与计数 ----------
 
 def test_snapshot_top_level_shape_and_counts() -> None:
@@ -435,7 +636,8 @@ def test_snapshot_top_level_shape_and_counts() -> None:
     assert snap["event_coverage"] == "complete"
     assert snap["task_status"] == {"active": 1, "queued": 1}
     assert set(snap) == {"generated_at", "conversation",
-                         "stall_threshold_min", "event_coverage", "repos",
+                         "stall_threshold_min", "summary",
+                         "event_coverage", "repos",
                          "issues", "agents", "worktrees", "approvals",
                          "prs", "task_status"}
     # 9 个事件对象全集单块拉取（>500 才分块，5000 封顶）
@@ -664,6 +866,167 @@ def test_snapshot_conversation_view() -> None:
     assert store.event_calls[0][0] == ("FRQ-1", "M-1", "M-2", "WT-1",
                                        "i1")
     assert gw.calls == [("a/r1", "abc123"), ("a/r1", "def456")]
+
+
+# ---------- #167 子任务 1：summary / 阶段字段 / 角色契约 ----------
+
+def test_snapshot_issue_brief_stage_fields() -> None:
+    dash, _s, _g = build(make_world())
+    snap = _run_sync(dash.snapshot(now=NOW))
+    by_id = {b["issue_id"]: b for b in snap["issues"]}
+    i1 = by_id["i1"]  # DEVELOPING
+    assert i1["stage"] == "developing" and i1["stage_index"] == 1
+    assert i1["stage_label"] == "开发"
+    assert i1["waiting_reason"] is None
+    assert i1["next_action"] == "等待开发完成"
+    assert i1["last_event_at"] == "2026-12-21T01:55:00Z"  # ev7 最新
+    # 旧字段并存不删不改名
+    assert i1["state"] == "DEVELOPING" and i1["state_label"] == "开发中"
+    i2 = by_id["i2"]  # DONE
+    assert i2["stage"] == "done" and i2["stage_index"] is None
+    assert i2["last_event_at"] == "2026-12-21T01:40:00Z"
+    i3 = by_id["i3"]  # BLOCKED
+    assert i3["stage"] == "blocked" and i3["stage_index"] is None
+    assert i3["stage_label"] == "阻塞"
+    assert i3["next_action"] == "需要解除阻塞"
+    assert i3["last_event_at"] == "2026-12-21T01:30:00Z"
+
+
+def test_snapshot_summary_full_world() -> None:
+    dash, _s, _g = build(make_world())
+    snap = _run_sync(dash.snapshot(now=NOW))
+    assert snap["summary"] == {
+        "running_agents": 1,        # 仅 T-rev-1 running
+        "active_issues": 1,         # 仅 i1 在流水线（i2 done / i3 blocked）
+        "attention_count": 4,       # i1 三角色任务缺失 + i2 reviewer 卡滞
+        "waiting_ci_or_review": 0,  # 无 review/ci 阶段 issue
+        "breaker_active": False,
+        "generated_at": NOW.isoformat(),
+    }
+    # 无 request 的 issue（i2）→ 角色 issue_title 拿不到为 None，不猜
+    i2_roles = (next(r for r in snap["agents"]
+                     if r["issue_id"] == "i2")["roles"])
+    assert all(x["issue_title"] is None for x in i2_roles)
+    assert all(x["issue_number"] == 102 for x in i2_roles)
+
+
+def test_snapshot_three_roles_same_issue_summary() -> None:
+    dash, _s, _g = build(make_three_role_world())
+    snap = _run_sync(dash.snapshot(now=NOW))
+    # 三角色同 Issue 口径：代理按角色计（分别计），Issue 只计一次
+    assert snap["summary"]["running_agents"] == 1   # 仅 dev running
+    assert snap["summary"]["active_issues"] == 1
+    assert snap["summary"]["attention_count"] == 1  # reviewer queued 卡滞
+    assert snap["summary"]["waiting_ci_or_review"] == 0
+    assert snap["summary"]["breaker_active"] is False
+    rows = {r["issue_id"]: r for r in snap["agents"]}
+    assert set(rows) == {"i9"}
+    roles = {x["role"]: x for x in rows["i9"]["roles"]}
+    assert list(roles) == ["planner", "dev", "reviewer"]
+    for x in roles.values():
+        assert x["issue_number"] == 301
+        assert x["issue_title"] == "重构小部件"
+        assert x["source"] == "factory"
+        assert x["current_action"] is None       # 子任务 3 预留契约
+        assert x["last_heartbeat_at"] is None    # 子任务 3 预留契约
+    p, d, r = roles["planner"], roles["dev"], roles["reviewer"]
+    assert p["status"] == "reported"
+    assert p["started_at"] == "2026-12-21T00:05:00Z"
+    assert p["elapsed_seconds"] == 6900  # 00:05 → 02:00 = 115 min
+    assert p["attention"] is False
+    assert d["status"] == "running"
+    assert d["started_at"] == "2026-12-21T00:40:00Z"
+    assert d["elapsed_seconds"] == 4800  # 00:40 → 02:00 = 80 min
+    assert d["last_activity_at"] == "2026-12-21T01:50:00Z"
+    assert d["attention"] is False
+    assert r["status"] == "queued"
+    assert r["started_at"] is None and r["elapsed_seconds"] is None
+    assert r["stalled"] is True  # 01:00 → 60 min > 30
+    assert r["attention"] is True and r["attention_reason"] == "stalled"
+    # issue 简报阶段字段与 summary 同快照口径一致
+    b = snap["issues"][0]
+    assert b["stage"] == "developing" and b["stage_index"] == 1
+    assert b["last_event_at"] == "2026-12-21T00:50:00Z"
+
+
+def test_snapshot_conversation_summary_scoped() -> None:
+    world = make_world()
+    world["projects"][1]["feature_flags"]["integration_breaker"] = True
+    dash, _s, _g = build(world)
+    full = _run_sync(dash.snapshot(now=NOW))
+    conv = _run_sync(dash.snapshot(now=NOW, conversation_id="conv-1"))
+    # 圈定后只剩 i1 → summary/agents 与圈定后的 issues 一致
+    assert conv["summary"]["active_issues"] == 1
+    assert conv["summary"]["running_agents"] == 0  # i1 三角色均任务缺失
+    assert conv["summary"]["attention_count"] == 3  # i1 三角色 unknown_task
+    assert conv["summary"]["waiting_ci_or_review"] == 0
+    # a/r2 不可见 → 其熔断不计入（与 status() 随可见行聚合同口径）
+    assert conv["summary"]["breaker_active"] is False
+    assert {r["issue_id"] for r in conv["agents"]} == {"i1"}
+    # 全量对照：i2 reviewer（running + 卡滞）与 a/r2 熔断只在全量视图计入
+    assert full["summary"]["running_agents"] == 1
+    assert full["summary"]["attention_count"] == 4
+    assert full["summary"]["breaker_active"] is True
+
+
+def test_agent_row_missing_task_attention_unknown_task() -> None:
+    dash, _s, _g = build(make_world())
+    e = dash._agent_row("dev", "T-x", None, NOW, 101, "标题")
+    # 旧字段保留
+    assert e["role"] == "dev" and e["task_id"] == "T-x"
+    assert e["status"] == "unknown" and e["status_label"] == "未知"
+    assert e["agent_id"] == "unknown" and e["stalled"] is False
+    # 新契约字段：任务缺失 → 时间全 None、attention 为 true 且原因明确
+    assert e["issue_number"] == 101 and e["issue_title"] == "标题"
+    assert e["source"] == "factory"
+    for k in ("started_at", "updated_at", "elapsed_seconds",
+              "last_activity_at", "current_action", "last_heartbeat_at"):
+        assert e[k] is None
+    assert e["attention"] is True
+    assert e["attention_reason"] == "unknown_task"
+
+
+def test_agent_row_times_from_task_ledger() -> None:
+    dash, _s, _g = build(make_world())
+    task = {"status": "running", "agent_id": "a1",
+            "updated_at": "2026-12-21T01:30:00Z",
+            "runs": [{"started_at": "2026-12-21T01:00:00Z"},
+                     {"started_at": "2026-12-21T00:30:00Z"},
+                     {"started_at": None},
+                     {"started_at": "garbage"}]}
+    e = dash._agent_row("dev", "T-t", task, NOW, 202, None)
+    assert e["started_at"] == "2026-12-21T00:30:00Z"  # runs 最早
+    assert e["updated_at"] == "2026-12-21T01:30:00Z"
+    assert e["last_activity_at"] == "2026-12-21T01:30:00Z"
+    assert e["elapsed_seconds"] == 5400  # 00:30 → 02:00 = 90 min
+    assert e["stalled"] is False  # 恰好 30 min 不超
+    assert e["attention"] is False and e["attention_reason"] is None
+    assert e["issue_number"] == 202 and e["issue_title"] is None
+    assert e["source"] == "factory"
+    assert e["current_action"] is None and e["last_heartbeat_at"] is None
+
+
+def test_agent_row_unparseable_time_attention() -> None:
+    dash, _s, _g = build(make_world())
+    e = dash._agent_row("dev", "T-bad",
+                        {"status": "running", "updated_at": "not-a-time",
+                         "runs": []}, NOW, 1, None)
+    assert e["started_at"] is None
+    assert e["updated_at"] is None and e["last_activity_at"] is None
+    assert e["elapsed_seconds"] is None
+    assert e["stalled"] is None  # 时间不可解析 → 死活不明，不猜
+    assert e["attention"] is True
+    assert e["attention_reason"] == "unknown_time"
+    # waiting-approval / failed 是更具体的事实，优先于时间类原因
+    e2 = dash._agent_row("dev", "T-w",
+                         {"status": "waiting-approval",
+                          "updated_at": "not-a-time"}, NOW, 1, None)
+    assert e2["attention_reason"] == "waiting_approval"
+    e3 = dash._agent_row("dev", "T-f",
+                         {"status": "failed",
+                          "updated_at": "2026-12-21T01:00:00Z"}, NOW, 1,
+                         None)
+    assert e3["attention"] is True and e3["attention_reason"] == "failed"
 
 
 # ---------- issue_detail ----------

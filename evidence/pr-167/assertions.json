@@ -1,0 +1,32 @@
+{
+  "assertions": [
+    {
+      "description": "验收1·单元测试覆盖全部验收场景：tests/test_factory_dashboard.py 场景→测试对照——正常六阶段映射=test_stage_view_all_known_states（锁定流水线六阶段 index 恰为 {0..5}）；blocked/paused/cancelled=同测试+test_snapshot_issue_brief_stage_fields（i3=BLOCKED 端到端，stage_index=null）；未知 state→blocked 且保留原 state=test_stage_view_unknown_and_none；任务缺失=test_agent_row_missing_task_attention_unknown_task；时间不可解析=test_agent_row_unparseable_time_attention+test_elapsed_seconds_boundaries；等待审批=test_attention_reason_precedence（waiting_approval 优先于 stalled）；卡滞=test_attention_reason_precedence+test_snapshot_three_roles_same_issue_summary（reviewer stalled→attention）；对话圈定计数=test_snapshot_conversation_summary_scoped；summary 纯函数口径=test_summary_counts_pure。独立验证 Agent 实跑一次性脚本（190 项断言全过）复核极端用例：未知态 WEIRD_STATE_X→stage=blocked/stage_index=null/next_action=需要解除阻塞；running+updated_at=not-a-time+无 runs→时间字段全 null、attention=true、attention_reason=unknown_time；任务缺失→unknown_task。测试 28→41（新增 13 个测试函数），41 passed。",
+      "passed": true
+    },
+    {
+      "description": "验收2·三角色同 Issue 快照口径：make_three_role_world fixture 构造 planner+dev+reviewer 同属 i9（gh issue 301），test_snapshot_three_roles_same_issue_summary 断言 summary 口径——running_agents=1（仅 dev running，同 Issue 多角色分别计代理）、active_issues=1（Issue 只计一次）、attention_count=1（角色级）；独立验证 Agent 实跑复核 summary 四计数与圈定后 issues/agents 逐项重算一致（conversation 圈定视图不混入其他对话计数，不可见项目熔断不计入、全量视图对照计入）。",
+      "passed": true
+    },
+    {
+      "description": "验收3·向后兼容，不靠删断言通过：git diff --name-status 仅 app/factory/dashboard.py 与 tests/test_factory_dashboard.py 两文件（+624/−15）；diff 中测试文件唯一删除行是顶层键集断言的一行且被扩展加入 summary（增键非删断言），测试名称级比对零删除；独立验证 Agent 用 origin/master 版与 HEAD 版 dashboard 对同 fixture 同 now 各跑一次 snapshot 对比（190 项断言全过）——顶层旧键全在、新=旧+summary，issue 简报新增键恰为契约六字段 {stage,stage_label,stage_index,last_event_at,waiting_reason,next_action} 且旧键值不变，角色行新增键恰为契约 11 字段且旧键 {role,task_id,status,status_label,agent_id,stalled} 值不变（prs[].checks.fetched_at 为墙钟时间戳属既有行为，非本 diff 引入）；current_action/last_heartbeat_at 在实跑快照全部角色中恒 null（为子任务 3 预留，不伪造心跳）。",
+      "passed": true
+    },
+    {
+      "description": "验收4·统一检查与定向测试证据：python scripts/check.py --fast --tests tests/test_factory_dashboard.py → 41 passed in 0.19s，ruff 与架构门禁（import-linter Contracts: 1 kept）exit 0，末尾 [check] PASSED，完整日志 evidence/pr-167/check-output.txt；python scripts/check.py --fast 亦 [check] PASSED；python scripts/check.py --full → 1268 passed, 2 skipped in 618.99s，[check] PASSED，日志 evidence/pr-167/check-output-full.txt（此前 worktree 中 test_cloudflared_binary_present_and_gitignored 的环境性失败已定性：cloudflared.exe 为 .gitignore 忽略的本机二进制、不在本 diff 内，独立验证 Agent 单测复现并实证归因；全量跑时将该本机二进制补位 worktree，仅影响本地环境，不影响 diff 与 CI）。",
+      "passed": true
+    },
+    {
+      "description": "验收5·脱敏 snapshot JSON 片段：独立验证 Agent 实跑 snapshot() 产出（全虚构测试数据，无真实路径/令牌），已贴入 PR 正文——summary（running_agents/active_issues/attention_count/waiting_ci_or_review/breaker_active/generated_at）、一个 issue 的 stage 字段（DEVELOPING→stage=developing/stage_index=1/next_action=等待开发完成）、一个 agent role 新字段（issue_number/issue_title/source=factory/started_at/elapsed_seconds/attention/current_action=null/last_heartbeat_at=null）。",
+      "passed": true
+    },
+    {
+      "description": "范围纪律核查：改动仅 app/factory/dashboard.py 与 tests/test_factory_dashboard.py；未触碰调度/合并/审批状态机（store.py 未改）、未做前端（web/ 未改）、未动 vocabulary.py（stage_label 归 dashboard 拥有，vocabulary.py 明文 issue 状态标签复用 factory.dashboard 服务端表）；无 noqa/type: ignore/lint 配置/阈值改动；stage 映射表键集==KNOWN_ISSUE_STATES==_ISSUE_TRANSITIONS 键∪ISSUE_TERMINAL_STATES（20 态，独立验证 Agent 脚本实证键集相等），stage 词表恰为 Issue 正文十词，未知态 fail-closed→blocked；不编造纪律：无百分比字段、无伪造动作/心跳，next_action 仅来自静态规则表。",
+      "passed": true
+    },
+    {
+      "description": "check_pr 自验：证据提交后运行 python scripts/check_pr.py evidence/pr-167 --changed-from origin/master → 「Evidence gate passed: developer（assertions.json），7 assertions，proof: check-output.txt」，exit 0；本条回填并 amend 后同分支复验同样通过；revision 由 CI 以 GITHUB_SHA 自动重绑，无需手工维护。",
+      "passed": true
+    }
+  ]
+}
