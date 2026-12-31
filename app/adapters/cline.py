@@ -70,6 +70,7 @@ from app.adapters.base import (
     RunHooks,
     SpawnFn,
     _check_profile,
+    activity_relative_path,
     with_resume_note,
     writes_authorized,
 )
@@ -156,6 +157,14 @@ class _EventSink:
                   if payload is not None else "")
         path = payload.get("path") if isinstance(payload, dict) else None
         await self._hooks.side_effect(f"cline_tool_{tool}", detail, path)
+        # #169：content_start(tool) 是真实事件源 → 动作上报（路径相对化，
+        # 不存工具入参全文）
+        await self._hooks.activity(
+            "file" if path or "file" in tool.lower() else "tool",
+            tool,
+            activity_relative_path(
+                path, self._hooks.task.get("workspace")),
+        )
 
 
 class ClineAdapter(EngineAdapter):
@@ -179,8 +188,13 @@ class ClineAdapter(EngineAdapter):
     def capabilities(self) -> EngineCapabilities:
         """能力面如实上报（#48）：cline CLI 3.0.77 实测 --help 无 --agent/profile
         启动旗标，亦无 user 级 agent 发现来源 → 双 False（基类安全默认）；
-        显式非默认 profile 请求 → _check_profile 显式 EngineError，绝不静默回退。"""
-        return {"agent_discovery": False, "direct_profile_invocation": False}
+        显式非默认 profile 请求 → _check_profile 显式 EngineError，绝不静默回退。
+
+        action_reporting=True（#169）：--json 事件流 content_start(contentType=tool)
+        是真实工具动作事件源（_EventSink 上报，路径相对化）。
+        """
+        return {"agent_discovery": False, "direct_profile_invocation": False,
+                "action_reporting": True}
 
     # ---------- EngineAdapter ----------
     async def ensure_thread(self, task: dict[str, Any], run: dict[str, Any],

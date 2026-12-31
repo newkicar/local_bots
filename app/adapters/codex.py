@@ -58,6 +58,7 @@ from app.adapters.base import (
     RunHooks,
     SpawnFn,
     _check_profile,
+    activity_relative_path,
     with_resume_note,
     writes_authorized,
 )
@@ -190,10 +191,19 @@ class _CodexEventSink:
             elif itype in ("reasoning", "error", "function_call_output"):
                 return
             else:
+                raw_path = item.get("path") or item.get("file_path")
                 await self._hooks.side_effect(
                     itype or "unknown",
                     json.dumps(item, ensure_ascii=False)[:500],
-                    item.get("path") or item.get("file_path"),
+                    raw_path,
+                )
+                # #169：item.completed 是真实事件源 → 动作上报（路径相对化，
+                # 不存完整工具参数/大段输出；无路径的条目 kind=tool）
+                await self._hooks.activity(
+                    "file" if raw_path or "file" in (itype or "") else "tool",
+                    itype or "unknown",
+                    activity_relative_path(
+                        raw_path, self._hooks.task.get("workspace")),
                 )
         elif etype in ("turn.failed", "error"):
             self.turn_fail = str(event.get("error") or event.get("message") or text[:300])
@@ -226,7 +236,9 @@ class CodexAdapter(EngineAdapter):
           本适配器也不读 ~/.codex/config.toml 发明调用路径）；
         - delegated_only agent 被当顶层执行 → 显式 EngineError，绝不静默回退 default；
         - thread_resume=True（#50）：codex exec resume <session> 复用持久会话
-          （engine_thread_id 即 session id，followup 沿同一会话续行）。
+          （engine_thread_id 即 session id，followup 沿同一会话续行）；
+        - action_reporting=True（#169）：--json 事件流 item.completed 是真实
+          工具/文件动作事件源（_CodexEventSink 上报，路径相对化）。
         """
         return {
             "agent_discovery": True,
@@ -239,6 +251,7 @@ class CodexAdapter(EngineAdapter):
                 "custom": "delegated_only",
             },
             "non_default_profile_policy": "explicit_failure",
+            "action_reporting": True,
         }
 
     # ---------- EngineAdapter ----------

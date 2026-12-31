@@ -5,7 +5,12 @@ import asyncio
 import os
 from typing import Any
 
-from app.adapters.base import EngineAdapter, EngineError, RunSuspended
+from app.adapters.base import (
+    EngineAdapter,
+    EngineCapabilities,
+    EngineError,
+    RunSuspended,
+)
 
 
 class FakeEngine(EngineAdapter):
@@ -37,6 +42,13 @@ class FakeEngine(EngineAdapter):
         self.high_water = 0
         self._lock = asyncio.Lock()
 
+    def capabilities(self) -> EngineCapabilities:
+        """#169：FakeEngine 声明支持动作上报——execute 在真实执行点发出
+        确定性 tool/test 动作（非定时器伪造；挂起/失败路径不执行不上报）。"""
+        return {"agent_discovery": False,
+                "direct_profile_invocation": False,
+                "action_reporting": True}
+
     async def ensure_thread(self, task: dict[str, Any], run: dict[str, Any], hooks) -> str | None:
         thread = task.get("engine_thread_id") or f"thread-{task['task_id']}"
         await hooks.thread_bound(thread)
@@ -52,6 +64,10 @@ class FakeEngine(EngineAdapter):
             )
         if self._fail:
             raise EngineError("fake engine boom")
+        # #169 验收动作链：执行开始报 tool、结束报 test（hasattr 守卫兼容
+        # 无 activity 方法的最小 hooks 测试替身）
+        if hasattr(hooks, "activity"):
+            await hooks.activity("tool", "fake tool call")
         async with self._lock:
             self.in_flight += 1
             self.high_water = max(self.high_water, self.in_flight)
@@ -62,6 +78,8 @@ class FakeEngine(EngineAdapter):
         finally:
             async with self._lock:
                 self.in_flight -= 1
+        if hasattr(hooks, "activity"):
+            await hooks.activity("test", "fake test run")
         return f"fake result [{task['task_id']} attempt={run['attempt']} note={resume_note} thread={thread}"
 
     async def reconcile_running(self, task, run, thread) -> dict[str, Any]:

@@ -14,6 +14,7 @@ MergeController/Janitor 的执行链路一律不动）。拿不到的部分
 """
 
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -391,12 +392,16 @@ def _elapsed_seconds(now: datetime, started_at: str | None) -> int | None:
 
 
 def _attention_reason(status: str | None, stalled: bool | None,
-                      task_missing: bool) -> str | None:
-    """关注原因枚举词（#167 子任务 1）；None = 无需关注。
+                      task_missing: bool, *,
+                      has_heartbeat: bool = False) -> str | None:
+    """关注原因枚举词（#167 子任务 1；#169 增 no_heartbeat）；None = 无需关注。
 
     优先级（具体事实先于通用卡滞）：unknown_task > waiting_approval >
-    failed > unknown_time > stalled。unknown_time = 任务仍在活动状态但
-    台账时间缺失/不可解析，无法判定死活（不猜，attention 仍为 true）。
+    failed > unknown_time > stalled/no_heartbeat。unknown_time = 任务仍在
+    活动状态但台账时间缺失/不可解析，无法判定死活（不猜，attention 仍为
+    true）。stalled 与 no_heartbeat 互斥（#169）：有过心跳但停跳超阈 →
+    stalled；从无心跳、回退 updated_at 判超阈 → no_heartbeat（可能未
+    启动/引擎未及第一跳）。
     """
     if task_missing:
         return "unknown_task"
@@ -407,7 +412,31 @@ def _attention_reason(status: str | None, stalled: bool | None,
     if stalled is None:
         return "unknown_time"
     if stalled is True:
-        return "stalled"
+        return "stalled" if has_heartbeat else "no_heartbeat"
+    return None
+
+
+def _current_action(activity: dict[str, Any] | None,
+                    supports: bool | None,
+                    status: str | None) -> str | None:
+    """当前动作（#169）：仅 running 任务有当前动作，绝不伪造。
+
+    - 最近一条动作类活动（tool/file/test）标签优先（适配器真实事件源）；
+    - 无动作活动时按能力面如实降级：支持上报 → 「运行中（无动作细节）」
+      （与心跳诚实文案同口径）；不支持 → 「暂无动作上报」；
+    - 能力未知（supports None）→ None（不猜）；
+    - 非 running（终态/排队/缺失）→ None（终态后不再显示运行中）。
+    """
+    if status != "running":
+        return None
+    latest = (activity or {}).get("latest_action") or {}
+    label = latest.get("label")
+    if label:
+        return str(label)
+    if supports is True:
+        return "运行中（无动作细节）"
+    if supports is False:
+        return "暂无动作上报"
     return None
 
 
@@ -599,12 +628,17 @@ class FactoryDashboard:
 
     def __init__(self, store: FactoryStore, task_manager: TaskManager,
                  gate: ApprovalGate, gateway: GitHubGateway | None = None,
-                 *, stall_after_min: float = 30.0) -> None:
+                 *, stall_after_min: float = 30.0,
+                 action_reporting: Mapping[str, bool] | None = None) -> None:
         self._store = store
         self._tm = task_manager
         self._gate = gate
         self._gateway = gateway
         self._stall_after_min = stall_after_min
+        # #169：引擎名 → 是否支持动作上报（main.py 经 capabilities 装配）。
+        # None / 引擎缺席 = 能力未知 → 当前动作不猜（None），不伪造。
+        self._action_reporting = (
+            dict(action_reporting) if action_reporting is not None else None)
 
     # ---------- 公开入口 ----------
     async def snapshot(
@@ -1120,6 +1154,17 @@ class FactoryDashboard:
             cache[task_id] = await self._tm.get_task(task_id)
         return cache[task_id]
 
+    async def _activity_summary(self, task_id: str) -> dict[str, Any]:
+        """任务活动摘要只读消费（#169）：快照只带摘要，不碰全量流水。
+
+        测试替身/旧版 TaskManager 无 activity_summary → 空摘要（角色行
+        回退台账时间，不崩）。
+        """
+        fn = getattr(self._tm, "activity_summary", None)
+        if fn is None:
+            return {}
+        return await fn(task_id) or {}
+
     def _upstreams(self, issue: dict, bundle: dict[str, Any]) -> list[dict]:
         """上游依赖状态：依赖 DAG 边中本 issue gh 为依赖方的边；
         上游未登记 → unknown。"""
@@ -1158,17 +1203,20 @@ class FactoryDashboard:
             if b["planner_task_id"]:
                 t = await self._load_task(b["planner_task_id"], cache)
                 roles.append(self._agent_row(
-                    "planner", b["planner_task_id"], t, now, gh_no, title))
+                    "planner", b["planner_task_id"], t, now, gh_no, title,
+                    await self._activity_summary(b["planner_task_id"])))
             if b["dev_task"].get("task_id"):
                 t = await self._load_task(b["dev_task"]["task_id"], cache)
                 roles.append(self._agent_row(
-                    "dev", b["dev_task"]["task_id"], t, now, gh_no, title))
+                    "dev", b["dev_task"]["task_id"], t, now, gh_no, title,
+                    await self._activity_summary(b["dev_task"]["task_id"])))
             if b["review_task"].get("task_id"):
                 t = await self._load_task(
                     b["review_task"]["task_id"], cache)
                 roles.append(self._agent_row(
                     "reviewer", b["review_task"]["task_id"], t, now,
-                    gh_no, title))
+                    gh_no, title,
+                    await self._activity_summary(b["review_task"]["task_id"])))
             if not roles:
                 continue
             rows.append({
@@ -1184,21 +1232,28 @@ class FactoryDashboard:
     def _agent_row(self, role: str, task_id: str,
                    task: dict[str, Any] | None, now: datetime,
                    issue_number: int | None,
-                   issue_title: str | None) -> dict[str, Any]:
-        """单角色行：状态 / agent / 审批挂起 + 卡滞判定
-        （非 active → False；active 但无时间戳 → None；否则比阈值）
-        + #167 子任务 1 契约字段。
+                   issue_title: str | None,
+                   activity: dict[str, Any] | None = None) -> dict[str, Any]:
+        """单角色行：状态 / agent / 审批挂起 + 卡滞判定 + 活动摘要字段
+        （#167 子任务 1 契约 + #169 心跳/当前动作）。
 
-        时间字段只取任务台账事实：started_at = runs 最早非空
-        started_at（该角色首次启动），updated_at / last_activity_at =
-        任务台账 updated_at（子任务 3 接心跳后 last_activity_at 改由
-        心跳时间承担）；缺失/不可解析 → None，不拿当前时间冒充。
-        current_action / last_heartbeat_at 为子任务 3 预留契约，现阶段
-        恒 None（不按运行时长猜动作）。
+        卡滞判定（#169）：active 任务优先看 last_heartbeat_at（心跳在跳 =
+        进程活着，长任务不因状态未变化误报）；从无心跳回退任务台账
+        updated_at（旧行为）；两者皆缺失/不可解析 → None（不猜）。
+
+        时间字段：started_at = runs 最早非空 started_at（该角色首次启动）；
+        last_activity_at = 活动摘要最近活动时间，无活动数据回退台账
+        updated_at；last_heartbeat_at = 最近心跳活动时间（无 → None）；
+        current_action 见 _current_action（仅 running，绝不伪造）。
         """
         entry = _role_entry(role, task_id, task)
+        act = activity or {}
+        last_hb = act.get("last_heartbeat_at")
         if entry["status"] not in _ACTIVE_TASK_STATES:
             entry["stalled"] = False
+        elif last_hb is not None:
+            entry["stalled"] = _stalled(
+                now, last_hb, self._stall_after_min)
         elif (task or {}).get("updated_at") is None:
             entry["stalled"] = None
         else:
@@ -1207,7 +1262,8 @@ class FactoryDashboard:
         started = _earliest_run_start(task)
         updated = _gated_ts((task or {}).get("updated_at"))
         reason = _attention_reason(
-            entry["status"], entry["stalled"], task is None)
+            entry["status"], entry["stalled"], task is None,
+            has_heartbeat=last_hb is not None)
         entry.update({
             "issue_number": issue_number,
             "issue_title": issue_title,
@@ -1215,13 +1271,24 @@ class FactoryDashboard:
             "started_at": started,
             "updated_at": updated,
             "elapsed_seconds": _elapsed_seconds(now, started),
-            "last_activity_at": updated,
+            "last_activity_at": act.get("last_activity_at") or updated,
             "attention": reason is not None,
             "attention_reason": reason,
-            "current_action": None,
-            "last_heartbeat_at": None,
+            "current_action": _current_action(
+                act, self._supports_action_reporting(task), entry["status"]),
+            "last_heartbeat_at": last_hb,
         })
         return entry
+
+    def _supports_action_reporting(self, task: dict[str, Any] | None) -> bool | None:
+        """引擎是否支持动作上报（#169）：能力映射未装配 / 任务缺失 / 引擎
+        不在映射 → None（未知，不猜）。"""
+        if self._action_reporting is None or task is None:
+            return None
+        engine = task.get("engine")
+        if not engine:
+            return None
+        return self._action_reporting.get(engine)
 
     # ---------- worktree 视图 ----------
     async def _worktrees_view(self, wts: list[dict],

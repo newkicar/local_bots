@@ -6,6 +6,8 @@ import os
 import shutil
 import sqlite3
 
+import pytest
+
 from app.task_manager import InvalidTransition, TaskManager
 
 BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tmp_workspace")
@@ -295,4 +297,176 @@ async def test_active_task_ids_reflects_running_and_waiting():
     assert await tm.active_task_ids() == {t1["task_id"], t2["task_id"]}
     await tm.transition_run(t1["runs"][0]["run_id"], "completed", result="done")
     assert await tm.active_task_ids() == {t2["task_id"]}
+    await tm.close()
+
+
+# ---------- #169 活动上报（task_activity：append-only 可观测性） ----------
+
+async def test_activity_table_migration_idempotent():
+    """旧库（#169 前形态：无 task_activity 表）open() 即升级；重复 open 幂等。"""
+    db = os.path.join(_dir("activity-migration"), "legacy.db")
+    conn = sqlite3.connect(db)
+    conn.executescript(_LEGACY_TASKS_SCHEMA)
+    conn.execute(
+        "INSERT INTO tasks(task_id, seq, engine, workspace, status,"
+        " created_at, updated_at) VALUES('T-old', 1, 'jarvis', 'C:\\ws',"
+        " 'queued', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00')")
+    conn.commit()
+    conn.close()
+    # 升级前确认旧库确无活动表（迁移前提成立）
+    conn = sqlite3.connect(db)
+    names = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "task_activity" not in names
+    conn.close()
+
+    tm = TaskManager(db)
+    await tm.open()
+    conn = sqlite3.connect(db)
+    try:
+        names = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table','index')")}
+        assert "task_activity" in names
+        assert "idx_activity_task" in names   # (task_id, created_at)
+        assert "idx_activity_run" in names    # (run_id, created_at)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(task_activity)")}
+        assert cols == {"activity_id", "task_id", "run_id", "kind", "label",
+                        "detail", "created_at"}
+    finally:
+        conn.close()
+    # 升级后立即可写可读
+    row = await tm.append_activity("T-old", "R-old", "tool", "调用工具")
+    assert row is not None and row["kind"] == "tool"
+    assert len(await tm.list_activities(task_id="T-old")) == 1
+    await tm.close()
+    # 重复升级幂等（CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS；
+    # 新实例模拟服务重启再 open）
+    tm2 = TaskManager(db)
+    await tm2.open()
+    assert len(await tm2.list_activities(task_id="T-old")) == 1
+    await tm2.close()
+    tm3 = TaskManager(db)
+    await tm3.open()
+    await tm3.close()
+
+
+async def test_append_activity_basic_and_summary():
+    tm = await _tm("activity-basic")
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+    assert await tm.activity_summary(tid) == {
+        "latest": None, "latest_action": None,
+        "last_heartbeat_at": None, "last_activity_at": None}
+
+    await tm.append_activity(tid, rid, "started", "开始执行")
+    await tm.append_activity(tid, rid, "tool", "edit main.py", "main.py")
+    await tm.append_activity(tid, rid, "test", "跑 pytest")
+    hb = await tm.append_activity(tid, rid, "heartbeat", "运行中（无动作细节）")
+    assert hb is not None
+    s = await tm.activity_summary(tid)
+    assert s["latest"]["kind"] == "heartbeat"          # 任意 kind 最近一条
+    assert s["latest_action"]["kind"] == "test"        # 动作类最近一条
+    assert s["last_heartbeat_at"] == hb["created_at"]
+    assert s["last_activity_at"] == hb["created_at"]
+    # list_activities：新→旧 + run 圈定 + limit 上限
+    rows = await tm.list_activities(task_id=tid)
+    assert [r["kind"] for r in rows] == ["heartbeat", "test", "tool", "started"]
+    assert len(await tm.list_activities(run_id=rid, limit=2)) == 2
+    assert await tm.list_activities(task_id="T-none") == []
+    await tm.close()
+
+
+async def test_append_activity_kind_and_label_validation():
+    tm = await _tm("activity-validate")
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+    with pytest.raises(ValueError):
+        await tm.append_activity(tid, rid, "not-a-kind", "x")
+    with pytest.raises(ValueError):
+        await tm.append_activity(tid, rid, "tool", "   ")  # 清洗后为空
+    await tm.close()
+
+
+async def test_append_activity_truncation():
+    tm = await _tm("activity-trunc")
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+    row = await tm.append_activity(tid, rid, "tool", "长" * 5000,
+                                   "细" * 5000)
+    assert len(row["label"]) == 120 and row["label"].endswith("…")
+    assert len(row["detail"]) == 500 and row["detail"].endswith("…")
+    stored = (await tm.list_activities(task_id=tid))[0]
+    assert len(stored["label"]) == 120
+    await tm.close()
+
+
+async def test_append_activity_sensitive_redaction():
+    """敏感字段不落库（#169）：key=value 密钥 / sk- 长密钥 / Bearer 令牌脱敏。"""
+    tm = await _tm("activity-secret")
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+    secret_kv = "api_key=abc123secretvalue token: deadbeef"
+    secret_sk = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    secret_bearer = "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
+    row = await tm.append_activity(tid, rid, "tool", "调用",
+                                   f"{secret_kv} {secret_sk} {secret_bearer}")
+    assert "abc123secretvalue" not in row["detail"]
+    assert "deadbeef" not in row["detail"]
+    assert "sk-ant-api03" not in row["detail"]
+    assert "eyJhbGciOiJIUzI1NiJ9" not in row["detail"]
+    assert row["detail"].count("[redacted]") == 4
+    # 换行/大段输出折叠为单空格（挡大段输出块）
+    row2 = await tm.append_activity(tid, rid, "tool", "调用", "line1\nline2\n\nline3")
+    assert row2["detail"] == "line1 line2 line3"
+    await tm.close()
+
+
+async def test_append_activity_heartbeat_rate_limit():
+    """同一 run 心跳限频：最多每 5 秒一条（注入 clock 确定化窗口）。"""
+    now = ["2026-12-31T00:00:00+00:00"]
+    tm = TaskManager(os.path.join(_dir("activity-ratelimit"), "tm.db"),
+                     clock=lambda: now[0])
+    await tm.open()
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+
+    assert await tm.append_activity(tid, rid, "heartbeat", "心跳") is not None
+    now[0] = "2026-12-31T00:00:04+00:00"   # +4s < 5s → 跳过
+    assert await tm.append_activity(tid, rid, "heartbeat", "心跳") is None
+    now[0] = "2026-12-31T00:00:05+00:00"   # +5s → 放行（最多每 5 秒一条）
+    assert await tm.append_activity(tid, rid, "heartbeat", "心跳") is not None
+    # 不同 run 不受该 run 限频影响
+    t2 = await tm.create_task(instruction="y")
+    rid2 = t2["runs"][0]["run_id"]
+    assert await tm.append_activity(t2["task_id"], rid2, "heartbeat", "心跳") \
+        is not None
+    # 非心跳 kind 不限频
+    now[0] = "2026-12-31T00:00:05+00:00"
+    assert await tm.append_activity(tid, rid, "tool", "a") is not None
+    assert await tm.append_activity(tid, rid, "tool", "b") is not None
+    # 新→旧；同一时刻按 rowid 倒序（b > a > 心跳@05s > 心跳@00s）。
+    # 心跳共 2 条：首条 + 恰满 5s 窗口放行的第 3 次（被限频跳过的那次不落库）
+    rows = await tm.list_activities(run_id=rid)
+    assert [r["label"] for r in rows] == ["b", "a", "心跳", "心跳"]
+    assert sum(1 for r in rows if r["label"] == "心跳") == 2
+    await tm.close()
+
+
+async def test_append_activity_retention_cap(monkeypatch):
+    """活动保留上限（#169）：每任务超限删最旧（append 序），防无限增长。"""
+    import app.task_manager as tm_mod
+    monkeypatch.setattr(tm_mod, "_ACTIVITY_KEEP_PER_TASK", 5)
+    tm = await _tm("activity-keep")
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+    for i in range(8):
+        await tm.append_activity(tid, rid, "tool", f"动作-{i}")
+    rows = await tm.list_activities(task_id=tid, limit=100)
+    assert len(rows) == 5                      # 上限 5，最旧 3 条已删
+    assert {r["label"] for r in rows} == {"动作-3", "动作-4", "动作-5",
+                                          "动作-6", "动作-7"}
+    # 上限内不删除
+    monkeypatch.setattr(tm_mod, "_ACTIVITY_KEEP_PER_TASK", 100)
+    await tm.append_activity(tid, rid, "tool", "动作-8")
+    assert len(await tm.list_activities(task_id=tid, limit=200)) == 6
     await tm.close()

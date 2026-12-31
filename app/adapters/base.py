@@ -13,8 +13,16 @@ with_resume_note（resume 备注组装）与 SpawnFn 类型别名；条件/类�
 from __future__ import annotations
 
 import abc
+import logging
+import os
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, TypedDict
+
+logger = logging.getLogger(__name__)
+
+#: 心跳 label 诚实文案单点（#169）：纯 heartbeat 只能证明进程还活着，
+#: 绝不伪造动作——Dispatcher 心跳任务与 RunHooks.heartbeat 缺省共用本文案。
+HEARTBEAT_LABEL = "运行中（无动作细节）"
 
 # 鸭子类型 spawn：spawn(cmd: list[str], cwd: str, env: dict[str, str] | None) -> async proc
 # （proc：stdout.read(n) 分块读（自组行缓冲，行长限制免疫） / stderr.read() /
@@ -92,13 +100,38 @@ def with_resume_note(instruction: str, resume_note: str | None) -> str:
             else f"[恢复备注] {resume_note}")
 
 
+def activity_relative_path(path: str | None,
+                           workspace: str | None) -> str | None:
+    """活动上报路径清洗（#169）：活动表只留必要相对路径，绝不存完整绝对路径。
+
+    workspace 下路径 → 相对路径（统一 / 分隔）；workspace 外或不可相对化
+    （跨盘等 ValueError）→ 只留文件名（不泄露目录结构）；空/非法 → None。
+    relpath/basename 是纯字符串计算（pathlib 无 relpath 对位），非文件 IO。
+    """
+    p = (path or "").strip()
+    if not p:
+        return None
+    ws = (workspace or "").strip()
+    if ws:
+        try:
+            rel = os.path.relpath(p, ws)
+        except ValueError:  # 跨盘符等不可相对化 → 落文件名兜底
+            rel = ""
+        if rel and not rel.startswith("..") and not os.path.isabs(rel):
+            return rel.replace(os.sep, "/")
+    return os.path.basename(p) or None
+
+
 class RunHooks:
-    """Dispatcher 注入适配器的单次 Run 回调（副作用台账 / 审批钩子 / Thread 绑定）。"""
+    """Dispatcher 注入适配器的单次 Run 回调（副作用台账 / 审批钩子 / Thread 绑定 /
+    活动上报）。"""
 
     def __init__(self, task: dict[str, Any], run: dict[str, Any], dispatcher: Any) -> None:
         self.task = task
         self.run = run
         self._dispatcher = dispatcher
+        #: 活动上报失败计数（#169：钩子失败不拖垮任务，但留可诊断计数，不静默）
+        self.failures = 0
 
     async def thread_bound(self, thread_id: str) -> None:
         """引擎建立 Thread 后立即上报（Dispatcher 立刻写库，不等任务结束——票 01 验收项）。"""
@@ -107,6 +140,27 @@ class RunHooks:
     async def side_effect(self, kind: str, detail: str, path: str | None = None) -> None:
         """副作用台账（追加式，从不静默回滚）：写了什么文件、跑了什么命令/应用。"""
         await self._dispatcher.record_side_effect(self.run["run_id"], kind, detail, path)
+
+    async def activity(self, kind: str, label: str,
+                       detail: str | None = None) -> None:
+        """上报一条活动（#169）：kind 受控枚举见 TaskManager.ACTIVITY_KINDS。
+
+        失败不得拖垮任务执行：异常只记日志 + 计数（self.failures），绝不外抛、
+        不重试（不许无限重试写库）。dispatcher 侧 record_activity 自带 fail-soft
+        层，本层再兜一层（含测试替身 dispatcher 缺方法的情形）。
+        """
+        try:
+            await self._dispatcher.record_activity(
+                self.task["task_id"], self.run["run_id"], kind, label, detail)
+        except Exception as exc:  # noqa: BLE001
+            self.failures += 1
+            logger.warning("活动上报失败（kind=%s run=%s，计数不外抛）：%s",
+                           kind, self.run.get("run_id"), exc)
+
+    async def heartbeat(self, label: str | None = None) -> None:
+        """心跳便捷上报：label 缺省为诚实文案 HEARTBEAT_LABEL（#169 纪律：
+        纯 heartbeat 只证明进程存活，禁止伪造「正在思考/正在改文件」类动作）。"""
+        await self.activity("heartbeat", label or HEARTBEAT_LABEL)
 
 
 #: profile 启动方式（#94 契约词表）：direct = 可按具名 profile 顶层直接启动；
@@ -126,7 +180,10 @@ class EngineCapabilities(TypedDict, total=False):
     - thread_resume：bool，能否在既有 engine_thread_id 上续行；
     - invocation_modes：profile id → ProfileLaunchMode 启动方式；
     - non_default_profile_policy：非默认 profile 政策（当前唯一合法值
-      "explicit_failure"：显式 EngineError，绝不静默回退 default）。
+      "explicit_failure"：显式 EngineError，绝不静默回退 default）；
+    - action_reporting：bool，是否有真实事件源上报工具/文件/测试动作（#169）；
+      False/未声明 = 不支持动作上报，dashboard 显示「暂无动作上报」，
+      绝不以定时器伪造动作。
     """
 
     agent_discovery: bool
@@ -134,6 +191,7 @@ class EngineCapabilities(TypedDict, total=False):
     thread_resume: bool
     invocation_modes: dict[str, ProfileLaunchMode]
     non_default_profile_policy: Literal["explicit_failure"]
+    action_reporting: bool
 
 
 class EngineAdapter(abc.ABC):
@@ -181,7 +239,8 @@ class EngineAdapter(abc.ABC):
         无法执行的非默认 profile 必须显式失败（EngineError），绝不静默回退 default。
         FakeEngine 等无 profile API 的引擎继承基类默认即可，无需改动。
         """
-        return {"agent_discovery": False, "direct_profile_invocation": False}
+        return {"agent_discovery": False, "direct_profile_invocation": False,
+                "action_reporting": False}
 
     async def discover_agents(self, scope: str = "user") -> list[dict[str, Any]]:
         """可选（票 03 发现框架）：枚举本引擎可暴露的 agent/profile 元数据描述符。
