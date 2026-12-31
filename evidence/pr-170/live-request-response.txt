@@ -1,0 +1,112 @@
+# Issue #170 真实接口请求/响应证据
+# 时间: 2026-12-31T19:25:07.176390
+# 目标: 真实 app.main:app（uvicorn 127.0.0.1:8021，scratch 空数据目录）
+# 命令形态: README §9.14 curl 示例（curl.exe，字段同 PowerShell 示例）
+
+[ready] /api/health 200 after 3.1s
+[1] 合法 Bearer 上报（README §9.14 curl 示例请求体）:
+    POST /api/factory/external-agents/report
+    Headers: Authorization: Bearer <token>, Content-Type: application/json
+    Body: {"session_id": "opencode-demo-1", "source": "opencode", "status": "running", "name": "op-code", "current_action": "写测试"}
+--- 响应
+HTTP 200
+{
+  "session_id": "opencode-demo-1",
+  "status": "running",
+  "last_heartbeat_at": "2026-12-31T11:25:12.413340+00:00",
+  "expires_at": null
+}
+
+[2] 同 session_id 重复上报（心跳，README 生命周期用法 2）:
+    Body: {"session_id": "opencode-demo-1", "source": "opencode", "status": "running"}
+--- 响应
+HTTP 200
+{
+  "session_id": "opencode-demo-1",
+  "status": "running",
+  "last_heartbeat_at": "2026-12-31T11:25:12.549587+00:00",
+  "expires_at": null
+}
+
+[DB] session_id='opencode-demo-1' 行数 = 1（幂等：重复上报只保留一行）
+
+[3] 无 token 上报（拒绝口径：401 且不落库）:
+--- 响应
+HTTP 401
+{
+  "detail": "missing or invalid token"
+}
+
+[4] 错 token 上报（拒绝口径：401 且不落库）:
+--- 响应
+HTTP 401
+{
+  "detail": "missing or invalid token"
+}
+
+[DB] 被拒会话落库行数 = 0（401 不落库）
+
+[5] 枚举外 source（拒绝口径：422 且不落库）:
+--- 响应
+HTTP 422
+{
+  "detail": [
+    {
+      "type": "literal_error",
+      "loc": [
+        "body",
+        "source"
+      ],
+      "msg": "Input should be 'opencode', 'codex' or 'manual'",
+      "input": "gpt5",
+      "ctx": {
+        "expected": "'opencode', 'codex' or 'manual'"
+      }
+    }
+  ]
+}
+
+[6] 缺必填字段 status（拒绝口径：422 且不落库）:
+--- 响应
+HTTP 422
+{
+  "detail": [
+    {
+      "type": "missing",
+      "loc": [
+        "body",
+        "status"
+      ],
+      "msg": "Field required",
+      "input": {
+        "session_id": "badmiss-1",
+        "source": "manual"
+      }
+    }
+  ]
+}
+
+[DB] 被拒会话落库行数 = 0（422 不落库）
+
+[7] 终态上报 completed（生命周期用法 3：终态行保留期满自动清理）:
+--- 响应
+HTTP 200
+{
+  "session_id": "opencode-demo-1",
+  "status": "completed",
+  "last_heartbeat_at": "2026-12-31T11:25:13.220584+00:00",
+  "expires_at": "2027-01-01T11:25:13.220584+00:00"
+}
+
+[DB] 终态行: status=completed, expires_at=2027-01-01T11:25:13.220584+00:00（非空）
+
+[8] 红线证明：外部上报对工厂执行面零影响（scratch 库直查）:
+    factory_project: 0 行
+    factory_request: 0 行
+    factory_issue: 0 行
+    factory_event: 0 行
+    factory_worktree: 0 行
+    factory_merge: 0 行
+    external_agent_sessions: 1 行（仅外部会话台账被写入）
+
+LIVE_PROBE_OK — 全部断言通过

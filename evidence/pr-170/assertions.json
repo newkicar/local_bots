@@ -1,0 +1,36 @@
+{
+  "assertions": [
+    {
+      "description": "验收1 未鉴权、错误 token、非法 status/source、超长字段、缺 session_id 均被拒绝且不落库——tests/test_factory_external_agents.py 拒绝矩阵全绿（无/错 token→401；缺字段/枚举外/超长/类型不符/未知字段→422）；live 实测（evidence/pr-170/live-request-response.txt，真实 app.main + curl，README §9.14 请求体同形）：401/401/422/422 且 DB 直查被拒会话 0 行",
+      "passed": true
+    },
+    {
+      "description": "验收2 同一 session_id 连续上报只保留一行且动作/心跳更新；终态后进入已完成筛选，过期后不再出现在全量视图——test_report_idempotent_single_row（独立验证去 ON CONFLICT 转红证明非套套逻辑）+ test_report_terminal_expires_at + test_list_purges_only_expired_terminal_rows 全绿；live 实测：连续两次上报 DB 行数=1，终态响应 expires_at=now+24h 非空；终态行前端「已完成」筛选可见（screenshots/final.png manual 已完成卡）",
+      "passed": true
+    },
+    {
+      "description": "验收3 running 会话停止心跳超过阈值后标为需要关注；恢复心跳后自动解除——test_report_stale_running_marks_attention_and_auto_clears（独立验证注入 stalled=False 转红证明非套套逻辑）全绿；外部行复用 #169 词表 stalled/failed 不新增词（no_heartbeat 对外部行不可达：心跳恒服务端时间）；waiting/blocked 安静态不算卡滞",
+      "passed": true
+    },
+    {
+      "description": "验收4 外部代理与内部代理同屏显示且来源可区分，summary 计数正确；外部上报不能改变工厂 Issue 状态（有回归测试）——test_external_report_leaves_factory_state_unchanged（独立验证向 report 路径注入 factory_project UPDATE 转红，含正控制）+ test_dashboard_factory_sections_unchanged_by_external_report（issues/prs/worktrees/approvals/repos/task_status 字节一致）全绿；截图证据：final.png 内外部卡同屏、fdash-src 来源徽章（opencode/codex/manual）可区分、KPI 运行中代理 4/需要关注 3 含外部行",
+      "passed": true
+    },
+    {
+      "description": "验收5 文档示例经实际本地请求验证；PR 附请求/响应与监控台截图证据，统一检查通过——README §9.14 curl 示例请求体在真实 app.main（uvicorn 127.0.0.1:8021，scratch 空数据目录，无 dispatcher 副作用）实测，请求/响应逐条记录 live-request-response.txt（200/200/401/401/422/422/200+终态 expires_at）；监控台截图 5 张（Playwright 真实 Chromium，种子经真实 ExternalAgentService 写路径落库）逐张目验；python scripts/check.py --fast → [check] PASSED（check-output.txt）",
+      "passed": true
+    },
+    {
+      "description": "独立验证（verify ≠ dev，对抗式简报）：PASS+NOTES——全量 pytest 1336 passed 2 skipped（exit 0，lastfailed 空；2 skip 为既有环境哨兵：codex 真 CLI 烟测 + opencode 烟测）；定向 7 文件 241 passed；非套套逻辑 4/4（auth/upsert/stall/工厂副作用逐一中和均使对应验收测试转红，源复原 tree clean）；纪律审计（adapters/dispatcher/permissions 未动、迁移 IF NOT EXISTS 幂等、无 os.chdir、测试无 tmp_path）",
+      "passed": true
+    },
+    {
+      "description": "安全门禁（owner 2026-12-31 批准合并）：新增受鉴权写接口的边界经独立审查——401/422 拒绝矩阵、上报对工厂执行面零影响、服务端时间权威、文档只用 Authorization 头；两个既有认证弱点（?token= 共享回退、空 LD_API_TOKEN 放行）非 #170 引入、仅回环可达，按 owner 批准编目 follow-up issue #175（needs-triage 人工排期）",
+      "passed": true
+    },
+    {
+      "description": "截图证据（Playwright 真实 Chromium，seed_170 经真实 ExternalAgentService 写路径造数 + serve_170 真实 FactoryDashboard 聚合）：final.png=内外部代理卡同屏（内卡 3 + 外卡 4，来源徽章齐全）；desktop-external.png=外部卡特写（manual 已完成 / opencode 运行中带自报动作 / opencode 卡滞「关注：卡滞」）；desktop-agents-attention.png=「需要关注」筛选恰 3 卡（内卡滞/等待审批 + 外卡滞）；mobile-top.png + mobile-agents-attention.png=移动响应式。5 张均逐张目验",
+      "passed": true
+    }
+  ]
+}
