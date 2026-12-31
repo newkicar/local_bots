@@ -1239,9 +1239,9 @@ const FDASH_SNAP = {
       ] },
     { issue_id: "iss-ext", state: "DEVELOPING", state_label: "开发中", active: true,
       roles: [
-        { role: "dev", task_id: "task-ext", status: "running", status_label: "运行中",
-          agent_id: "external:worker-9", stalled: false, issue_number: 105,
-          issue_title: "外部代理丁", source: "external",
+        { role: "external", task_id: null, status: "running", status_label: "运行中",
+          agent_id: "worker-9", stalled: false, issue_number: 105,
+          issue_title: "外部代理丁", source: "opencode",
           started_at: "2026-12-30T07:30:00+00:00",
           updated_at: "2026-12-30T07:58:00+00:00", elapsed_seconds: 1680,
           last_activity_at: "2026-12-30T07:58:00+00:00",
@@ -1331,7 +1331,8 @@ _FACTORY_RENDER_DRIVER_JS = r"""(async () => {
     && text.indexOf("#101 开发任务甲") >= 0
     && text.indexOf("关注：卡滞") >= 0
     && text.indexOf("关注：等待审批") >= 0
-    && text.indexOf("external") >= 0
+    && text.indexOf("opencode") >= 0        // #170：外部来源徽章如实显示 source 原值
+    && text.indexOf("<b>外部代理</b>") >= 0  // #170：role=external → 中文角色标签
     && text.indexOf("1 小时 0 分钟") >= 0
     && text.indexOf("心跳 无") >= 0;
   // Issue 流水线：六阶段（当前高亮/过往完成色/未到置灰）；阻塞不硬塞流水线

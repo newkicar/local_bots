@@ -253,3 +253,25 @@ powershell -File scripts\cloudflare_tunnel.ps1 status
 - quick 链接不转发给他人；Token、cloudflared 凭据（`\.cloudflared\` 下全部文件）
   一律不进仓库、不贴聊天。
 - Access 策略（指定身份 + MFA）启用之前，本远程通道按"内部验证"对待。
+
+## 6. 外部代理上报（可选）
+
+工厂流水线之外的代理（OpenCode、Qwen、手工脚本）也能进同一监控台：
+向 `POST /api/factory/external-agents/report` 上报会话，监控台「代理」区
+即显示外部行（来源徽章区分）。只写外部会话台账，不影响工厂状态机。
+
+生命周期：开始报 `running` → 干活期间每 30–60 秒报一次心跳 →
+结束报 `completed` / `failed` / `cancelled`（终态保留 24 小时后自动清理）。
+`running` 停跳超 30 分钟标「需要关注」，恢复上报自动解除。
+
+一条示例（token 即 `.env` 的 `LD_API_TOKEN`，只放请求头，不进请求体）：
+
+```powershell
+$env:LD_TOKEN = "你的 token"
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/factory/external-agents/report" `
+  -Headers @{ Authorization = "Bearer $env:LD_TOKEN" } `
+  -ContentType "application/json" `
+  -Body '{"session_id":"opencode-demo-1","source":"opencode","status":"running","name":"op-code"}'
+```
+
+字段表、拒绝口径与可贴给外部代理的指令模板见 `README.md` §9.14。

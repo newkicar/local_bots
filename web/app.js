@@ -1661,7 +1661,8 @@ if (state.token) {
 /* #168：前端呈现常量（只渲染、不造数）：角色/关注原因/CI/事件类型中文标签，
    表外码一律如实回退原值（#92 纪律）。流水线六阶段名按 Issue #168 验收口径；
    issue 自身阶段标签仍消费后端 stage_label（后端单一来源，前端不重映射）。 */
-const FDASH_ROLE_LABELS = { planner: "规划", dev: "开发", reviewer: "评审" };
+const FDASH_ROLE_LABELS = { planner: "规划", dev: "开发", reviewer: "评审",
+  external: "外部代理" };  // #170：外部代理上报会话（source 徽章另显来源）
 const FDASH_ATTENTION_LABELS = {
   unknown_task: "任务未知", waiting_approval: "等待审批",
   failed: "任务失败", unknown_time: "时间未知", stalled: "卡滞",

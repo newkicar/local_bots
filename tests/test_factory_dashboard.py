@@ -327,6 +327,12 @@ class FakeStore:
     async def lease_holder(self, resource: str) -> str | None:
         return self._w["leases"].get(resource)
 
+    async def list_external_agent_sessions(
+            self, *, now=None) -> list[dict]:
+        """#170：外部会话台账只读——世界字典缺 external_agents 键 → 空
+        （既有测试世界不感知外部会话，行为不变）。"""
+        return [dict(s) for s in self._w.get("external_agents", [])]
+
 
 class FakeTaskManager:
     def __init__(self, world: dict[str, Any]) -> None:
