@@ -401,7 +401,9 @@ async def test_append_activity_truncation():
 
 
 async def test_append_activity_sensitive_redaction():
-    """敏感字段不落库（#169）：key=value 密钥 / sk- 长密钥 / Bearer 令牌脱敏。"""
+    """敏感字段不落库（#169）：key=value 密钥 / sk- 长密钥 / Bearer 令牌脱敏；
+    #169 验证修复补完：JSON 引号键形态、前缀键名形态、好例子不误伤、
+    Bearer+JWT 组合顺序陷阱（NOTES-2/3/9）。"""
     tm = await _tm("activity-secret")
     t = await tm.create_task(instruction="x")
     tid, rid = t["task_id"], t["runs"][0]["run_id"]
@@ -418,6 +420,59 @@ async def test_append_activity_sensitive_redaction():
     # 换行/大段输出折叠为单空格（挡大段输出块）
     row2 = await tm.append_activity(tid, rid, "tool", "调用", "line1\nline2\n\nline3")
     assert row2["detail"] == "line1 line2 line3"
+    # JSON 引号键形态（NOTES-2）：分隔符接受键尾/值头可选引号，值不落库
+    row_json = await tm.append_activity(
+        tid, rid, "tool", "调用",
+        '{"token": "supersecretjson", "api_key": "abcjsonkey"}')
+    assert "supersecretjson" not in row_json["detail"]
+    assert "abcjsonkey" not in row_json["detail"]
+    assert row_json["detail"].count("[redacted]") == 2
+    # 前缀键名形态（NOTES-3）：openai_api_key= / OPENAI_API_KEY= 不漏
+    # （`_` 与键名首字母间无词边界，\b 只能放整个键前）；前缀保留仅值脱敏
+    row_pref = await tm.append_activity(
+        tid, rid, "tool", "调用",
+        "openai_api_key=prefixedsecret OPENAI_API_KEY=uppersecret")
+    assert "prefixedsecret" not in row_pref["detail"]
+    assert "uppersecret" not in row_pref["detail"]
+    assert row_pref["detail"].count("[redacted]") == 2
+    assert "openai_api_key=[redacted]" in row_pref["detail"]
+    # 好例子（不误伤）：含 key/token 子串的普通词与键名后非分隔符形态不脱敏
+    row_good = await tm.append_activity(
+        tid, rid, "tool", "调用",
+        "monkey=banana tokenize=42 keys=3 donkey=5 secret_note=ok")
+    assert row_good["detail"] == "monkey=banana tokenize=42 keys=3 donkey=5" \
+        + " secret_note=ok"
+    # Bearer+JWT 组合顺序陷阱（NOTES-9 钉住）：Bearer 规则必须先于 KV 规则，
+    # 否则 KV 把 "Bearer" 当值吃掉、JWT 本体漏网——整体清洗后 JWT 各段必不漏
+    auth_combo = ("Authorization: Bearer "
+                  "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+                  ".dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    row_auth = await tm.append_activity(tid, rid, "tool", "调用", auth_combo)
+    assert "eyJhbGciOiJIUzI1NiJ9" not in row_auth["detail"]
+    assert "eyJzdWIiOiIxMjM0NTY3ODkwIn0" not in row_auth["detail"]
+    assert "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk" not in row_auth["detail"]
+    assert "[redacted]" in row_auth["detail"]
+    await tm.close()
+
+
+async def test_append_activity_strips_invisible_chars():
+    """不可见字符剔除（#169 验证修复 NOTES-6）：C0 控制符（NUL/ESC 等）、
+    DEL、零宽与双向格式符（U+202E 双向覆盖欺骗）不落库；可见文本保留，
+    省略号（U+2026，截断标记）不受影响。"""
+    tm = await _tm("activity-invisible")
+    t = await tm.create_task(instruction="x")
+    tid, rid = t["task_id"], t["runs"][0]["run_id"]
+    row = await tm.append_activity(
+        tid, rid, "tool", "调用\x00", "abc\x00def\x1b[31mred\u202eend\u200b")
+    assert "\x00" not in row["label"] and "\x00" not in row["detail"]
+    assert "\x1b" not in row["detail"]
+    assert "\u202e" not in row["detail"]   # 双向覆盖符（RLO）剔除
+    assert "\u200b" not in row["detail"]   # 零宽空格剔除
+    assert row["label"] == "调用"
+    assert "abcdef" in row["detail"] and "redend" in row["detail"]
+    # \t/\n 等空白保留折叠语义（不属剔除集）
+    row2 = await tm.append_activity(tid, rid, "tool", "调用", "a\tb\nc")
+    assert row2["detail"] == "a b c"
     await tm.close()
 
 

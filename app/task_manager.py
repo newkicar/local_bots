@@ -59,24 +59,38 @@ _HEARTBEAT_MIN_INTERVAL_S = 5.0  # 同一 run 心跳限频：最多每 5 秒一�
 
 # 敏感字段脱敏（#169 落库前最后防线；适配器侧应先做路径相对化/入参最小化，
 # 本层只拦截最常见的泄漏形态——不是完整 DLP，不存完整 prompt/密钥/令牌）。
+# 键名允许任意 word/连字符前缀（openai_api_key=、OPENAI_API_KEY= 等前缀键不漏，
+# `_`/`-` 与键名首字母间无词边界，故 \b 只能放在整个键前）；分隔符接受键尾/
+# 值头可选引号（JSON 形态 "token": "xxx" 不漏）；值捕获组恒被 [redacted] 替换。
+# 好例子边界：monkey= / tokenize= / keys= / donkey= 等普通词不含完整敏感键名
+# 或键名后非分隔符，均不误伤（测试钉住）。
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token"
-    r"|token|secret|password|passwd|authorization|cookie|session[_-]?key)"
-    r"(\s*[:=]\s*)(\S+)")
+    r"(?i)\b([\w-]*?(?:api[_-]?key|access[_-]?token|auth[_-]?token"
+    r"|refresh[_-]?token|token|secret|password|passwd|authorization"
+    r"|cookie|session[_-]?key))"
+    r"([\"']?\s*[:=]\s*[\"']?)(\S+)")
 _SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
 _BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 _WS_RUN_RE = re.compile(r"\s+")
+# 不可见字符剔除（先于空白折叠）：C0 控制符（\t\n\v\f\r 除外——留待折叠为
+# 空格）+ DEL + C1 + 零宽/双向格式符（防 NUL/ANSI 转义/双向文本欺骗入库；
+# 省略号 U+2026 不在剔除集，截断标记安全）。
+_INVISIBLE_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u2064\u2066-\u2069\ufeff]")
 
 
 def _sanitize_activity_text(text: str, limit: int) -> str:
-    """活动文本清洗：折叠空白 → 敏感字段脱敏 → 截断（#169）。
+    """活动文本清洗：剔除不可见字符 → 折叠空白 → 敏感字段脱敏 → 截断（#169）。
 
+    - C0 控制符/零宽/双向格式符剔除（挡 NUL、ANSI 转义、双向欺骗）；
     - 换行/连续空白折叠为单空格（挡大段输出块）；
-    - key=value 形态密钥（api_key/token/password/...）、sk- 长密钥、
+    - key=value 形态密钥（含前缀键名与 JSON 引号形态）、sk- 长密钥、
       Bearer 令牌 → [redacted]；
     - 超上限截断（尾附省略号，截断可见）。
     """
-    out = _WS_RUN_RE.sub(" ", str(text)).strip()
+    out = _INVISIBLE_RE.sub("", str(text))
+    out = _WS_RUN_RE.sub(" ", out).strip()
     # Bearer 先于 key=value：否则 "Authorization: Bearer <jwt>" 的 KV 规则会
     # 把 "Bearer" 当值吃掉，JWT 本体漏网
     out = _BEARER_RE.sub(r"\1[redacted]", out)

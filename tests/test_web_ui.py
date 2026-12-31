@@ -1916,3 +1916,103 @@ def test_factory_stale_failure_does_not_banner():
     rep = json.loads(out)
     for k, v in rep.items():
         assert v, "stale-failure banner check failed: " + k + " -> " + out
+
+
+# ---------- #169 验证修复：no_heartbeat 前端词条 + 「卡滞」补充行语义分裂 ----------
+# fixture 在 #168 基础快照上追加一组两角色：no_heartbeat（stalled=true 回退判定）
+# 与 waiting_approval+stalled（补充行唯一合法保留组合）；基础快照的真 stalled 卡
+# 作第二对照（关注行「卡滞」、无补充行——原排除条件不变）。
+_FACTORY_NOHEARTBEAT_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  const SNAP2 = Object.assign({}, FDASH_SNAP, {
+    agents: FDASH_SNAP.agents.concat([{
+      issue_id: "iss-nh", state: "DEVELOPING", state_label: "开发中", active: true,
+      roles: [
+        { role: "dev", task_id: "task-nh", status: "running", status_label: "运行中",
+          agent_id: "codex:nh-1", stalled: true, issue_number: 106,
+          issue_title: "无心跳任务戊", source: "factory",
+          started_at: "2026-12-30T05:00:00+00:00",
+          updated_at: "2026-12-30T05:10:00+00:00", elapsed_seconds: 10800,
+          last_activity_at: "2026-12-30T05:10:00+00:00",
+          attention: true, attention_reason: "no_heartbeat",
+          current_action: null, last_heartbeat_at: null },
+        { role: "reviewer", task_id: "task-wa", status: "waiting-approval",
+          status_label: "等待审批", agent_id: "codex:wa-1", approval_pending: true,
+          stalled: true, issue_number: 106, issue_title: "无心跳任务戊",
+          source: "factory", started_at: "2026-12-30T05:00:00+00:00",
+          updated_at: "2026-12-30T05:10:00+00:00", elapsed_seconds: 10800,
+          last_activity_at: "2026-12-30T05:10:00+00:00",
+          attention: true, attention_reason: "waiting_approval",
+          current_action: null, last_heartbeat_at: null },
+      ] }]),
+  });
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return { ok: true, status: 200, json: async () => SNAP2 };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  await refreshFactoryDashboard();
+  const box = document.getElementById("factory-dashboard");
+  const ag = box.children.filter((x) => x.id === "fdash-agents")[0];
+  const cards = ag ? ag.children[1] : null;
+  const cardBy = (aid) => (cards ? cards.children.filter((c) =>
+    String(c.innerHTML || "").indexOf(aid) >= 0)[0] : null);
+  // no_heartbeat 卡：中文词条（非原词、非「未知」fallback）+ 与时间行「心跳 无」一致
+  // + 不渲染「卡滞：超过阈值无活动」补充行（B-3 选择：抑制——关注行已完整表达，
+  //   且「卡滞」一词自 #169 起专属停跳语义，双行既重叠又自相矛盾）
+  const nh = cardBy("codex:nh-1");
+  const nhHtml = nh ? String(nh.innerHTML || "") : "";
+  const nhLabel = nhHtml.indexOf("关注：无心跳") >= 0;
+  const nhNoRaw = nhHtml.indexOf("no_heartbeat") < 0;
+  const nhNoDup = nhHtml.indexOf("卡滞：超过阈值无活动") < 0;
+  const nhHbNone = nhHtml.indexOf("心跳 无") >= 0;
+  // 对照 1：真停跳（reason=stalled）——关注行「卡滞」、无补充行（原排除条件不变）
+  const st = cardBy("codex:stall-1");
+  const stHtml = st ? String(st.innerHTML || "") : "";
+  const stLabel = stHtml.indexOf("关注：卡滞") >= 0
+    && stHtml.indexOf("卡滞：超过阈值无活动") < 0;
+  // 对照 2：waiting-approval + stalled=true（补充行唯一合法保留组合）——双行并存
+  const wa = cardBy("codex:wa-1");
+  const waHtml = wa ? String(wa.innerHTML || "") : "";
+  const waTwoLines = waHtml.indexOf("关注：等待审批") >= 0
+    && waHtml.indexOf("卡滞：超过阈值无活动") >= 0;
+  const allText = _fdashAllText(box);
+  const clean = allText.indexOf("undefined") < 0 && allText.indexOf("NaN") < 0;
+  const ok = nhLabel && nhNoRaw && nhNoDup && nhHbNone && stLabel && waTwoLines
+    && clean;
+  process.stdout.write(JSON.stringify({ nhLabel, nhNoRaw, nhNoDup, nhHbNone,
+    stLabel, waTwoLines, clean }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_no_heartbeat_renders_label_without_duplicate_stall_line():
+    """#169 验证修复（DOM 桩 driver）：attention_reason=no_heartbeat 的角色卡渲染
+    中文词条「关注：无心跳」（非原枚举词、非「未知」fallback），与时间行「心跳 无」
+    一致；且不渲染「卡滞：超过阈值无活动」补充行（B-3 选择：抑制——关注行已完整
+    表达，「卡滞」一词自 #169 起专属停跳语义）。对照：真 stalled 卡仍显示
+    「关注：卡滞」无补充行；waiting-approval+stalled 组合双行并存（补充行不失效）。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web169nh")
+    d = os.path.join(BASE, "dom-fdash-noheartbeat")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_NOHEARTBEAT_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "no_heartbeat render check failed: " + k + " -> " + out
