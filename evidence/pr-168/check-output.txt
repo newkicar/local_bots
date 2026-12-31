@@ -1,0 +1,42 @@
+
+[check] ruff: D:\python_env\python.exe D:\Python Project\local_dots-wt\issue-168\.engineering-kit\python-style
+All checks passed!
+[check] ruff: exit 0
+
+[check] architecture-gate: D:\python_env\Scripts\lint-imports.exe
+
+╔══╗─────────▶╔╗ ╔╗      ╔╗◀───┐
+╚╣╠╝◀─────┐  ╔╝╚╗║║────▶╔╝╚╗   │
+ ║║   ╔══╦══╦╩╗╔╝║║  ╔╦═╩╗╔╝╔═╦══╗
+ ║║╔══╣╔╗║╔╗║╔╣║ ║║ ╔╬╣╔╗║║ ║│║╔═╝
+╔╣╠╣║║║╚╝║╚╝║║║╚╗║╚═╝║║║║║╚╗║═╣║
+╚══╩╩╩╣╔═╩══╩╝╚═╝╚═══╩╩╝╚╩═╩╩═╩╝
+  └──▶║║                    ▲ 
+      ╚╝────────────────────┘
+
+
+---------
+Contracts
+---------
+
+Analyzed 102 files, 490 dependencies.
+-------------------------------------
+
+app must not directly import engine internals (src/skills); only the jarvis 
+facade is allowed KEPT
+
+Contracts: 1 kept, 0 broken.
+[check] architecture-gate: exit 0
+
+[check] pytest-targeted: D:\python_env\python.exe -m pytest tests/test_web_ui.py -q
+.....................................                                    [100%]
+============================== warnings summary ===============================
+..\..\..\python_env\Lib\site-packages\starlette\testclient.py:53
+  D:\python_env\Lib\site-packages\starlette\testclient.py:53: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    _PortalFactoryType = Callable[[], AbstractContextManager[anyio.abc.BlockingPortal]]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+37 passed, 1 warning in 78.90s (0:01:18)
+[check] pytest-targeted: exit 0
+
+[check] PASSED

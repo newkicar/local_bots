@@ -1,0 +1,36 @@
+{
+  "assertions": [
+    {
+      "description": "验收1·固定 snapshot fixture 覆盖与渲染断言：tests/test_web_ui.py 的 _FACTORY_FIXTURE_JS 固定快照构造——#101 dev+planner 两角色运行中（同 Issue 多角色）、#103 dev 卡滞（attention_reason=stalled）、#104 reviewer 等待审批（waiting_approval）、#100 dev reported 已完成、#105 外部代理（source=external）、#102 BLOCKED Issue（waiting_reason=恢复预算耗尽等待人工 + next_action + blocked_evidence）、PR checks 三态（passed/failed/checks=null）、worktree 占用（occupied=true, git_state=unknown）、时间线含表外 kind（weird_kind_xyz）。test_factory_dashboard_renders_workbench_pipeline_and_degrades 以 node DOM 桩 driver 实跑真实 web/app.js，逐项断言关键文案：状态条「需要关注」+「最后刷新」；KPI 四格消费 summary（运行中代理 4/进行中 Issue 1/需要关注 2/等待 CI·评审 0，前端不编数）；6 张角色卡、「暂无动作上报」（current_action=null 如实）、「代理 codex:dev-1」「#101 开发任务甲」「关注：卡滞」「关注：等待审批」、external 来源徽标、「1 小时 0 分钟」运行时长、「心跳 无」（last_heartbeat_at=null 如实）；六阶段流水线 fdash-stage done/cur/todo 三态 + 规划/开发/提 PR/评审/CI/合并 六名齐全、fdash-pipe 恰 1 次（blocked 不硬塞六阶段）、「fdash-flag bad」阻塞醒目标签 + 等待原因 + 下一步、「fdash-flag ok」完成标签；PR「CI 通过/CI 失败/CI 未知」三态；worktree「占用」+「git 实况 未知」（不猜 git 实况）；审批 shell 保留；时间线「创建任务」可读化 + 表外 kind 原样保留。",
+      "passed": true
+    },
+    {
+      "description": "验收2·刷新路径与状态保持：自动刷新选型=10s 轮询（test_factory_polling_tick_refreshes_only_on_factory_panel——state.panel=factory 时 pollTick 发起 ≥1 次 dashboard 请求，切走 chat 后 0 次；SSE 为任务域事件流无工厂事件类型，轮询零后端改动，选型理由已写入 PR 正文）。test_factory_agent_filter_preserved_across_refresh：筛选按钮为原生 <button>（键盘可操作）；筛选计数 全部/运行中/需要关注/已完成 = 6/4/2/1；模拟自动刷新全量重建后 state.factoryFilter 与按钮 active 选中态保持、其他按钮不亮；后台刷新（preserve=true）重建后写回 wrap.scrollTop=777（滚动位置保持）。test_factory_issue_detail_expansion_survives_refresh：已展开 Issue 详情在全量重建后缓存节点挂回新卡片（fdash.openIssues + detailCache），不重打详情接口（fetch 计数不变），收起后不再随刷新恢复。test_factory_dashboard_discards_stale_response：两次刷新并发、旧响应（seq=1）晚于新响应（seq=2）到达时按序号丢弃，面板保持新快照（owner/fresh 在、owner/stale 不在）。",
+      "passed": true
+    },
+    {
+      "description": "验收2·失败刷新保留旧数据：test_factory_refresh_failure_keeps_old_data（DOM 桩 driver 三段式）——首次加载即失败：横幅如实「刷新失败」+「首次加载即失败」（无成功时间不说谎），无 undefined/NaN；恢复成功后：横幅消失、数据上板（开发任务甲在、「刷新失败」不在）；再次失败：旧数据保留 + 横幅带「最后成功时间」、时间线旧事件不清空（先取后清，tlHead 仍含「创建任务」）。test_factory_stale_failure_does_not_banner（验证修复回归）：旧请求在新请求成功后才失败→不在新数据上挂横幅（dataKept 且无「刷新失败」）；最新请求真失败→横幅必须出现且带「最后成功时间」（守卫不误伤）。",
+      "passed": true
+    },
+    {
+      "description": "验收3·真实页面桌面与手机截图：编排者用无头 Chrome（真实 Chrome 可执行文件）实开页面截屏 9 张，全部反映 HEAD dcacc66 的真实 web/ 静态文件 + 真实 FactoryDashboard 聚合 API（gitignore 的 data/factory.db·tasks.db 播种假 gate/gateway 数据源，非伪造渲染）。final.png（桌面 1280×800 顶部：SSE 在线徽章 + 状态条 + KPI 行 + 筛选行 + 代理卡顶）、mobile-top.png（390×844：状态栏 + BLOCKED #303 + KPI 六格 + 产线状态 + repo 行）、desktop-issues.png（六阶段流水线 + 阻塞红色标签 + 完成/CI/开发各态）、desktop-prs.png（PR/CI 通过/失败/不可用三态 + MERGED）、desktop-worktrees.png（worktree 占用/空闲两态 + 审批等待空态 + 时间线最近动态）、desktop-agents.png（代理卡 + 过滤行 + 暂无动作上报）、desktop-agents-attention.png 与 mobile-agents-attention.png（「需要关注」过滤视图：时间未知/卡滞/任务失败/等待审批 四张关注卡集中呈现）、mobile-prs.png（移动端 PR/CI 三态 + worktree 两态）。截图同时覆盖代理卡、流水线、KPI、最近动态四类要素（验收要求两张起）。",
+      "passed": true
+    },
+    {
+      "description": "验收4·三种空态与无 undefined/NaN：无数据——render driver 切换 FDASH_EMPTY_SNAP（summary=null、全部列表空、generated_at=null）降级渲染：「未知」+「暂无监控数据」+「暂无代理活动」显式空态；接口失败——test_factory_refresh_failure_keeps_old_data 三段式（首次失败横幅如实/恢复后上板/再失败旧数据保留+最后成功时间）；字段 null——current_action/last_heartbeat_at=null 如实渲染「暂无动作上报」「心跳 无」（fixture 角色卡即此形态，render driver 逐项断言文案）；issue_number=null→「无关联 Issue」、issue_title=null→仅编号「#202」两条路径由 test_factory_dashboard_escapes_quotes_in_attributes 锁定；该 driver 另注入 started_at/updated_at/elapsed_seconds/last_activity_at 全 null 的角色卡，渲染不崩且无 undefined/NaN。全部 8 个 factory driver 均断言渲染全文本不含 undefined 与 NaN（clean 检查逐项 in-report）。真实截图世界中时间不可解析卡渲染「运行 未知 · 最后活动 未知 · 心跳 无」（#306，见 desktop-agents-attention.png / mobile-agents-attention.png 首卡）。",
+      "passed": true
+    },
+    {
+      "description": "验收5·统一检查与证据：python scripts/check.py --fast --tests tests/test_web_ui.py → 37 passed in 78.90s（含 8 个 #168 factory DOM 桩 driver 测试），ruff 与架构门禁（import-linter Contracts: 1 kept）exit 0，末尾 [check] PASSED，完整日志 evidence/pr-168/check-output.txt；python scripts/check.py --fast（不带 --tests）亦 [check] PASSED；python scripts/check.py --full → **1276 passed, 2 skipped** in 630.86s，`[check] PASSED`，日志 evidence/pr-168/check-output-full.txt；证据截图 evidence/pr-168/screenshots/final.png 等 9 张齐全（改动集含 web/，满足证据门禁截图要求）。",
+      "passed": true
+    },
+    {
+      "description": "范围纪律核查：git diff --numstat origin/master...HEAD 仅三文件——tests/test_web_ui.py +800/−4、web/app.js +378/−55、web/style.css +52/−0（合计 +1230/−59）；未改后端契约（app/factory/* 零改动，字段消费完全按 #167 快照契约）；未引入图表库/前端框架/构建链（零新依赖）；无伪造百分比字段（阶段条仅表阶段）；未改工厂调度/合并/审批安全语义（纯只读可观测性，无新增写接口）；测试文件 4 行删除逐一核对均为非删测试——1 行 DOM 桩 helper 签名扩展、2 行注释改写、1 行「文件末尾无换行」伪删除（同一断言原样重写）；测试函数 29→37 净增 8 个，零删除；无 noqa/type: ignore/lint 配置/阈值改动。esc() 由 DOM 序列化改纯字符串转义为全局函数加固（文本节点上下文实体正常解码回原字符，无害），全部既有前端测试（chat/markdown/notice 等）在 37 passed 中复跑通过。",
+      "passed": true
+    },
+    {
+      "description": "check_pr 自验：证据提交后运行 python scripts/check_pr.py evidence/pr-168 --changed-from origin/master → 「Evidence gate passed: developer（assertions.json），8 assertions，proof: check-output.txt, screenshots/final.png」，exit 0；revision 由 CI 以 GITHUB_SHA 自动重绑，无需手工维护。",
+      "passed": true
+    }
+  ]
+}
