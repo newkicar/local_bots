@@ -15,12 +15,12 @@ import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from app.adapters.base import EngineAdapter
 from app.adapters.codex_mcp import McpTiering, parse_required_servers
@@ -50,6 +50,15 @@ from app.conversations import ConversationStore
 from app.dispatcher import Dispatcher
 from app.factory.dashboard import FactoryDashboard
 from app.factory.dependency import DependencyGate
+from app.factory.external_agents import (
+    EXTERNAL_AGENT_REPO_ID_MAX,
+    EXTERNAL_AGENT_SESSION_ID_MAX,
+    EXTERNAL_AGENT_SOURCES,
+    EXTERNAL_AGENT_STATUSES,
+    EXTERNAL_AGENT_TEXT_MAX,
+    ExternalAgentReportError,
+    ExternalAgentService,
+)
 from app.factory.gateway_probe import GatewayProbe
 from app.factory.github import GhError, GitHubGateway, SubprocessGhRunner
 from app.factory.intake import IntakeService
@@ -251,6 +260,39 @@ class FactoryRepoAutonomy(BaseModel):
     max_parallel: int | None = None
 
 
+class FactoryExternalAgentReport(BaseModel):
+    """#170 外部代理上报体（POST /api/factory/external-agents/report）。
+
+    严格校验纪律（Issue #170）：
+    - extra="forbid"：未知字段一律拒绝（422）——token 塞 body 等形态同拒；
+      token 传输纪律为 Authorization 头（文档示例一律不用 ?token= 形态）；
+    - source/status 经 Literal 动态引用服务层常量（app/factory/
+      external_agents.py 同源，防手抄漂移；漂移有专测钉住）；
+    - StrictStr/StrictInt：bool 冒充 int、数字冒充 str 一律拒绝（不
+      coercion）；session_id 非空幂等键（min_length + 非空白 pattern）；
+    - 长度上限引用服务层常量（同源）；started_at 为客户端自报 ISO-8601
+      字符串（可解析性由服务层校验，原样留存——服务端不以客户端时钟
+      改判心跳，last_heartbeat_at 权威值在服务端）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: StrictStr = Field(min_length=1,
+                                  max_length=EXTERNAL_AGENT_SESSION_ID_MAX,
+                                  pattern=r"\S")
+    source: Literal[EXTERNAL_AGENT_SOURCES]
+    status: Literal[EXTERNAL_AGENT_STATUSES]
+    name: StrictStr | None = Field(None, max_length=EXTERNAL_AGENT_TEXT_MAX)
+    role: StrictStr | None = Field(None, max_length=EXTERNAL_AGENT_TEXT_MAX)
+    repo_id: StrictStr | None = Field(None,
+                                      max_length=EXTERNAL_AGENT_REPO_ID_MAX)
+    issue_number: StrictInt | None = Field(None, gt=0)
+    pr_number: StrictInt | None = Field(None, gt=0)
+    current_action: StrictStr | None = Field(None,
+                                             max_length=EXTERNAL_AGENT_TEXT_MAX)
+    started_at: StrictStr | None = None
+
+
 def _default_engines(ctx: EngineContext,
                      registry: EngineRegistry | None = None) -> dict[str, EngineAdapter]:
     """#47: 经引擎注册表探测驱动装配——装了 → 注册；没装 → warning、不注册（不抛）。
@@ -444,6 +486,12 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     }
     dashboard = FactoryDashboard(factory_store, tm, gate, gateway,
                                  action_reporting=action_reporting)
+    # #170：外部代理受鉴权上报服务——外部会话（OpenCode/Qwen 等）进入同一
+    # 监控台的唯一写路径；只写 external_agent_sessions 台账（dashboard 只读
+    # 消费），不触工厂状态机/调度器/合并/审批链。终态保留时长可配置。
+    external_agents = ExternalAgentService(
+        factory_store,
+        retention_min=settings.ld_factory_external_agent_retention_min)
     # #82: janitor / 集成熔断器单实例接线——周期循环（lifespan）与 web 路由
     # 共用同一实例（此前 web 路由按请求重建第二个 Janitor（holder=
     # "janitor-web"）与 IntegrationBreaker）。janitor 租约 holder 归一
@@ -715,6 +763,7 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
     app.state.factory_testing = testing          # #70
     app.state.factory_recovery = recovery  # #36
     app.state.factory_dashboard = dashboard  # 票 14
+    app.state.factory_external_agents = external_agents  # #170
     app.state.factory_janitor = janitor      # #82 单实例接线（lifespan 循环 + web 路由共用）
     app.state.factory_breaker = breaker      # #82 单实例接线（breaker-clear 路由）
 
@@ -1094,6 +1143,27 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
         return await app.state.factory_dashboard.timeline(
             issue_id=issue_id, repo_id=repo_id,
             conversation_id=conversation_id, before=before, limit=limit)
+
+    @app.post("/api/factory/external-agents/report", dependencies=[auth])
+    async def factory_external_agent_report(
+            body: FactoryExternalAgentReport) -> dict[str, Any]:
+        """#170 外部代理受鉴权上报（OpenCode/Qwen 等进入同一监控台）。
+
+        复用既有 Bearer 鉴权（未鉴权/错误 token → 401，不新增免鉴权入口；
+        token 传输纪律同全站：Authorization 头，既有鉴权亦容 ?token= 查询
+        参数但文档示例一律不用）；字段校验失败 → 422 且不落库（未知字段
+        同拒——token 塞 body 等形态一律拒绝）；响应只回
+        session_id/status/last_heartbeat_at/expires_at，不回显敏感输入；
+        last_heartbeat_at 以服务端时间为权威值（不信任客户端时钟）。
+        同一 session_id 重复上报 = 更新（幂等）；终态保留可配置时长后
+        过期清理。外部上报只写外部会话台账：不推进工厂 Issue 状态机、
+        不触发合并/审批/命令执行。
+        """
+        try:
+            return await external_agents.report(body.model_dump())
+        except ExternalAgentReportError as exc:
+            # 服务层纵深防御（pydantic 已先行拦截）：口径一致 → 422
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.post("/api/factory/breaker/clear", dependencies=[auth])
     async def factory_breaker_clear(body: FactoryBreakerClear) -> dict[str, Any]:

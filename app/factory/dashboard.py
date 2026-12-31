@@ -11,6 +11,13 @@ MergeController/Janitor 的执行链路一律不动）。拿不到的部分
 （stage/stage_label/stage_index/waiting_reason/next_action）、agent 角色
 的 issue 归属/时间/关注原因（current_action 与 last_heartbeat_at 为心跳
 子任务 3 预留契约，现阶段恒 None，不按运行时长猜动作）。
+
+快照契约延伸（#170）：外部代理会话（external_agent_sessions 台账，受
+鉴权上报接口写入）合并进 agents 同屏显示——外部行 issue_id=None、
+source=上报来源（≠factory，前端 fdash-src 徽章如实渲染）、关注原因复用
+#169 词表（stalled/failed，不新增词）；仅全量视图（conversation 圈定
+视图不混入无对话归属的外部会话）。summary 计数自然含外部运行中/需关注。
+外部上报对工厂执行面零影响：本层只读消费，不推进状态机。
 """
 
 import json
@@ -19,6 +26,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.approval import ApprovalGate
+from app.factory.external_agents import (
+    EXTERNAL_AGENT_ACTIVE_STATES,
+    EXTERNAL_AGENT_TERMINAL_STATES,
+    external_status_label,
+)
 from app.factory.github import GhError, GitHubGateway
 from app.factory.store import MACHINE_RULES, FactoryStore
 from app.task_manager import TaskManager
@@ -440,6 +452,26 @@ def _current_action(activity: dict[str, Any] | None,
     return None
 
 
+def _external_current_action(session: dict[str, Any]) -> str | None:
+    """外部会话当前动作（#170）：只用代理自报文本，绝不伪造。
+
+    - 终态 → None（终态后不再显示运行中，与 _current_action 同口径）；
+    - 非终态有自报 current_action → 原值（短动作纪律：上报接口已限长）；
+    - running 无自报动作 → 「运行中（无动作细节）」（与 #169 心跳活着的
+      降级文案同口径——外部行 last_heartbeat_at 恒在，活着是事实）；
+    - waiting/blocked 无自报动作 → None（前端显示「暂无动作上报」，如实）。
+    """
+    status = session.get("status")
+    if status in EXTERNAL_AGENT_TERMINAL_STATES:
+        return None
+    action = session.get("current_action")
+    if action:
+        return str(action)
+    if status == "running":
+        return "运行中（无动作细节）"
+    return None
+
+
 def _issue_title(request: dict | None, gh_no: int | None) -> str | None:
     """issue 标题：经 request 的 plan_json 与 issues_created 位置对应
     取得（intake.create_issues 按同序建 issue，issues_created[k] ↔
@@ -659,6 +691,10 @@ class FactoryDashboard:
         worktrees = await self._worktrees_view(
             bundle["worktrees"], bundle["issues_by_id"])
         agents = await self._agents_view(briefs, cache, now, bundle)
+        if conversation_id is None:
+            # #170：外部代理会话合并进同屏（仅全量视图——外部上报无对话
+            # 归属，conversation 圈定视图不混入；summary 计数随 agents 聚合）
+            agents = agents + await self._external_agents_view(now)
         repos = await self._repos_view(bundle, conversation_id)
         return {
             "generated_at": now.isoformat(),
@@ -1289,6 +1325,64 @@ class FactoryDashboard:
         if not engine:
             return None
         return self._action_reporting.get(engine)
+
+    # ---------- #170 外部代理会话视图（仅全量视图） ----------
+    async def _external_agents_view(self, now: datetime) -> list[dict]:
+        """外部代理会话行：台账只读（store 侧先惰性清理过期终态行），
+        每会话一行，最近心跳在前（store 排序）。
+
+        只在 snapshot 全量视图调用：外部上报无对话归属，conversation
+        圈定视图不混入（Issue #170 验收口径）。
+        """
+        sessions = await self._store.list_external_agent_sessions(now=now)
+        return [self._external_agent_row(s, now) for s in sessions]
+
+    def _external_agent_row(self, session: dict[str, Any],
+                            now: datetime) -> dict[str, Any]:
+        """单个外部会话行：形态对齐工厂 agent 行（前端 #168 卡片/筛选与
+        summary 计数零改动消费），source=上报来源原值（≠factory →
+        fdash-src 外部代理徽章）。
+
+        卡滞判定（#170，复用 #169 词表不新增词）：仅 running 会话判心跳
+        停跳（last_heartbeat_at 为服务端时间恒在且可解析 → no_heartbeat
+        对外部行不可达）；waiting/blocked 是代理自报的安静状态，不算需要
+        关注；failed 终态 → failed。恢复上报（心跳更新）后 attention 自动
+        解除——判定纯函数化自当前台账值，无残留状态。
+        """
+        status = session["status"]
+        hb = session.get("last_heartbeat_at")
+        stalled = (_stalled(now, hb, self._stall_after_min)
+                   if status == "running" else False)
+        reason = _attention_reason(status, stalled, False,
+                                   has_heartbeat=hb is not None)
+        started = _gated_ts(session.get("started_at"))
+        entry: dict[str, Any] = {
+            "role": "external",
+            "task_id": None,  # 外部会话无工厂任务归属（不猜）
+            "status": status,
+            "status_label": external_status_label(status),
+            "agent_id": session.get("name") or session["session_id"],
+            "session_id": session["session_id"],
+            "stalled": stalled,
+            "issue_number": session.get("issue_number"),
+            "issue_title": None,  # 外部会话不属工厂 issue，标题不猜
+            "source": session["source"],
+            "started_at": started,
+            "updated_at": _gated_ts(session.get("updated_at")),
+            "elapsed_seconds": _elapsed_seconds(now, started),
+            "last_activity_at": hb,  # 心跳是外部会话唯一活动信号
+            "attention": reason is not None,
+            "attention_reason": reason,
+            "current_action": _external_current_action(session),
+            "last_heartbeat_at": hb,
+        }
+        return {
+            "issue_id": None,
+            "state": None,
+            "state_label": None,
+            "roles": [entry],
+            "active": status in EXTERNAL_AGENT_ACTIVE_STATES,
+        }
 
     # ---------- worktree 视图 ----------
     async def _worktrees_view(self, wts: list[dict],

@@ -77,6 +77,9 @@ class Settings(BaseSettings):
     # 与引擎级上限 ld_max_concurrent_runs 相互独立；
     # 有效并发 = 两者交集（rolling 门先限在飞数，引擎队列再限 Run 总数）
     ld_factory_rolling_limit: int = 2
+    # #170：外部代理终态会话保留时长（分钟；终态后 expires_at=now+该值，
+    # 期满读时惰性清理，不再出现在监控台全量视图）。默认 1440 = 24 小时
+    ld_factory_external_agent_retention_min: float = 1440.0
     # #20：codex 远端 MCP server required 声明（分号分隔；默认空 = 全 optional ≈ 现状降级）
     ld_mcp_required_servers: str = ""
     # 票 15：mimo2codex 网关（8788）健康探测与派发前置校验

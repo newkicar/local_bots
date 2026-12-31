@@ -1,6 +1,6 @@
 """Factory 状态层：独立 SQLite 库（aiosqlite），工厂全部状态的事实来源。
 
-十二张表：
+十三张表：
 - factory_project  仓库注册 + 功能开关（默认关闭：关闭时不发生任何派发/合并行为）
 - factory_request  批次请求（幂等键去重）
 - factory_issue    issue 状态机；每次迁移写事件流水
@@ -16,6 +16,9 @@
 - factory_campaign #70 测试战役（目标 SHA 钉死；trigger_source 记录触发来源）
 - factory_campaign_run   #70 战役维度 run（独立 worktree/分支/任务/报告/判定）
 - factory_defect   #70 缺陷台账（三分类；(campaign, dedup_key) 唯一防重）
+- external_agent_sessions #170 外部代理会话台账（受鉴权上报接口写入；
+                   session_id 幂等；只读 dashboard 聚合消费——不参与工厂
+                   Issue 状态机，不触发合并/审批/命令执行）
 
 issue 状态机（交接文档 §6.3）：
 PLANNING → WAITING_DEPENDENCY / READY
@@ -39,12 +42,19 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
 from app.factory.checks_gate import _coerce_app_id
+from app.factory.external_agents import (
+    EXTERNAL_AGENT_DEFAULT_RETENTION_MIN,
+    EXTERNAL_AGENT_SOURCES,
+    EXTERNAL_AGENT_STATUSES,
+    EXTERNAL_AGENT_TERMINAL_STATES,
+)
 from app.factory.testing.models import (
     default_testing_config,
     merge_testing_config,
@@ -408,6 +418,29 @@ CREATE TABLE IF NOT EXISTS factory_defect(
 );
 CREATE INDEX IF NOT EXISTS idx_factory_defect_repo
     ON factory_defect(repo_id, dedup_key);
+-- #170 外部代理会话台账：受鉴权上报接口（/api/factory/external-agents/report）
+-- 写入，dashboard 只读聚合消费。session_id 幂等键（同会话重复上报 UPSERT）；
+-- last_heartbeat_at 为服务端时间权威值；expires_at 仅终态行有值（保留期满
+-- 后 list 读时惰性清理）。不参与工厂 Issue 状态机。
+CREATE TABLE IF NOT EXISTS external_agent_sessions(
+    session_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    name TEXT,
+    role TEXT,
+    repo_id TEXT,
+    issue_number INTEGER,
+    pr_number INTEGER,
+    status TEXT NOT NULL,
+    current_action TEXT,
+    started_at TEXT,
+    last_heartbeat_at TEXT NOT NULL,
+    finished_at TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_external_agent_heartbeat
+    ON external_agent_sessions(status, last_heartbeat_at);
 """
 
 # ---------- #75 Event Ledger 类型化 Fact ----------
@@ -2166,3 +2199,125 @@ class FactoryStore:
         ) as cur:
             row = await cur.fetchone()
         return dict(zip(self._DEFECT_COLS, row)) if row else None
+
+    # ---------- #170 外部代理会话台账（受鉴权上报写路径；dashboard 只读消费） ----------
+    _EXTERNAL_AGENT_COLS = (
+        "session_id", "source", "name", "role", "repo_id", "issue_number",
+        "pr_number", "status", "current_action", "started_at",
+        "last_heartbeat_at", "finished_at", "expires_at", "created_at",
+        "updated_at",
+    )
+
+    async def upsert_external_agent_session(
+            self, *, session_id: str, source: str, status: str,
+            name: str | None = None, role: str | None = None,
+            repo_id: str | None = None, issue_number: int | None = None,
+            pr_number: int | None = None,
+            current_action: str | None = None,
+            started_at: str | None = None,
+            now: datetime | None = None,
+            retention_min: float =
+            EXTERNAL_AGENT_DEFAULT_RETENTION_MIN) -> dict[str, Any]:
+        """外部会话上报 UPSERT（#170；幂等键 session_id，同会话只保留一行）。
+
+        - last_heartbeat_at = now（服务端时间权威值，不信任客户端时钟）；
+        - 终态（completed/failed/cancelled）→ finished_at=now、
+          expires_at=now+retention_min（期满由 list 读时惰性清理）；
+          非终态 → 两列清空（终态后再报 running 允许复活）；
+        - 重复上报：status/current_action/心跳按新值覆盖；身份字段
+          （name/role/repo/issue/pr/started_at）省略（None）时保留旧值
+          （COALESCE——裸心跳不必重发全量字段）；created_at 保留首报时间；
+        - 词表校验：source/status 词表外 ValueError（纵深防御；服务层
+          ExternalAgentService 已先行校验，本层守台账事实不被绕过污染）。
+        """
+        if source not in EXTERNAL_AGENT_SOURCES:
+            raise ValueError(f"unknown external agent source: {source!r}")
+        if status not in EXTERNAL_AGENT_STATUSES:
+            raise ValueError(f"unknown external agent status: {status!r}")
+        now_dt = _as_utc(now)
+        ts = now_dt.isoformat()
+        terminal = status in EXTERNAL_AGENT_TERMINAL_STATES
+        finished_at = ts if terminal else None
+        expires_at = ((now_dt + timedelta(minutes=retention_min)).isoformat()
+                      if terminal else None)
+        await self.db.execute(
+            """INSERT INTO external_agent_sessions(
+                   session_id, source, name, role, repo_id, issue_number,
+                   pr_number, status, current_action, started_at,
+                   last_heartbeat_at, finished_at, expires_at,
+                   created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(session_id) DO UPDATE SET
+                   source=excluded.source,
+                   name=COALESCE(excluded.name,
+                                 external_agent_sessions.name),
+                   role=COALESCE(excluded.role,
+                                 external_agent_sessions.role),
+                   repo_id=COALESCE(excluded.repo_id,
+                                    external_agent_sessions.repo_id),
+                   issue_number=COALESCE(excluded.issue_number,
+                                         external_agent_sessions.issue_number),
+                   pr_number=COALESCE(excluded.pr_number,
+                                      external_agent_sessions.pr_number),
+                   status=excluded.status,
+                   current_action=COALESCE(excluded.current_action,
+                                           external_agent_sessions.current_action),
+                   started_at=COALESCE(excluded.started_at,
+                                       external_agent_sessions.started_at),
+                   last_heartbeat_at=excluded.last_heartbeat_at,
+                   finished_at=excluded.finished_at,
+                   expires_at=excluded.expires_at,
+                   updated_at=excluded.updated_at""",
+            (session_id, source, name, role, repo_id, issue_number,
+             pr_number, status, current_action, started_at, ts,
+             finished_at, expires_at, ts, ts),
+        )
+        await self.db.commit()
+        row = await self.get_external_agent_session(session_id)
+        assert row is not None
+        return row
+
+    async def get_external_agent_session(
+            self, session_id: str) -> dict[str, Any] | None:
+        """单会话只读（缺失 None，不抛）。"""
+        async with self.db.execute(
+                f"SELECT {', '.join(self._EXTERNAL_AGENT_COLS)}"
+                " FROM external_agent_sessions WHERE session_id=?",
+                (session_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(self._EXTERNAL_AGENT_COLS, row)) if row else None
+
+    async def list_external_agent_sessions(
+            self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """读外部会话台账（#170）：先惰性清理过期终态行，再全量返回。
+
+        过期 = expires_at < now（严格小于：恰到期的行仍可见）；清理即删除
+        （终态保留期满不再出现在全量视图，验收 #170-2）。排序：最近心跳
+        在前（dashboard 卡片顺序），同心跳按 session_id 稳定。
+        """
+        now_dt = _as_utc(now)
+        await self.db.execute(
+            "DELETE FROM external_agent_sessions"
+            " WHERE expires_at IS NOT NULL AND expires_at < ?",
+            (now_dt.isoformat(),),
+        )
+        await self.db.commit()
+        async with self.db.execute(
+                f"SELECT {', '.join(self._EXTERNAL_AGENT_COLS)}"
+                " FROM external_agent_sessions"
+                " ORDER BY last_heartbeat_at DESC, session_id ASC") as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(self._EXTERNAL_AGENT_COLS, r)) for r in rows]
+
+
+def _as_utc(value: datetime | None) -> datetime:
+    """归一 UTC aware datetime（None → 当前时间；naive 视为 UTC）。
+
+    ISO 字符串统一 +00:00 形态后字典序 = 时间序——expires_at 的字符串
+    比较（list 惰性清理）不会因时区形态漂移误判。
+    """
+    dt = value if value is not None else datetime.now(UTC)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
