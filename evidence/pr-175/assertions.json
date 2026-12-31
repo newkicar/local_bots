@@ -1,0 +1,28 @@
+{
+  "assertions": [
+    {
+      "description": "验收1 ?token= 仅限 SSE 路由——非 SSE 接口（POST /api/tasks、GET /api/tasks、#170 上报接口）只带 ?token= 无头 → 401 且零落库；SSE /api/events 保留 query 回退（真 uvicorn 回环：正确 token 开流 200 + retry 首帧、错 token 401、头优先同容）；独立 verify 探针1：恢复旧共享 query 回退 → 2 个测试转红，还原后 diff 空",
+      "passed": true
+    },
+    {
+      "description": "验收2 空 token 启动 fail-closed——settings.ld_api_token 空串/纯空白 → create_app 抛 RuntimeError，早于 mkdir/黑名单写入/store 构造等全部副作用，模块级 app = create_app() 导入期即失败；专测 + 非空对照组；独立 verify 探针2：禁用校验 → 1 failed 且对照组仍 passed（隔离正确）",
+      "passed": true
+    },
+    {
+      "description": "验收3 docstring 与实际鉴权面一致——external_agents.py:14「token 只经 Authorization 头传输，不落 URL」在头-only 改造后属实、保留；main.py 上报路由 docstring「亦容 ?token=」同步收紧；README/PHONE_README token= 示例零命中；web/app.js EventSource ?token= 经 _auth_sse 继续工作（前端零改动）",
+      "passed": true
+    },
+    {
+      "description": "验收4 回归与口径更新——现有 401/422 拒绝矩阵全绿（test_factory_external_agents 38 例）；Bearer 头全接口正常；test_api_skeleton 旧断言 ?token= → 200 翻转为 401（旧断言钉的正是本单要消除的弱点，其余断言全保留，非删测试求绿；独立 verify 读 aec6114 原文核实）",
+      "passed": true
+    },
+    {
+      "description": "验收5 定向与统一检查——test_auth_hardening + test_api_skeleton + test_factory_external_agents 52 passed 与 test_web_ui 38 passed（57 口径 dev 与独立 verify 复跑一致）；python scripts/check.py --fast → [check] PASSED（check-output.txt）",
+      "passed": true
+    },
+    {
+      "description": "独立验证（verify ≠ dev）：PASS+NOTES——8 项清单全绿（diff 面恰 4 文件、三探针对抗全有牙齿、翻转断言合理性、fail-closed 选址、文档核对、--fast、纪律）；NOTES 编目：验证环境 pty 孤儿进程持 db 句柄致首轮 52 errors（既有 ConversationStore 句柄行为，范围外）、_auth_sse 非 Bearer 头落 query 回退与旧结构逐字一致（无行为变化）、recovery.py:764 token[:80] 审计串系既有代码（截断 + redact_secrets，与 API token 无关）",
+      "passed": true
+    }
+  ]
+}

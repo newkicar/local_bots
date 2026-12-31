@@ -75,7 +75,8 @@ def test_auth_rejects_and_allows():
         assert c.get("/api/tasks").status_code == 401
         assert c.get("/api/tasks", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert c.get("/api/tasks", headers=_headers()).status_code == 200
-        assert c.get("/api/tasks", params={"token": "test-token"}).status_code == 200
+        # #175：?token= 查询参数回退仅限 SSE 路由——非 SSE 接口只带查询参数 → 401
+        assert c.get("/api/tasks", params={"token": "test-token"}).status_code == 401
         assert c.get("/api/health", headers=_headers()).status_code == 200
         r = c.post("/api/tasks", json={"instruction": "default engine"}, headers=_headers())
         assert r.status_code == 201
