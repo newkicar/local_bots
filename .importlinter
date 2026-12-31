@@ -18,3 +18,15 @@ forbidden_modules =
     src
     skills
 allow_indirect_imports = True
+
+; #181 分层护栏主防线：task_manager（底层持久化）不得直接 import factory 上层
+; （整个 app.factory 包）；敏感形态只能经 app.security 单点获取。次防线为
+; tests/test_security.py AST 护栏（覆盖相对导入归一化 + from app import 子模块形态）。
+[importlinter:forbidden:task-manager-no-factory-upper]
+type = forbidden
+name = app.task_manager must not import app.factory (upper layer); sensitive shapes go through app.security
+source_modules =
+    app.task_manager
+forbidden_modules =
+    app.factory
+allow_indirect_imports = True
