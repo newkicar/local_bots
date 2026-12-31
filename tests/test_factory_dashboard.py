@@ -344,6 +344,12 @@ class FakeTaskManager:
     async def queued_count(self) -> int:
         return self._w["queued"]
 
+    async def activity_summary(self, task_id: str) -> dict:
+        """#169：活动摘要只读消费——世界字典缺 activities 键/任务无活动 →
+        空摘要（角色行回退台账时间，不崩；恢复/秘书测试复用本替身）。"""
+        summary = self._w.get("activities", {}).get(task_id)
+        return dict(summary) if summary else {}
+
 
 class FakeGate:
     def __init__(self, world: dict[str, Any]) -> None:
@@ -370,7 +376,9 @@ class FakeGateway:
 
 
 def build(world: dict[str, Any],
-          gateway: str | None = "ok") -> tuple[FactoryDashboard,
+          gateway: str | None = "ok", *,
+          action_reporting: dict[str, bool] | None = None,
+          ) -> tuple[FactoryDashboard,
                                                FakeStore,
                                                FakeGateway | None]:
     store = FakeStore(world)
@@ -383,7 +391,8 @@ def build(world: dict[str, Any],
         gw = FakeGateway(fail_abc=True)
     else:
         gw = FakeGateway()
-    dash = FactoryDashboard(store, tm, gate, gw, stall_after_min=30.0)
+    dash = FactoryDashboard(store, tm, gate, gw, stall_after_min=30.0,
+                            action_reporting=action_reporting)
     return dash, store, gw
 
 
@@ -605,7 +614,7 @@ def test_issue_title_from_request_plan() -> None:
 
 def test_attention_reason_precedence() -> None:
     # 具体事实先于通用卡滞：unknown_task > waiting_approval > failed >
-    # unknown_time > stalled
+    # unknown_time > stalled/no_heartbeat（#169：二者按有无心跳互斥）
     assert _attention_reason("unknown", None, True) == "unknown_task"
     assert _attention_reason("waiting-approval", None, False) == \
         "waiting_approval"
@@ -613,7 +622,13 @@ def test_attention_reason_precedence() -> None:
         "waiting_approval"
     assert _attention_reason("failed", False, False) == "failed"
     assert _attention_reason("running", None, False) == "unknown_time"
-    assert _attention_reason("running", True, False) == "stalled"
+    # #169：超阈但从无心跳（回退 updated_at 判定）→ no_heartbeat
+    assert _attention_reason("running", True, False,
+                             has_heartbeat=False) == "no_heartbeat"
+    assert _attention_reason("queued", True, False,
+                             has_heartbeat=False) == "no_heartbeat"
+    assert _attention_reason("running", True, False,
+                             has_heartbeat=True) == "stalled"
     assert _attention_reason("running", False, False) is None
     assert _attention_reason("reported", False, False) is None
 
@@ -898,7 +913,7 @@ def test_snapshot_summary_full_world() -> None:
     assert snap["summary"] == {
         "running_agents": 1,        # 仅 T-rev-1 running
         "active_issues": 1,         # 仅 i1 在流水线（i2 done / i3 blocked）
-        "attention_count": 4,       # i1 三角色任务缺失 + i2 reviewer 卡滞
+        "attention_count": 4,       # i1 三角色任务缺失 + i2 reviewer 无心跳超阈
         "waiting_ci_or_review": 0,  # 无 review/ci 阶段 issue
         "breaker_active": False,
         "generated_at": NOW.isoformat(),
@@ -916,7 +931,7 @@ def test_snapshot_three_roles_same_issue_summary() -> None:
     # 三角色同 Issue 口径：代理按角色计（分别计），Issue 只计一次
     assert snap["summary"]["running_agents"] == 1   # 仅 dev running
     assert snap["summary"]["active_issues"] == 1
-    assert snap["summary"]["attention_count"] == 1  # reviewer queued 卡滞
+    assert snap["summary"]["attention_count"] == 1  # reviewer queued 无心跳超阈
     assert snap["summary"]["waiting_ci_or_review"] == 0
     assert snap["summary"]["breaker_active"] is False
     rows = {r["issue_id"]: r for r in snap["agents"]}
@@ -927,8 +942,8 @@ def test_snapshot_three_roles_same_issue_summary() -> None:
         assert x["issue_number"] == 301
         assert x["issue_title"] == "重构小部件"
         assert x["source"] == "factory"
-        assert x["current_action"] is None       # 子任务 3 预留契约
-        assert x["last_heartbeat_at"] is None    # 子任务 3 预留契约
+        assert x["current_action"] is None       # #169：无活动数据 → 不猜
+        assert x["last_heartbeat_at"] is None    # #169：无心跳活动 → None
     p, d, r = roles["planner"], roles["dev"], roles["reviewer"]
     assert p["status"] == "reported"
     assert p["started_at"] == "2026-12-21T00:05:00Z"
@@ -941,8 +956,9 @@ def test_snapshot_three_roles_same_issue_summary() -> None:
     assert d["attention"] is False
     assert r["status"] == "queued"
     assert r["started_at"] is None and r["elapsed_seconds"] is None
-    assert r["stalled"] is True  # 01:00 → 60 min > 30
-    assert r["attention"] is True and r["attention_reason"] == "stalled"
+    assert r["stalled"] is True  # 01:00 → 60 min > 30（无心跳，回退 updated_at）
+    # #169：从无心跳、回退 updated_at 判超阈 → no_heartbeat（区别于停跳 stalled）
+    assert r["attention"] is True and r["attention_reason"] == "no_heartbeat"
     # issue 简报阶段字段与 summary 同快照口径一致
     b = snap["issues"][0]
     assert b["stage"] == "developing" and b["stage_index"] == 1
@@ -1027,6 +1043,128 @@ def test_agent_row_unparseable_time_attention() -> None:
                           "updated_at": "2026-12-21T01:00:00Z"}, NOW, 1,
                          None)
     assert e3["attention"] is True and e3["attention_reason"] == "failed"
+
+
+# ---------- #169：心跳优先卡滞判定 / 当前动作 / 活动摘要消费 ----------
+
+def test_agent_row_heartbeat_priority_over_updated_at() -> None:
+    """长任务持续心跳：updated_at 早已超阈（旧语义会误报卡滞），
+    心跳在跳 → 不误报（#169 验收：长任务不误报卡滞）。"""
+    dash, _s, _g = build(make_world())
+    task = {"status": "running", "agent_id": "a1",
+            "updated_at": "2026-12-21T00:40:00Z",  # 80 min 前 → 旧语义超阈
+            "runs": [{"started_at": "2026-12-21T00:40:00Z"}]}
+    act = {"last_heartbeat_at": "2026-12-21T01:59:00Z",  # 1 min 前
+           "last_activity_at": "2026-12-21T01:59:00Z",
+           "latest_action": None, "latest": None}
+    e = dash._agent_row("dev", "T-hb", task, NOW, 1, None, act)
+    assert e["stalled"] is False
+    assert e["attention"] is False and e["attention_reason"] is None
+    assert e["last_heartbeat_at"] == "2026-12-21T01:59:00Z"
+    assert e["last_activity_at"] == "2026-12-21T01:59:00Z"
+
+
+def test_agent_row_heartbeat_stale_marks_attention() -> None:
+    """停跳超阈 → 需要关注 + 原因 stalled + 给出最后心跳时间（#169 验收）。"""
+    dash, _s, _g = build(make_world())
+    task = {"status": "running", "agent_id": "a1",
+            "updated_at": "2026-12-21T01:55:00Z",  # 台账新于心跳（状态未变化）
+            "runs": []}
+    act = {"last_heartbeat_at": "2026-12-21T01:00:00Z",  # 60 min 前 > 30
+           "last_activity_at": "2026-12-21T01:00:00Z",
+           "latest_action": None, "latest": None}
+    e = dash._agent_row("dev", "T-dead", task, NOW, 1, None, act)
+    assert e["stalled"] is True
+    assert e["attention"] is True and e["attention_reason"] == "stalled"
+    assert e["last_heartbeat_at"] == "2026-12-21T01:00:00Z"
+
+
+def test_agent_row_no_heartbeat_falls_back_updated_at() -> None:
+    """从无心跳：回退 updated_at；超阈 → no_heartbeat（区别于停跳 stalled）。"""
+    dash, _s, _g = build(make_world())
+    task = {"status": "running", "updated_at": "2026-12-21T01:00:00Z",
+            "runs": []}
+    e = dash._agent_row("dev", "T-nhb", task, NOW, 1, None, {})
+    assert e["stalled"] is True
+    assert e["attention"] is True
+    assert e["attention_reason"] == "no_heartbeat"
+    assert e["last_heartbeat_at"] is None
+
+
+def test_agent_row_current_action_from_latest_action() -> None:
+    """running + 最近动作类活动 → current_action = 该活动 label（不伪造）。"""
+    dash, _s, _g = build(make_world(), action_reporting={"fake": True})
+    task = {"status": "running", "engine": "fake", "updated_at": None,
+            "runs": []}
+    act = {"latest_action": {"kind": "test", "label": "跑 pytest"},
+           "last_heartbeat_at": None, "last_activity_at": None,
+           "latest": None}
+    e = dash._agent_row("dev", "T-act", task, NOW, 1, None, act)
+    assert e["current_action"] == "跑 pytest"
+
+
+def test_agent_row_current_action_capability_fallback() -> None:
+    """running 无动作活动：按能力面如实降级——支持 → 运行中（无动作细节）；
+    不支持 → 暂无动作上报；能力未知 → None（不猜）。"""
+    task = {"status": "running", "engine": "fake", "updated_at": None,
+            "runs": []}
+    d_yes, _s, _g = build(make_world(), action_reporting={"fake": True})
+    e = d_yes._agent_row("dev", "T-c1", task, NOW, 1, None, {})
+    assert e["current_action"] == "运行中（无动作细节）"
+    d_no, _s, _g = build(make_world(), action_reporting={"fake": False})
+    e = d_no._agent_row("dev", "T-c2", task, NOW, 1, None, {})
+    assert e["current_action"] == "暂无动作上报"
+    d_unk, _s, _g = build(make_world())  # 未装配能力映射 → 未知
+    e = d_unk._agent_row("dev", "T-c3", task, NOW, 1, None, {})
+    assert e["current_action"] is None
+
+
+def test_agent_row_current_action_terminal_never_running() -> None:
+    """终态后不再显示运行中（#169 验收）：非 running 一律 None，
+    即使存在历史动作活动。"""
+    dash, _s, _g = build(make_world(), action_reporting={"fake": True})
+    act = {"latest_action": {"kind": "tool", "label": "fake tool call"},
+           "last_heartbeat_at": None, "last_activity_at": None,
+           "latest": None}
+    for status in ("reported", "completed", "failed", "cancelled",
+                   "queued", "unknown"):
+        e = dash._agent_row(
+            "dev", "T-term",
+            {"status": status, "engine": "fake", "updated_at": None,
+             "runs": []}, NOW, 1, None, act)
+        assert e["current_action"] is None, status
+
+
+def test_snapshot_agents_activity_summary_consumed() -> None:
+    """快照消费活动摘要（每角色一条摘要，不带全量流水）：current_action /
+    last_heartbeat_at / last_activity_at 随摘要更新；心跳在跳不误报。"""
+    world = make_world()
+    # i2 reviewer running（台账 updated_at 01:00 超阈）→ 注入新鲜心跳摘要
+    world["activities"] = {
+        "T-rev-1": {
+            "latest": {"kind": "heartbeat", "label": "运行中（无动作细节）",
+                       "created_at": "2026-12-21T01:59:00Z"},
+            "latest_action": {"kind": "tool", "label": "edit main.py",
+                              "created_at": "2026-12-21T01:58:00Z"},
+            "last_heartbeat_at": "2026-12-21T01:59:00Z",
+            "last_activity_at": "2026-12-21T01:59:00Z",
+        },
+    }
+    dash, _s, _g = build(world, action_reporting={"fake": True})
+    snap = _run_sync(dash.snapshot(now=NOW))
+    rows = {r["issue_id"]: r for r in snap["agents"]}
+    rev = next(x for x in rows["i2"]["roles"] if x["role"] == "reviewer")
+    assert rev["status"] == "running"
+    assert rev["current_action"] == "edit main.py"
+    assert rev["last_heartbeat_at"] == "2026-12-21T01:59:00Z"
+    assert rev["last_activity_at"] == "2026-12-21T01:59:00Z"
+    # 心跳在跳 → 台账超阈也不标关注（#169 验收：长任务不误报卡滞）
+    assert rev["stalled"] is False
+    assert rev["attention"] is False
+    # 无活动数据的角色（i2 dev）回退台账时间，行为与 #167 一致
+    dev = next(x for x in rows["i2"]["roles"] if x["role"] == "dev")
+    assert dev["last_heartbeat_at"] is None
+    assert dev["current_action"] is None  # 能力映射有 fake=True 但 dev 引擎缺席
 
 
 # ---------- issue_detail ----------

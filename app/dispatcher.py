@@ -13,7 +13,13 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 
-from app.adapters.base import EngineAdapter, EngineError, RunHooks, RunSuspended
+from app.adapters.base import (
+    HEARTBEAT_LABEL,
+    EngineAdapter,
+    EngineError,
+    RunHooks,
+    RunSuspended,
+)
 from app.task_manager import (
     TASK_TERMINAL_STATES,
     InvalidTransition,
@@ -36,6 +42,7 @@ class Dispatcher:
         *,
         max_concurrent: int = 10,
         policy: PolicyFn | None = None,
+        heartbeat_interval: float = 10.0,
     ) -> None:
         self._tm = tm
         self._applier = ResultApplier(tm)
@@ -47,6 +54,10 @@ class Dispatcher:
         self._cancel_flags: set[str] = set()
         self._shutdown = False
         self._loop_task: asyncio.Task | None = None
+        # #169 心跳：每 run 一个心跳任务（间隔须大于 TM 的 5 秒限频窗口，
+        # 避免系统性被限频丢弃；<=0 关闭心跳）。落库限频单点在 TaskManager。
+        self._heartbeat_interval = float(heartbeat_interval)
+        self._heartbeats: dict[str, asyncio.Task] = {}
 
     # ---------- 生命周期 ----------
     @property
@@ -143,6 +154,9 @@ class Dispatcher:
             if run is not None and task is not None:
                 await self._on_cancel(run, task)
         finally:
+            # #169：无论终态/挂起/取消，心跳任务随驱动结束（先停心跳再收尾，
+            # 终态后不再有心跳写入）
+            self._stop_heartbeat(run_id)
             self._execs.pop(run_id, None)
 
     async def _execute_in_lock(
@@ -182,7 +196,18 @@ class Dispatcher:
             await self._tm.transition_run(run["run_id"], "cancelled", error="task no longer active")
             return
         if run["state"] != "running":
+            # #169：started 每 run 恰一条——redrive 重驱动 interrupted run 时
+            # started_at 已有值（崩溃前已报过），不再重复；仅首次启动上报
+            first_start = not run.get("started_at")
             await self._tm.transition_run(run["run_id"], "running", started_at=now_iso())
+            if first_start:
+                # #169：run 开始上报单点（resume/redrive 预迁移路径的 started
+                # 由 resume_run 按同一 first_start 判据补报，不重复）
+                await self._report_activity(
+                    task["task_id"], run["run_id"], "started", "开始执行")
+        # 心跳启动幂等（_heartbeats 字典去重）：resume/redrive 重新驱动时恢复心跳；
+        # 心跳停止统一在 _drive finally（终态后不再有心跳写入）
+        self._start_heartbeat(run["run_id"], task["task_id"])
         try:
             result = await engine.execute(task, run, thread, hooks, resume_note=resume_note)
         except RunSuspended as s:
@@ -204,12 +229,16 @@ class Dispatcher:
         self, run: dict[str, Any], task: dict[str, Any], result: str
     ) -> None:
         await self._applier.apply_completed(run["run_id"], task["task_id"], result)
+        await self._report_activity(
+            task["task_id"], run["run_id"], "finished", "执行完成")
 
     async def _fail(
         self, run: dict[str, Any], task: dict[str, Any], error: str
     ) -> None:
         logger.warning("run %s failed: %s", run["run_id"], error)
         await self._applier.apply_failed(run["run_id"], task["task_id"], error)
+        await self._report_activity(
+            task["task_id"], run["run_id"], "failed", "执行失败", str(error))
 
     async def _suspend(
         self, run: dict[str, Any], task: dict[str, Any], s: RunSuspended
@@ -221,6 +250,9 @@ class Dispatcher:
             pending_op=s.pending_op,
             approved_paths=s.approved_paths,
         )
+        await self._report_activity(
+            task["task_id"], run["run_id"], "waiting", "等待审批",
+            str(s.wait_reason))
 
     async def _on_cancel(self, run: dict[str, Any], task: dict[str, Any]) -> None:
         if run["run_id"] in self._cancel_flags:
@@ -228,10 +260,14 @@ class Dispatcher:
             await self._applier.apply_cancelled(
                 run["run_id"], task["task_id"], error="cancelled by user"
             )
+            await self._report_activity(
+                task["task_id"], run["run_id"], "cancelled", "已取消")
         else:
             await self._applier.apply_interrupted(
                 run["run_id"], task["task_id"], error="service stopped"
             )
+            await self._report_activity(
+                task["task_id"], run["run_id"], "interrupted", "已中断（服务停止）")
 
     # ---------- 用户 API（被 main.py 路由调用） ----------
     async def cancel_task(self, task_id: str) -> list[dict[str, Any]]:
@@ -256,6 +292,10 @@ class Dispatcher:
                 await self._applier.apply_cancelled(
                     rid, task_id, error="cancelled by user"
                 )
+                # #169：未经 _drive 的 Run 在此上报取消（running Run 经
+                # drive.cancel() → _on_cancel 上报，不重复）
+                await self._report_activity(
+                    task_id, rid, "cancelled", "已取消")
         with suppress(InvalidTransition):
             await self._tm.transition_task(task_id, "cancelled")
         task = await self._tm.get_task(task_id)
@@ -279,8 +319,17 @@ class Dispatcher:
             await asyncio.sleep(0.2)
         if self._shutdown:
             raise RuntimeError("dispatcher 已关停")
+        # #169：政策挂起发生在 run 启动前（policy 在 _drive 前置检查，run 从未
+        # 迁移 running）——恢复时按 first_start 判据补报 started（每 run 恰一条，
+        # 与 _do_execute 的 started 单点判据一致：started_at 为空 = 从未启动）
+        first_start = not run.get("started_at")
         await self._tm.transition_run(run_id, "running", started_at=now_iso())
         await self._tm.transition_task(run["task_id"], "running")
+        if first_start:
+            await self._report_activity(
+                run["task_id"], run_id, "started", "开始执行")
+        await self._report_activity(
+            run["task_id"], run_id, "resumed", "恢复执行", "审批恢复")
         self._execs[run_id] = asyncio.get_running_loop().create_task(
             self._drive(run_id, resume_note)
         )
@@ -296,6 +345,11 @@ class Dispatcher:
             await asyncio.sleep(0.2)
         if self._shutdown:
             raise RuntimeError("dispatcher 已关停")
+        # #169：恢复上报（run 缺失则跳过——_drive 自会按 task missing 收尾）
+        run_row = await self._tm.get_run(run_id)
+        if run_row is not None:
+            await self._report_activity(
+                run_row["task_id"], run_id, "resumed", "恢复执行", "重启核对恢复")
         self._execs[run_id] = asyncio.get_running_loop().create_task(
             self._drive(run_id, resume_note)
         )
@@ -314,3 +368,48 @@ class Dispatcher:
         if path is not None:
             effect["path"] = path
         await self._tm.append_side_effect(run_id, effect)
+
+    # ---------- 活动上报 / 心跳（#169：可观测性，失败不拖垮任务） ----------
+    async def record_activity(
+        self, task_id: str, run_id: str, kind: str, label: str,
+        detail: str | None = None,
+    ) -> None:
+        """RunHooks.activity 的落点（公开：钩子经此写 task_activity）。
+
+        fail-soft：写库失败只记日志，不外抛、不重试（不许无限重试写库；
+        RunHooks.activity 另有一层兜底）。
+        """
+        await self._report_activity(task_id, run_id, kind, label, detail)
+
+    async def _report_activity(
+        self, task_id: str, run_id: str, kind: str, label: str,
+        detail: str | None = None,
+    ) -> None:
+        """生命周期/活动上报单点（fail-soft）：失败记日志，绝不打断编排。"""
+        if not task_id or not run_id:
+            return
+        try:
+            await self._tm.append_activity(task_id, run_id, kind, label, detail)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("活动上报失败（task=%s run=%s kind=%s，忽略）：%s",
+                           task_id, run_id, kind, exc)
+
+    def _start_heartbeat(self, run_id: str, task_id: str) -> None:
+        """run 进入 running 即启动心跳任务（间隔缺省 10s > TM 5s 限频窗口；
+        <=0 关闭）。心跳 label 固定诚实文案，不伪造动作。"""
+        if self._heartbeat_interval <= 0 or run_id in self._heartbeats:
+            return
+
+        async def _beat() -> None:
+            while True:
+                await asyncio.sleep(self._heartbeat_interval)
+                await self._report_activity(
+                    task_id, run_id, "heartbeat", HEARTBEAT_LABEL)
+
+        self._heartbeats[run_id] = asyncio.get_running_loop().create_task(_beat())
+
+    def _stop_heartbeat(self, run_id: str) -> None:
+        """终态/挂起/取消/驱动结束统一停心跳（终态后不再有心跳写入）。"""
+        task = self._heartbeats.pop(run_id, None)
+        if task is not None and not task.done():
+            task.cancel()

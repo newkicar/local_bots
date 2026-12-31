@@ -84,13 +84,17 @@ class JarvisAdapter(EngineAdapter):
         - direct_profile_invocation=False：不存在按 engine_profile_id 具名启动 profile
           的 API；非默认 profile 请求在 execute 显式 EngineError，绝不静默回退 default；
         - thread_resume=True（#50）：检查点（AsyncSqliteSaver）持久线程，
-          ainvoke 沿同一 thread_id 续行（followup 复用既有会话上下文）。
+          ainvoke 沿同一 thread_id 续行（followup 复用既有会话上下文）；
+        - action_reporting=False（#169）：仅 create_jarvis + ainvoke 一条调用
+          路径，无工具/文件/测试事件流可消费——显式标记不支持动作上报，
+          dashboard 显示「暂无动作上报」，绝不伪造动作。
         """
         return {
             "agent_discovery": False,
             "direct_profile_invocation": False,
             "thread_resume": True,
             "non_default_profile_policy": "explicit_failure",
+            "action_reporting": False,
         }
 
     # ---------- EngineAdapter 实现 ----------

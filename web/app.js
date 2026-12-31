@@ -1665,6 +1665,7 @@ const FDASH_ROLE_LABELS = { planner: "规划", dev: "开发", reviewer: "评审"
 const FDASH_ATTENTION_LABELS = {
   unknown_task: "任务未知", waiting_approval: "等待审批",
   failed: "任务失败", unknown_time: "时间未知", stalled: "卡滞",
+  no_heartbeat: "无心跳",  // #169：从无心跳回退判超阈（与时间行「心跳 无」同口径）
 };
 const FDASH_FILTERS = [["all", "全部"], ["running", "运行中"],
   ["attention", "需要关注"], ["done", "已完成"]];
@@ -1880,8 +1881,10 @@ function renderFdashAgents(s, sec) {
   paint();
 }
 
-/* #168：单角色卡。current_action / last_heartbeat_at 为心跳契约预留字段（#169），
-   现阶段恒 null → 如实显示「暂无动作上报」/「无」，不按运行时长猜动作。
+/* #168：单角色卡。current_action / last_heartbeat_at 为心跳契约字段（#169 已接通：
+   有值如实显示；null → 「暂无动作上报」/「无」，不按运行时长猜动作）。
+   「卡滞：超过阈值无活动」补充行仅限 stalled=true 且关注原因非 stalled/no_heartbeat
+   （#169：no_heartbeat 已由关注行完整表达，且「卡滞」一词专属停跳语义，不双行）。
    source ≠ factory → 外部代理徽标（如实显示来源原值）。所有后端字符串经 esc()。 */
 function fdashAgentCard(r) {
   const c = document.createElement("div");
@@ -1906,6 +1909,7 @@ function fdashAgentCard(r) {
     + (att ? '<div class="kv fdash-reason">关注：'
       + esc(FDASH_ATTENTION_LABELS[r.attention_reason] || r.attention_reason || "未知") + "</div>" : "")
     + (r.stalled === true && r.attention_reason !== "stalled"
+      && r.attention_reason !== "no_heartbeat"
       ? '<div class="kv fdash-reason">卡滞：超过阈值无活动</div>' : "");
   return c;
 }

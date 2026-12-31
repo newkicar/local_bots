@@ -19,8 +19,10 @@ reconcile/approval 五处）；状态机守卫仍在 TaskManager，应用器只�
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 
 import aiosqlite
@@ -35,6 +37,75 @@ AGENT_TASK_COLUMNS = (
     "agent_id", "engine_profile_id", "engine_profile_version", "engine_profile_hash",
     "agent_snapshot_json", "project_id", "routing_decision_json",
 )
+
+# ---------- #169 活动上报（task_activity：append-only 可观测性，不参与状态机决策） ----------
+
+#: 活动 kind 受控词表（Issue #169）：Dispatcher 生命周期事件与适配器动作事件
+#: 共用一表，dashboard 按 kind 区分；词表外 ValueError（调用方缺陷）。
+ACTIVITY_KINDS = frozenset({
+    "started", "heartbeat", "tool", "file", "test", "waiting",
+    "resumed", "finished", "failed", "cancelled", "interrupted",
+})
+
+#: 动作类活动（适配器只在有真实事件源时上报；dashboard current_action
+#: 取最近一条动作类活动，生命周期事件不冒充当前动作）。
+ACTIVITY_ACTION_KINDS = frozenset({"tool", "file", "test"})
+
+_ACTIVITY_LABEL_MAX = 120      # label 给人看的短句，超限截断
+_ACTIVITY_DETAIL_MAX = 500     # detail 上限（与 side_effects 台账 500 截断同量级）
+_ACTIVITY_KEEP_PER_TASK = 500  # 每任务保留上限，超出删最旧（防无限增长）
+_ACTIVITY_QUERY_MAX = 500      # list_activities 单次读取硬上限
+_HEARTBEAT_MIN_INTERVAL_S = 5.0  # 同一 run 心跳限频：最多每 5 秒一条
+
+# 敏感字段脱敏（#169 落库前最后防线；适配器侧应先做路径相对化/入参最小化，
+# 本层只拦截最常见的泄漏形态——不是完整 DLP，不存完整 prompt/密钥/令牌）。
+# 键名允许任意 word/连字符前缀（openai_api_key=、OPENAI_API_KEY= 等前缀键不漏，
+# `_`/`-` 与键名首字母间无词边界，故 \b 只能放在整个键前）；分隔符接受键尾/
+# 值头可选引号（JSON 形态 "token": "xxx" 不漏）；值捕获组恒被 [redacted] 替换。
+# 好例子边界：monkey= / tokenize= / keys= / donkey= 等普通词不含完整敏感键名
+# 或键名后非分隔符，均不误伤（测试钉住）。
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b([\w-]*?(?:api[_-]?key|access[_-]?token|auth[_-]?token"
+    r"|refresh[_-]?token|token|secret|password|passwd|authorization"
+    r"|cookie|session[_-]?key))"
+    r"([\"']?\s*[:=]\s*[\"']?)(\S+)")
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_WS_RUN_RE = re.compile(r"\s+")
+# 不可见字符剔除（先于空白折叠）：C0 控制符（\t\n\v\f\r 除外——留待折叠为
+# 空格）+ DEL + C1 + 零宽/双向格式符（防 NUL/ANSI 转义/双向文本欺骗入库；
+# 省略号 U+2026 不在剔除集，截断标记安全）。
+_INVISIBLE_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u2064\u2066-\u2069\ufeff]")
+
+
+def _sanitize_activity_text(text: str, limit: int) -> str:
+    """活动文本清洗：剔除不可见字符 → 折叠空白 → 敏感字段脱敏 → 截断（#169）。
+
+    - C0 控制符/零宽/双向格式符剔除（挡 NUL、ANSI 转义、双向欺骗）；
+    - 换行/连续空白折叠为单空格（挡大段输出块）；
+    - key=value 形态密钥（含前缀键名与 JSON 引号形态）、sk- 长密钥、
+      Bearer 令牌 → [redacted]；
+    - 超上限截断（尾附省略号，截断可见）。
+    """
+    out = _INVISIBLE_RE.sub("", str(text))
+    out = _WS_RUN_RE.sub(" ", out).strip()
+    # Bearer 先于 key=value：否则 "Authorization: Bearer <jwt>" 的 KV 规则会
+    # 把 "Bearer" 当值吃掉，JWT 本体漏网
+    out = _BEARER_RE.sub(r"\1[redacted]", out)
+    out = _SECRET_KV_RE.sub(r"\1\2[redacted]", out)
+    out = _SK_KEY_RE.sub("[redacted]", out)
+    if len(out) > limit:
+        out = out[: limit - 1] + "…"
+    return out
+
+
+def _activity_row(row: Any) -> dict[str, Any]:
+    """task_activity 行 → dict（列序与 SELECT 列表一致，单点防漂移）。"""
+    return {"activity_id": row[0], "task_id": row[1], "run_id": row[2],
+            "kind": row[3], "label": row[4], "detail": row[5],
+            "created_at": row[6]}
 
 TASK_TRANSITIONS: dict[str, set[str]] = {
     "queued": {"running", "cancelled", "failed", "waiting-approval", "interrupted"},
@@ -115,6 +186,18 @@ CREATE TABLE IF NOT EXISTS notifications(
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_task ON notifications(task_id, created_at);
+CREATE TABLE IF NOT EXISTS task_activity(
+    activity_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_activity_task ON task_activity(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_activity_run ON task_activity(run_id, created_at);
 """
 
 NotifyFn = Callable[[dict[str, Any]], Awaitable[None]]
@@ -427,6 +510,134 @@ class TaskManager:
                                (json.dumps(ledger, ensure_ascii=False), run_id))
         await self.db.commit()
         return ledger
+
+    # ---------- Activity 上报（task_activity，#169：append-only 可观测性） ----------
+    async def append_activity(self, task_id: str, run_id: str, kind: str,
+                              label: str,
+                              detail: str | None = None) -> dict[str, Any] | None:
+        """追加一条活动（#169）。
+
+        - kind 必须在 ACTIVITY_KINDS 受控词表内（词表外 ValueError——调用方
+          缺陷；RunHooks.activity 有 fail-soft 层兜住，不外抛拖垮任务）；
+        - label/detail 清洗 + 截断后落库（_sanitize_activity_text：不存完整
+          prompt/密钥/令牌/完整工具参数/大段输出）；
+        - 心跳限频：同一 run 最多每 5 秒一条，窗口内跳过返回 None（不报错、
+          不重试——不许无限重试写库）；
+        - 保留上限：写入后任务活动数超 _ACTIVITY_KEEP_PER_TASK 删最旧。
+
+        返回落库行；被限频跳过的心跳返回 None。created_at 走注入 clock
+        （测试可确定化限频窗口）。
+        """
+        if kind not in ACTIVITY_KINDS:
+            raise ValueError(f"unknown activity kind: {kind!r}")
+        clean_label = _sanitize_activity_text(label, _ACTIVITY_LABEL_MAX)
+        if not clean_label:
+            raise ValueError("activity label 不得为空")
+        clean_detail = (_sanitize_activity_text(detail, _ACTIVITY_DETAIL_MAX)
+                        if detail is not None else None)
+        created = self._clock()
+        if kind == "heartbeat" and await self._heartbeat_too_soon(run_id, created):
+            return None
+        row = {"activity_id": "A" + uuid.uuid4().hex[:12],
+               "task_id": task_id, "run_id": run_id, "kind": kind,
+               "label": clean_label, "detail": clean_detail,
+               "created_at": created}
+        await self.db.execute(
+            "INSERT INTO task_activity(activity_id, task_id, run_id, kind,"
+            " label, detail, created_at) VALUES(?,?,?,?,?,?,?)",
+            (row["activity_id"], task_id, run_id, kind, row["label"],
+             row["detail"], created),
+        )
+        await self.db.commit()
+        await self._prune_activities(task_id)
+        return row
+
+    async def _heartbeat_too_soon(self, run_id: str, created: str) -> bool:
+        """同一 run 心跳限频（#169）：距上一条心跳不足 5 秒 → True（跳过本条）。"""
+        async with self.db.execute(
+            "SELECT created_at FROM task_activity"
+            " WHERE run_id=? AND kind='heartbeat' ORDER BY rowid DESC LIMIT 1",
+            (run_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None or not row[0]:
+            return False
+        try:
+            last = datetime.fromisoformat(row[0])
+            now = datetime.fromisoformat(created)
+        except (ValueError, TypeError):
+            return False  # 历史时间戳不可解析 → 不拦（宁可多记，不误杀心跳）
+        return (now - last).total_seconds() < _HEARTBEAT_MIN_INTERVAL_S
+
+    async def _prune_activities(self, task_id: str) -> None:
+        """每任务保留上限（#169）：超限删最旧（rowid = append 序）。"""
+        async with self.db.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id=?", (task_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        count = int(row[0]) if row else 0
+        if count <= _ACTIVITY_KEEP_PER_TASK:
+            return
+        await self.db.execute(
+            "DELETE FROM task_activity WHERE task_id=? AND activity_id NOT IN"
+            " (SELECT activity_id FROM task_activity WHERE task_id=?"
+            " ORDER BY rowid DESC LIMIT ?)",
+            (task_id, task_id, _ACTIVITY_KEEP_PER_TASK),
+        )
+        await self.db.commit()
+
+    async def activity_summary(self, task_id: str) -> dict[str, Any]:
+        """单任务活动摘要（#169）：dashboard 快照只消费本摘要，不碰全量流水。
+
+        返回 latest（任意 kind 最近一条）/ latest_action（最近一条
+        tool/file/test）/ last_heartbeat_at / last_activity_at；无活动全 None。
+        """
+        latest = await self._latest_activity(task_id)
+        action = await self._latest_activity(task_id, ACTIVITY_ACTION_KINDS)
+        heartbeat = await self._latest_activity(task_id, {"heartbeat"})
+        return {
+            "latest": latest,
+            "latest_action": action,
+            "last_heartbeat_at": heartbeat["created_at"] if heartbeat else None,
+            "last_activity_at": latest["created_at"] if latest else None,
+        }
+
+    async def _latest_activity(
+            self, task_id: str, kinds: frozenset[str] | None = None,
+    ) -> dict[str, Any] | None:
+        sql = ("SELECT activity_id, task_id, run_id, kind, label, detail,"
+               " created_at FROM task_activity WHERE task_id=?")
+        params: list[Any] = [task_id]
+        if kinds is not None:
+            sql += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+            params.extend(sorted(kinds))
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        async with self.db.execute(sql, tuple(params)) as cur:
+            row = await cur.fetchone()
+        return _activity_row(row) if row else None
+
+    async def list_activities(self, *, task_id: str | None = None,
+                              run_id: str | None = None,
+                              limit: int = 100) -> list[dict[str, Any]]:
+        """按需读取活动流水（#169：详情/时间线按需读取并设上限；新→旧）。"""
+        limit = max(1, min(int(limit), _ACTIVITY_QUERY_MAX))
+        sql = ("SELECT activity_id, task_id, run_id, kind, label, detail,"
+               " created_at FROM task_activity")
+        conds: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            conds.append("task_id=?")
+            params.append(task_id)
+        if run_id is not None:
+            conds.append("run_id=?")
+            params.append(run_id)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(limit)
+        async with self.db.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [_activity_row(r) for r in rows]
 
     # ---------- Followup（追问/重试：新 Run，不覆盖旧 Run） ----------
     async def followup_task(self, task_id: str, instruction: str) -> dict[str, Any]:

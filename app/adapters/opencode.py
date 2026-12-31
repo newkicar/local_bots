@@ -58,6 +58,7 @@ from app.adapters.base import (
     RunHooks,
     SpawnFn,
     _check_profile,
+    activity_relative_path,
     with_resume_note,
     writes_authorized,
 )
@@ -133,13 +134,21 @@ class _EventCollector:
     async def _ledger_tool(self, event: dict[str, Any]) -> None:
         part = event.get("part") or {}
         state = part.get("state") or {}
+        tool = str(part.get("tool") or "tool")
+        path = _tool_path(state.get("input"))
         await self._hooks.side_effect(
-            str(part.get("tool") or "tool"),
+            tool,
             json.dumps({"status": state.get("status"),
                         "input": state.get("input"),
                         "output": state.get("output")},
                        ensure_ascii=False)[:500],
-            _tool_path(state.get("input")),
+            path,
+        )
+        # #169：tool_use 是真实事件源 → 动作上报（路径相对化，不存入参/输出）
+        await self._hooks.activity(
+            "file" if path or "file" in tool.lower() else "tool",
+            tool,
+            activity_relative_path(path, self._hooks.task.get("workspace")),
         )
 
     def _capture_error(self, event: dict[str, Any], raw: str) -> None:
@@ -172,13 +181,16 @@ class OpenCodeAdapter(EngineAdapter):
           profile 存在性；非默认 profile 显式 EngineError；
         - 后续若 discovery 框架落地并可显式校验，可解锁 --agent 直通；
         - thread_resume=True（#50）：resume 带 --session <engine_thread_id>
-          续同一 opencode 会话（session id 建后即写库）。
+          续同一 opencode 会话（session id 建后即写库）；
+        - action_reporting=True（#169）：--format json 事件流 tool_use 是真实
+          工具动作事件源（_EventCollector 上报，路径相对化）。
         """
         return {
             "agent_discovery": False,
             "direct_profile_invocation": False,
             "thread_resume": True,
             "non_default_profile_policy": "explicit_failure",
+            "action_reporting": True,
         }
 
     # ---------- EngineAdapter ----------

@@ -436,7 +436,14 @@ def create_app(  # noqa: C901  路由注册聚合体（实测 174>10；#82 已�
         gateway_probe=gateway_probe, reporter=reporter,
         gateway=gateway, merges=mc, triage=triage)
     scheduler.attach_recovery(recovery)
-    dashboard = FactoryDashboard(factory_store, tm, gate, gateway)
+    # #169：引擎动作上报能力映射（capabilities 单点读取；dashboard 据此对
+    # 不支持动作上报的引擎显示「暂无动作上报」，不伪造动作）
+    action_reporting = {
+        name: bool(engine.capabilities().get("action_reporting", False))
+        for name, engine in resolved_engines.items()
+    }
+    dashboard = FactoryDashboard(factory_store, tm, gate, gateway,
+                                 action_reporting=action_reporting)
     # #82: janitor / 集成熔断器单实例接线——周期循环（lifespan）与 web 路由
     # 共用同一实例（此前 web 路由按请求重建第二个 Janitor（holder=
     # "janitor-web"）与 IntegrationBreaker）。janitor 租约 holder 归一

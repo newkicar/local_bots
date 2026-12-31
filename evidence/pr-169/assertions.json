@@ -1,0 +1,36 @@
+{
+  "assertions": [
+    {
+      "description": "验收1 活动链可见：假适配器 started→tool→test→finished 顺序可见、dashboard current_action 随之变化、终态后不再显示运行中——tests/test_activity_reporting.py::test_action_chain_visible_and_current_action_tracks + test_agent_row_current_action_terminal_never_running + test_snapshot_agents_activity_summary_consumed 全绿",
+      "passed": true
+    },
+    {
+      "description": "验收2 心跳优先卡滞：心跳新鲜超旧阈值不误报（test_agent_row_heartbeat_priority_over_updated_at）、停跳超阈标关注并附最后心跳时间（test_agent_row_heartbeat_stale_marks_attention）、从无心跳回退台账超阈→新词 no_heartbeat 与 stalled 互斥（_attention_reason 直测）全绿",
+      "passed": true
+    },
+    {
+      "description": "验收3 限频/截断/敏感/迁移/保留上限自动化：test_append_activity_heartbeat_rate_limit（注入 clock 确定性）、test_append_activity_truncation、test_append_activity_sensitive_redaction（含 JSON 引号键/前缀键/好例子不误伤/Bearer-先于-KV 顺序钉）、test_activity_table_migration_idempotent（手造旧库）、test_append_activity_retention_cap、test_append_activity_strips_invisible_chars 全绿",
+      "passed": true
+    },
+    {
+      "description": "验收4 不支持引擎诚实降级：test_action_reporting_honest_per_engine（jarvis 显式 False）+ test_agent_row_current_action_capability_fallback（三态：支持→运行中（无动作细节）/不支持→暂无动作上报/未知→null）+ HEARTBEAT_LABEL 单点常量全绿",
+      "passed": true
+    },
+    {
+      "description": "验收5 定向测试与统一检查：check.py --fast --tests 五文件 117 passed [check] PASSED（check-output.txt）；--fast [check] PASSED；全量 pytest 1298 passed 2 skipped（exit 0）",
+      "passed": true
+    },
+    {
+      "description": "no_heartbeat 前端词条与双行抑制：FDASH_ATTENTION_LABELS 补「无心跳」、DOM 桩回归 test_factory_no_heartbeat_renders_label_without_duplicate_stall_line 三组对照（no_heartbeat 无补充行/真 stalled 无补充行/waiting_approval+stalled 双行仍生效）全绿",
+      "passed": true
+    },
+    {
+      "description": "隐私边界（owner 2026-12-31 批准）：路径相对化 + Bearer/KV/sk- 三形态脱敏 + 截断 + 诚实文案；决策记录 docs/DECISION_LOG.tsv；残余风险编目转 follow-up issue（ghp_ 裸 token 复用 redact_secrets + DLP 清单）",
+      "passed": true
+    },
+    {
+      "description": "截图证据（Playwright 驱动真实 Chromium，seed_169 造数 + serve_169 真实 FactoryDashboard 聚合，重 seed 保心跳新鲜）：final.png=产线状态「需要关注」KPI+代理工作台；desktop-agents.png=#301 dev 真实动作「运行 pytest tests/test_factory_dashboard.py」+新鲜心跳（健康无关注行）与 #303「关注：卡滞」（有心跳但停跳）对照；desktop-agents-attention.png=「需要关注」筛选恰 4 卡各一因（无心跳/时间未知/卡滞/等待审批）；mobile-top.png + mobile-agents-attention.png=移动响应式。5 张均逐张目验，单仓库卡无重复",
+      "passed": true
+    }
+  ]
+}
