@@ -1,0 +1,28 @@
+{
+  "assertions": [
+    {
+      "description": "验收1 裸 GitHub token 串被拦截——_sanitize_activity_text 新增第 4 形态 GITHUB_TOKEN_RE.sub（ghp_/gho_/ghu_/ghs_/ghr_/github_pat_/lsv2_ 七前缀）；tests/test_security.py 14 例 + test_append_activity_redacts_bare_github_tokens 全绿；独立 verify 中和探针：注释 sub 行 → 裸 token 测试转红（失败断言正是「裸 token 落库」），还原后 diff 空",
+      "passed": true
+    },
+    {
+      "description": "验收2 单点正则双向复用且 redact_secrets 行为不变——app/security.py 承载 GITHUB_TOKEN_RE，factory/github.py 与 task_manager 同引一对象（is 同一性成立）；独立 verify：AST 提取 aec6114 旧 _TOKEN_RE 与新正则逐字符相同、18 样本新旧输出零差异、test_factory_github.py 40 例全绿",
+      "passed": true
+    },
+    {
+      "description": "验收3 分层护栏拦住 task_manager→factory 绝对导入——AST 护栏测试在独立 verify 注入 `from app.factory import github` 后转红（断言消息精确）；相对导入绕过形态（from . import factory 等）编目 NOTES-1 转 follow-up（importlinter 不覆盖该方向，护栏补解析或加 forbidden 契约）",
+      "passed": true
+    },
+    {
+      "description": "验收4 #174 可选项核对不重复实现——_INVISIBLE_RE 码点独立实测全覆盖（C0 除折叠留空格外、DEL/C1、U+200B-200F、U+202A-202E、U+2066-2069、U+FEFF；可见字符含中文/emoji 不误伤），#169 已覆盖、commit body 说明；编目残余（AWS/postgres/裸 JWT/PEM/中文键名）有意不修、注释指向 #174",
+      "passed": true
+    },
+    {
+      "description": "验收5 定向与统一检查——tests/test_security.py + test_task_manager.py + test_factory_github.py 73 passed（dev 与独立 verify 复跑一致）；python scripts/check.py --fast → [check] PASSED（check-output.txt；lint-imports 1 kept 0 broken）",
+      "passed": true
+    },
+    {
+      "description": "独立验证（verify ≠ dev）：PASS+NOTES——8 项清单全绿（diff 面一致、agent-mistakes 只新增一行且 #170 条目完好、中和探针 A/B、护栏探针 C、行为不变三证、码点实测、--fast、纪律）；NOTES 编目：护栏相对导入可绕（follow-up）、security.py/test_security.py EOF 缺换行（风格）、前缀无词边界属保守过匹配（与旧行为逐字一致，有意保留）",
+      "passed": true
+    }
+  ]
+}
