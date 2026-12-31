@@ -6,7 +6,8 @@
   记录调用形状与顺序，不碰真实 GitHub。
 - 凭据只走本机 gh keyring：本模块从不传递 token 参数或环境变量，凭据永不回传环外。
 - 日志只输出子命令名与退出码，不输出任何参数值；异常消息对 stderr/stdout 尾段统一
-  redact_secrets 脱敏（ghp_/gho_/ghu_/ghs_/ghr_/github_pat_/lsv2_ 形态 token → ***）。
+  redact_secrets 脱敏（ghp_/gho_/ghu_/ghs_/ghr_/github_pat_/lsv2_ 形态 token → ***；
+  形态正则单点 app/security.py::GITHUB_TOKEN_RE，#174 与活动文本脱敏双向复用）。
 - fail-closed：gh 缺失或未登录时 ensure_ready() 分别抛 GhMissingError / GhAuthError。
 
 已知边界（本工单不覆盖，承接方见下）：
@@ -24,16 +25,20 @@ import subprocess
 from typing import Literal, Protocol
 from urllib.parse import quote
 
-logger = logging.getLogger(__name__)
+from app.security import GITHUB_TOKEN_RE
 
-_TOKEN_RE = re.compile(r"(?:gh[pousr]_|github_pat_|lsv2_)[A-Za-z0-9_]{8,}")
+logger = logging.getLogger(__name__)
 
 _PR_URL_RE = re.compile(r"https://\S+/pull/\d+")
 
 
 def redact_secrets(text: str) -> str:
-    """把凭据形态的串替换为 ***（用于异常消息，保证 token 不落日志/库）。"""
-    return _TOKEN_RE.sub("***", text)
+    """把凭据形态的串替换为 ***（用于异常消息，保证 token 不落日志/库）。
+
+    token 系正则单点 app/security.py::GITHUB_TOKEN_RE（#174：与 task_manager
+    活动文本脱敏双向复用，避免 task_manager 反向依赖本上层模块）。
+    """
+    return GITHUB_TOKEN_RE.sub("***", text)
 
 
 def _pr_head_matches(pr: dict, repo: str, head: str) -> bool:

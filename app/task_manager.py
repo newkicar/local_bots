@@ -27,6 +27,7 @@ from typing import Any
 
 import aiosqlite
 
+from app.security import GITHUB_TOKEN_RE
 from app.timeutil import now_iso
 
 TASK_TERMINAL_STATES = {"reported", "failed", "cancelled", "rejected"}
@@ -64,6 +65,9 @@ _HEARTBEAT_MIN_INTERVAL_S = 5.0  # 同一 run 心跳限频：最多每 5 秒一�
 # 值头可选引号（JSON 形态 "token": "xxx" 不漏）；值捕获组恒被 [redacted] 替换。
 # 好例子边界：monkey= / tokenize= / keys= / donkey= 等普通词不含完整敏感键名
 # 或键名后非分隔符，均不误伤（测试钉住）。
+# #174 编目（已接受边界，本次不覆盖）：AWS 访问键（AKIA...）、postgres://
+# user:pass@host 连接串、裸 JWT（无 Bearer 前缀）、PEM 私钥块、中文键名
+# （如 密码=xxx）；见 docs/DECISION_LOG.tsv privacy-169-activity-boundary。
 _SECRET_KV_RE = re.compile(
     r"(?i)\b([\w-]*?(?:api[_-]?key|access[_-]?token|auth[_-]?token"
     r"|refresh[_-]?token|token|secret|password|passwd|authorization"
@@ -86,7 +90,8 @@ def _sanitize_activity_text(text: str, limit: int) -> str:
     - C0 控制符/零宽/双向格式符剔除（挡 NUL、ANSI 转义、双向欺骗）；
     - 换行/连续空白折叠为单空格（挡大段输出块）；
     - key=value 形态密钥（含前缀键名与 JSON 引号形态）、sk- 长密钥、
-      Bearer 令牌 → [redacted]；
+      Bearer 令牌、裸 GitHub token 系（#174：ghp_/github_pat_/lsv2_ 等，
+      共享 app/security.py::GITHUB_TOKEN_RE）→ [redacted]；
     - 超上限截断（尾附省略号，截断可见）。
     """
     out = _INVISIBLE_RE.sub("", str(text))
@@ -96,6 +101,9 @@ def _sanitize_activity_text(text: str, limit: int) -> str:
     out = _BEARER_RE.sub(r"\1[redacted]", out)
     out = _SECRET_KV_RE.sub(r"\1\2[redacted]", out)
     out = _SK_KEY_RE.sub("[redacted]", out)
+    # 裸 GitHub token 系（#174）：无 key= 前缀也拦；置于 KV 之后——key=value
+    # 形态值已被 KV 吃掉时本规则无剩余可匹配，不会二次替换
+    out = GITHUB_TOKEN_RE.sub("[redacted]", out)
     if len(out) > limit:
         out = out[: limit - 1] + "…"
     return out

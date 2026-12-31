@@ -455,6 +455,42 @@ async def test_append_activity_sensitive_redaction():
     await tm.close()
 
 
+async def test_append_activity_redacts_bare_github_tokens():
+    """裸 GitHub token 系（#174）：ghp_/gho_/ghu_/ghs_/ghr_/github_pat_/lsv2_
+    无 key= 前缀的裸串不在原三形态覆盖内，脱敏为 [redacted]（占位与三形态
+    一致）；key=value 形态仍由 KV 规则整体吃掉（不二次替换）；好例子不误伤。"""
+    tm = await _tm("activity-gh-token")
+    try:
+        t = await tm.create_task(instruction="x")
+        tid, rid = t["task_id"], t["runs"][0]["run_id"]
+        tokens = [
+            "ghp_ABCDEFGHIJ1234567890",
+            "gho_ABCDEFGHIJ1234567890",
+            "ghu_ABCDEFGHIJ1234567890",
+            "ghs_ABCDEFGHIJ1234567890",
+            "ghr_ABCDEFGHIJ1234567890",
+            "github_pat_ABCDEFGHIJ1234567890",
+            "lsv2_ABCDEFGHIJ1234567890",
+        ]
+        row = await tm.append_activity(tid, rid, "tool", "调用", " ".join(tokens))
+        for tok in tokens:
+            assert tok not in row["detail"]          # 裸串本体不落库
+        assert row["detail"].count("[redacted]") == len(tokens)
+        # key=value 形态：值被 KV 规则整体吃掉，GitHub 规则无剩余可匹配（不二次替换）
+        row_kv = await tm.append_activity(
+            tid, rid, "tool", "调用", "token=ghp_ABCDEFGHIJ1234567890")
+        assert row_kv["detail"] == "token=[redacted]"
+        # 好例子：本体 <8 位不命中；gh_proxy/tokenized 非敏感键名/令牌，不误伤
+        row_good = await tm.append_activity(
+            tid, rid, "tool", "调用", "ghp_short gh_proxy=1 tokenized=42")
+        assert row_good["detail"] == "ghp_short gh_proxy=1 tokenized=42"
+    finally:
+        # 中途断言失败也必关闭：aiosqlite 非 daemon 工作线程会阻塞解释器退出
+        # （agent-mistakes「测试伪挂起」同族），且泄漏句柄锁住 tmp_workspace
+        # 毒化后续会话（conftest 清理 WinError 32）
+        await tm.close()
+
+
 async def test_append_activity_strips_invisible_chars():
     """不可见字符剔除（#169 验证修复 NOTES-6）：C0 控制符（NUL/ESC 等）、
     DEL、零宽与双向格式符（U+202E 双向覆盖欺骗）不落库；可见文本保留，
