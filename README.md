@@ -432,7 +432,7 @@ Issue 进入 BLOCKED 状态时，系统暂停该 Issue 并记录原因。你在 
 
 1. 开始干活：报 `status=running`（可带 `name`、`current_action`）。
 2. 阶段变化或干活期间：每 30–60 秒报一次心跳（裸 `status=running` 即可，身份字段自动保留）；阶段变化时更新 `current_action`。
-3. 结束：报终态 `completed` / `failed` / `cancelled`。终态行保留 24 小时（`LD_FACTORY_EXTERNAL_AGENT_RETENTION_MIN` 可配）后自动清理。
+3. 结束：报终态 `completed` / `failed` / `cancelled`。终态行保留 24 小时（`LD_FACTORY_EXTERNAL_AGENT_RETENTION_MIN` 可配）后自动清理；非终态外部行不过期（卡滞「需要关注」标记即清理信号；仅终态行受保留期清理、读时惰性清理）。
 4. 卡滞判定：`running` 会话心跳停跳超 30 分钟，监控台标「需要关注」；恢复上报后自动解除。`waiting` / `blocked` 是安静状态，不算卡滞。
 
 PowerShell 示例（token 从环境变量读，不落盘不打日志）：
