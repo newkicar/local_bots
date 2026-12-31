@@ -1,0 +1,20 @@
+{
+  "assertions": [
+    {
+      "description": "验收1 相对导入绕过形态注入后护栏/契约转红（非套套逻辑）——独立 verify 把 from . import factory / from .factory import github / from app import factory 三形态逐个注入 app/task_manager.py：importlinter 契约 task-manager-no-factory-upper 全部 BROKEN 且精确报行号（app.task_manager -> app.factory / app.factory.github, l.32），强化后 AST 护栏测试全部转红（1 failed 25 passed）；最反直觉的 from app import factory（module=app、name 才是 factory）实证契约能抓——import-linter/grimp 把 from X import submodule 解析为对 X.submodule 的依赖边；每探针后还原 diff 空，三形态覆盖分工：契约单层全覆盖 + AST 护栏次防线（防解析边界/未来配置变化）",
+      "passed": true
+    },
+    {
+      "description": "验收2 现有绝对导入护栏与 #174 主修复不回归——定向 85 passed（test_security 26 = 7 前缀 + 下界 + 4 非命中 + 单点同一性 + 12 resolver 参数化 + 本体护栏；test_factory_github/test_task_manager 59 零回归），dev 与独立 verify 复跑一致；resolver 牙齿自检：临时把 level>0 改 >1（去掉归一化）→ 4 例参数化转红、其余 8 例保持绿（证非套套逻辑），还原 diff 空；契约方向未写反（source=app.task_manager、forbidden=app.factory 整个包），factory→task_manager 现存合法方向未误伤（0 broken 即证）；engine-internals 旧契约一字未动",
+      "passed": true
+    },
+    {
+      "description": "验收3 统一检查——python scripts/check.py --fast → [check] PASSED（ruff 0 errors；lint-imports 2 kept / 0 broken，check-output.txt）",
+      "passed": true
+    },
+    {
+      "description": "独立验证（verify ≠ dev）：PASS+NOTES——7 项清单全绿（diff 恰 4 文件无越界、agent-mistakes.md/DECISION_LOG 均纯追加且既有条目完好、85 passed 复跑、三形态×双层注入探针、resolver 破坏自检、契约正确性、--fast、纪律无 push/PR 痕迹）；NOTES 编目：DECISION_LOG 存量行字段数不统一（第 5-13/21 行 6 字段、第 27 行 8 字段，本 PR 新行 7 字段合规；既有问题非本 PR 引入，经 grep 确认无代码解析该文件、纯外观，不立项）、resolver 破坏自检中 None 候选崩溃系探针伪象（已提交代码路径不可达）、契约报错粒度观测",
+      "passed": true
+    }
+  ]
+}
