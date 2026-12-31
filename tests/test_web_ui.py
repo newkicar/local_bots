@@ -305,6 +305,7 @@ function _makeEl(id) {
     _classes: new Set(),
     _text: "",
     _html: "",
+    _listeners: {},
     children: [],
     style: { cssText: "" },
     dataset: {},
@@ -312,7 +313,10 @@ function _makeEl(id) {
     scrollTop: 0,
     scrollHeight: 0,
     clientHeight: 0,
-    addEventListener() {},
+    addEventListener(type, fn) {
+      // #168：记录监听器（driver 可直接触发 click 等事件；原 no-op 语义不变）
+      (el._listeners[type] = el._listeners[type] || []).push(fn);
+    },
     querySelector() { return _makeEl(null); },
     querySelectorAll() { return []; },
     scrollIntoView() {},
@@ -357,6 +361,7 @@ const _STATIC_IDS = new Set([
   "to-top", "to-bottom", "login", "login-form", "login-token", "login-err",
   "btn-conv-toggle", "conv-sidebar", "btn-new-conv", "conv-list", "conv-backdrop",
   "panel-factory", "btn-refresh-factory", "factory-list", "engine-strip",
+  "factory-dashboard", // #168：监控台容器（refreshFactoryDashboard 挂载点）
   "panel-agents", "btn-refresh-agents", "agent-list",
 ]);
 const _createdEls = [];
@@ -987,8 +992,8 @@ def test_agent_catalog_panel_four_operations():
 # 徽章数据流：refreshFactory 并行读既有 GET /api/factory/repo/autonomy（不加新后端）
 # → factoryRow 渲染徽章；切换档位后刷新即更新；表外码如实回退；读取失败不渲染。
 # driver 内将 refreshFactoryDashboard / refreshFactoryCampaigns 置 no-op：两者属
-# 兄弟子系统（监控台/战役区，目标元素不在最小 DOM 桩内），与徽章数据流无关，
-# 隔离掉以免最小桩下的无关 unhandled rejection 掩盖本用例断言。
+# 兄弟子系统（监控台/战役区），与徽章数据流无关（#168 起 factory-dashboard 容器
+# 已入最小 DOM 桩，隔离仍保留：避免无关刷新路径掩盖本用例断言）。
 _TIER_BADGE_DRIVER_JS = r"""(async () => {
   refreshFactoryDashboard = async () => {};
   refreshFactoryCampaigns = async () => {};
@@ -1120,3 +1125,794 @@ def test_factory_confirm_start_shows_tier_notice():
     assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
     rep = json.loads(out)
     assert rep["allOk"], "confirm-start dialog must carry tier notice: " + out
+
+
+# ---------- #168 工厂监控台重做（DOM 桩 driver）：代理工作台 / Issue 流水线 / 自动刷新 ----------
+# 固定快照 fixture 覆盖验收口径：3 运行中角色 + 1 卡滞 + 1 等待审批 + 1 已完成 + 1 外部来源；
+# 1 正常流水线 issue（developing）+ 1 阻塞 issue（不硬塞流水线）+ 1 完成 issue；
+# PR checks 通过/失败/缺失三态；worktree 占用；时间线含表外 kind（原样保留）。
+_FACTORY_FIXTURE_JS = r"""function _fdashAllText(el) {
+  let t = (el._text || "") + " " + (el._html || "");
+  (el.children || []).forEach((c) => { t += " " + _fdashAllText(c); });
+  return t;
+}
+const FDASH_SNAP = {
+  generated_at: "2026-12-30T08:00:00+00:00",
+  conversation: null,
+  stall_threshold_min: 30,
+  summary: { running_agents: 4, active_issues: 1, attention_count: 2,
+             waiting_ci_or_review: 0, breaker_active: false,
+             generated_at: "2026-12-30T08:00:00+00:00" },
+  event_coverage: "complete",
+  repos: [],
+  task_status: { active: 3, queued: 1 },
+  issues: [
+    { issue_id: "iss-dev", repo_id: "owner/repo", gh_issue_number: 101,
+      state: "DEVELOPING", state_label: "开发中", completed: false, waiting: false,
+      stage: "developing", stage_label: "开发", stage_index: 1,
+      last_event_at: "2026-12-30T07:50:00+00:00",
+      waiting_reason: null, next_action: "开发任务完成后提 PR",
+      waiting_view: null, recovery: {}, pr_number: null, head_sha: null,
+      retry_count: 0, upstreams: [], blocked_evidence: null,
+      dev_task: { task_id: "task-dev", status: "running", status_label: "运行中",
+                  agent_id: "codex:dev-1", engine: "codex", run_id: "run-1",
+                  branch: "feature/issue-101", worktree: "wt-101",
+                  updated_at: "2026-12-30T07:55:00+00:00", retry_count: 0 },
+      review_task: { task_id: null, pr_number: null, head_sha: null } },
+    { issue_id: "iss-blocked", repo_id: "owner/repo", gh_issue_number: 102,
+      state: "BLOCKED", state_label: "已阻塞", completed: false, waiting: false,
+      stage: "blocked", stage_label: "阻塞", stage_index: null,
+      last_event_at: "2026-12-30T06:00:00+00:00",
+      waiting_reason: "恢复预算耗尽，等待人工", next_action: "人工解除阻塞或调整预算",
+      waiting_view: { last_event_at: "2026-12-30T06:00:00+00:00", stalled_suspected: true },
+      recovery: { state: "awaiting_human" }, pr_number: null, head_sha: null,
+      retry_count: 2, upstreams: [], blocked_evidence: "merge_conflict",
+      dev_task: { task_id: null, status: "unknown", status_label: "未知",
+                  agent_id: null, engine: null, run_id: null,
+                  branch: null, worktree: null, updated_at: null, retry_count: 0 },
+      review_task: { task_id: null, pr_number: null, head_sha: null } },
+    { issue_id: "iss-done", repo_id: "owner/repo", gh_issue_number: 100,
+      state: "DONE", state_label: "已完成", completed: true, waiting: false,
+      stage: "done", stage_label: "完成", stage_index: null,
+      last_event_at: "2026-12-29T10:00:00+00:00",
+      waiting_reason: null, next_action: null,
+      waiting_view: null, recovery: {}, pr_number: 99, head_sha: "abc1234def",
+      retry_count: 0, upstreams: [], blocked_evidence: null,
+      dev_task: { task_id: "task-old", status: "reported", status_label: "已上报",
+                  agent_id: "codex:dev-1", engine: "codex", run_id: "run-0",
+                  branch: "feature/issue-100", worktree: null,
+                  updated_at: "2026-12-29T10:00:00+00:00", retry_count: 0 },
+      review_task: { task_id: "task-rev", pr_number: 99, head_sha: "abc1234def" } },
+  ],
+  agents: [
+    { issue_id: "iss-dev", state: "DEVELOPING", state_label: "开发中", active: true,
+      roles: [
+        { role: "dev", task_id: "task-dev", status: "running", status_label: "运行中",
+          agent_id: "codex:dev-1", stalled: false, issue_number: 101,
+          issue_title: "开发任务甲", source: "factory",
+          started_at: "2026-12-30T07:00:00+00:00",
+          updated_at: "2026-12-30T07:55:00+00:00", elapsed_seconds: 3600,
+          last_activity_at: "2026-12-30T07:55:00+00:00",
+          attention: false, attention_reason: null,
+          current_action: null, last_heartbeat_at: null },
+        { role: "planner", task_id: "task-plan", status: "running", status_label: "运行中",
+          agent_id: "codex:planner-1", stalled: false, issue_number: 101,
+          issue_title: "开发任务甲", source: "factory",
+          started_at: "2026-12-30T06:30:00+00:00",
+          updated_at: "2026-12-30T07:50:00+00:00", elapsed_seconds: 5400,
+          last_activity_at: "2026-12-30T07:50:00+00:00",
+          attention: false, attention_reason: null,
+          current_action: null, last_heartbeat_at: null },
+      ] },
+    { issue_id: "iss-stall", state: "DEVELOPING", state_label: "开发中", active: true,
+      roles: [
+        { role: "dev", task_id: "task-stall", status: "running", status_label: "运行中",
+          agent_id: "codex:stall-1", stalled: true, issue_number: 103,
+          issue_title: "卡滞任务乙", source: "factory",
+          started_at: "2026-12-30T05:00:00+00:00",
+          updated_at: "2026-12-30T05:10:00+00:00", elapsed_seconds: 10800,
+          last_activity_at: "2026-12-30T05:10:00+00:00",
+          attention: true, attention_reason: "stalled",
+          current_action: null, last_heartbeat_at: null },
+      ] },
+    { issue_id: "iss-approval", state: "PR_OPEN", state_label: "PR已开", active: true,
+      roles: [
+        { role: "reviewer", task_id: "task-rev2", status: "waiting-approval",
+          status_label: "等待审批", agent_id: "codex:rev-1", approval_pending: true,
+          stalled: false, issue_number: 104, issue_title: "评审任务丙",
+          source: "factory", started_at: "2026-12-30T07:20:00+00:00",
+          updated_at: "2026-12-30T07:40:00+00:00", elapsed_seconds: 1200,
+          last_activity_at: "2026-12-30T07:40:00+00:00",
+          attention: true, attention_reason: "waiting_approval",
+          current_action: null, last_heartbeat_at: null },
+      ] },
+    { issue_id: "iss-done", state: "DONE", state_label: "已完成", active: false,
+      roles: [
+        { role: "dev", task_id: "task-old", status: "reported", status_label: "已上报",
+          agent_id: "codex:dev-1", stalled: false, issue_number: 100,
+          issue_title: "历史任务", source: "factory",
+          started_at: "2026-12-29T09:00:00+00:00",
+          updated_at: "2026-12-29T10:00:00+00:00", elapsed_seconds: 3600,
+          last_activity_at: "2026-12-29T10:00:00+00:00",
+          attention: false, attention_reason: null,
+          current_action: null, last_heartbeat_at: null },
+      ] },
+    { issue_id: "iss-ext", state: "DEVELOPING", state_label: "开发中", active: true,
+      roles: [
+        { role: "dev", task_id: "task-ext", status: "running", status_label: "运行中",
+          agent_id: "external:worker-9", stalled: false, issue_number: 105,
+          issue_title: "外部代理丁", source: "external",
+          started_at: "2026-12-30T07:30:00+00:00",
+          updated_at: "2026-12-30T07:58:00+00:00", elapsed_seconds: 1680,
+          last_activity_at: "2026-12-30T07:58:00+00:00",
+          attention: false, attention_reason: null,
+          current_action: null, last_heartbeat_at: null },
+      ] },
+  ],
+  worktrees: [
+    { worktree_id: "wt-101", issue_id: "iss-dev", path: "D:\\ws\\wt-101",
+      branch: "feature/issue-101", state: "active",
+      created_at: "2026-12-30T06:00:00+00:00",
+      updated_at: "2026-12-30T07:00:00+00:00", repo_id: "owner/repo",
+      lease_holder: "iss-dev", occupied: true, git_state: "unknown" },
+  ],
+  approvals: [
+    { approval_id: "ap-1", kind: "shell", path: "rm -rf build", task_id: "task-rev2",
+      issue_id: "iss-approval", agent_id: "codex:rev-1", task_status: "waiting-approval",
+      waited_minutes: 20, timed_out: false, wait_reason: "shell_write",
+      wait_requested_at: "2026-12-30T07:40:00+00:00", timeout_at: null },
+  ],
+  prs: [
+    { repo_id: "owner/repo", pr_number: 99, head_sha: "abc1234def567",
+      state: "MERGED", state_label: "合并中", merge_id: "m-1",
+      checks: { status: "passed", reason: null, checks: [],
+                fetched_at: "2026-12-30T07:00:00+00:00" } },
+    { repo_id: "owner/repo", pr_number: 98, head_sha: "deadbeef123",
+      state: "PR_OPEN", state_label: "PR已开", merge_id: null,
+      checks: { status: "failed", reason: null, checks: [],
+                fetched_at: "2026-12-30T07:00:00+00:00" } },
+    { repo_id: "owner/repo", pr_number: 97, head_sha: null,
+      state: "unknown", state_label: null, merge_id: null, checks: null },
+  ],
+};
+/* 空快照降级 fixture：summary/task_status 缺失、各列表为空 → 一律「未知」/显式空态 */
+const FDASH_EMPTY_SNAP = {
+  generated_at: null, conversation: null, stall_threshold_min: null,
+  summary: null, event_coverage: null, repos: [], issues: [], agents: [],
+  worktrees: [], approvals: [], prs: [], task_status: null,
+};
+const FDASH_TL = {
+  events: [
+    { event_id: 1, object_id: "iss-dev", kind: "task_created", from_state: null,
+      to_state: "DEVELOPING", ts: "2026-12-30T07:00:00+00:00", lane: null,
+      result_parsed: null },
+    { event_id: 2, object_id: "iss-blocked", kind: "weird_kind_xyz",
+      from_state: "REVIEWING", to_state: "BLOCKED",
+      ts: "2026-12-30T06:00:00+00:00", lane: "recovery", result_parsed: null },
+  ],
+  next_cursor: null,
+};"""
+
+_FACTORY_RENDER_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  let SNAP = FDASH_SNAP;
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => FDASH_TL };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return { ok: true, status: 200, json: async () => SNAP };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  await refreshFactoryDashboard();
+  const box = document.getElementById("factory-dashboard");
+  const sec = (id) => box.children.filter((x) => x.id === id)[0] || null;
+  const text = _fdashAllText(box);
+  // 状态条 + KPI：消费 summary（attention_count=2 → 「需要关注」）
+  const st = sec("fdash-status");
+  const bar = st ? st.children[0] : null;
+  const kpiGrid = st ? st.children[1] : null;
+  const kpi = (i) => (kpiGrid && kpiGrid.children[i] ? kpiGrid.children[i].innerHTML : "");
+  const statusOk = !!bar && bar.innerHTML.indexOf("需要关注") >= 0
+    && bar.innerHTML.indexOf("最后刷新") >= 0;
+  const kpiOk = kpi(0).indexOf("运行中代理") >= 0 && kpi(0).indexOf(">4<") >= 0
+    && kpi(1).indexOf("进行中 Issue") >= 0 && kpi(1).indexOf(">1<") >= 0
+    && kpi(2).indexOf("需要关注") >= 0 && kpi(2).indexOf(">2<") >= 0
+    && kpi(3).indexOf("等待 CI / 评审") >= 0 && kpi(3).indexOf(">0<") >= 0;
+  // 代理工作台：6 张角色卡；当前动作/心跳契约字段 null → 如实文案；外部来源徽标
+  const ag = sec("fdash-agents");
+  const cards = ag ? ag.children[1] : null;
+  const agentOk = !!cards && cards.children.length === 6
+    && text.indexOf("暂无动作上报") >= 0
+    && text.indexOf("代理 codex:dev-1") >= 0
+    && text.indexOf("#101 开发任务甲") >= 0
+    && text.indexOf("关注：卡滞") >= 0
+    && text.indexOf("关注：等待审批") >= 0
+    && text.indexOf("external") >= 0
+    && text.indexOf("1 小时 0 分钟") >= 0
+    && text.indexOf("心跳 无") >= 0;
+  // Issue 流水线：六阶段（当前高亮/过往完成色/未到置灰）；阻塞不硬塞流水线
+  const issText = _fdashAllText(sec("fdash-issues"));
+  const pipeOk = issText.indexOf("fdash-stage done") >= 0
+    && issText.indexOf("fdash-stage cur") >= 0
+    && issText.indexOf("fdash-stage todo") >= 0
+    && issText.indexOf("规划") >= 0 && issText.indexOf("提 PR") >= 0
+    && issText.indexOf("评审") >= 0 && issText.indexOf("CI") >= 0
+    && issText.indexOf("合并") >= 0
+    && (issText.match(/fdash-pipe/g) || []).length === 1;
+  const blockedOk = issText.indexOf("fdash-flag bad") >= 0
+    && issText.indexOf("恢复预算耗尽，等待人工") >= 0
+    && issText.indexOf("人工解除阻塞或调整预算") >= 0
+    && issText.indexOf("fdash-flag ok") >= 0;   // 完成 issue 醒目标签
+  // PR / CI：通过/失败/缺失三态；Worktree：占用 + git 实况不猜
+  const prText = _fdashAllText(sec("fdash-prs"));
+  const prOk = prText.indexOf("CI 通过") >= 0 && prText.indexOf("CI 失败") >= 0
+    && prText.indexOf("CI 未知") >= 0;
+  const wtText = _fdashAllText(sec("fdash-worktrees"));
+  const wtOk = wtText.indexOf("占用") >= 0 && wtText.indexOf("feature/issue-101") >= 0
+    && wtText.indexOf("git 实况 未知") >= 0;
+  // 审批保留 + 时间线可读（表外 kind 原样保留）
+  const apOk = _fdashAllText(sec("fdash-approvals")).indexOf("shell") >= 0;
+  const tlText = fdash.tlHead ? _fdashAllText(fdash.tlHead) : "";
+  const tlOk = tlText.indexOf("创建任务") >= 0 && tlText.indexOf("weird_kind_xyz") >= 0
+    && tlText.indexOf("恢复") >= 0;
+  // 全量渲染无 undefined / NaN
+  const clean = text.indexOf("undefined") < 0 && text.indexOf("NaN") < 0;
+  // 降级：空快照（summary=null、列表全空）→ 「未知」+ 显式空态，仍无 undefined/NaN
+  SNAP = FDASH_EMPTY_SNAP;
+  await refreshFactoryDashboard();
+  const text2 = _fdashAllText(box);
+  const degradeOk = text2.indexOf("未知") >= 0 && text2.indexOf("暂无监控数据") >= 0
+    && text2.indexOf("暂无代理活动") >= 0
+    && text2.indexOf("undefined") < 0 && text2.indexOf("NaN") < 0;
+  const ok = statusOk && kpiOk && agentOk && pipeOk && blockedOk && prOk && wtOk
+    && apOk && tlOk && clean && degradeOk;
+  process.stdout.write(JSON.stringify({ statusOk, kpiOk, agentOk, pipeOk, blockedOk,
+    prOk, wtOk, apOk, tlOk, clean, degradeOk }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_dashboard_renders_workbench_pipeline_and_degrades():
+    """#168（DOM 桩 driver）：监控台按固定快照渲染——状态条三态 + summary KPI、
+    代理角色卡（当前动作/心跳 null → 如实文案、卡滞/等待审批关注原因、外部来源
+    徽标）、Issue 六阶段流水线（当前高亮/过往完成色；阻塞不硬塞、带等待原因与
+    下一步）、PR/CI 三态、Worktree 占用、审批与时间线保留（表外 kind 原样）；
+    空快照降级「未知」；全程无 undefined/NaN。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168render")
+    d = os.path.join(BASE, "dom-fdash-render")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_RENDER_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "factory dashboard render check failed: " + k + " -> " + out
+
+
+_FACTORY_FILTER_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return { ok: true, status: 200, json: async () => FDASH_SNAP };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const box = document.getElementById("factory-dashboard");
+  const agentsSec = () => box.children.filter((x) => x.id === "fdash-agents")[0];
+  const clickFilter = (label) => {
+    const bar = agentsSec().children[0];
+    const btn = bar.children.filter((b) => b.textContent === label)[0];
+    if (!btn) return false;
+    (btn._listeners.click || []).forEach((fn) => fn());
+    return true;
+  };
+  const cardCount = () => agentsSec().children[1].children
+    .filter((c) => c.className.indexOf("fdash-agent") >= 0).length;
+  await refreshFactoryDashboard();
+  const allCount = cardCount();                                   // 6 角色卡
+  const btnTag = agentsSec().children[0].children[0].tagName;     // 原生 button（键盘可操作）
+  const allActive = agentsSec().children[0].children[0].classList.contains("active");
+  clickFilter("需要关注");
+  const attentionCount = cardCount();                             // 2（卡滞 + 等待审批）
+  clickFilter("运行中");
+  const runningCount = cardCount();                               // 4
+  clickFilter("已完成");
+  const doneCount = cardCount();                                  // 1（reported ∈ settled）
+  clickFilter("需要关注");
+  // 模拟自动刷新（轮询 tick 同一全量重建路径）：筛选与按钮选中态必须保持
+  await refreshFactoryDashboard();
+  const afterCount = cardCount();
+  const btn2 = agentsSec().children[0].children
+    .filter((b) => b.textContent === "需要关注")[0];
+  const allBtn2 = agentsSec().children[0].children
+    .filter((b) => b.textContent === "全部")[0];
+  const activePreserved = !!(btn2 && btn2.classList.contains("active"));
+  const otherInactive = !!(allBtn2 && !allBtn2.classList.contains("active"));
+  // 滚动位置保持：后台刷新（preserve=true）重建后写回 wrap.scrollTop
+  const wrap = document.getElementById("wrap");
+  wrap.scrollTop = 777;
+  await refreshFactoryDashboard(true);
+  const scrollKept = wrap.scrollTop === 777;
+  const ok = btnTag === "button" && allActive && allCount === 6
+    && attentionCount === 2 && runningCount === 4 && doneCount === 1
+    && afterCount === 2 && activePreserved && otherInactive && scrollKept;
+  process.stdout.write(JSON.stringify({ btnTag, allActive, allCount, attentionCount,
+    runningCount, doneCount, afterCount, activePreserved, otherInactive, scrollKept }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_agent_filter_preserved_across_refresh():
+    """#168（DOM 桩 driver）：代理工作台筛选（全部/运行中/需要关注/已完成）——
+    原生 button 键盘可操作；筛选结果按 fixture 计数（6/4/2/1）；自动刷新全量
+    重建后筛选与按钮选中态保持（state.factoryFilter 不丢）；后台刷新写回滚动
+    位置（preserve 路径不打断阅读）。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168filter")
+    d = os.path.join(BASE, "dom-fdash-filter")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_FILTER_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "factory filter check failed: " + k + " -> " + out
+
+
+_FACTORY_FAIL_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  let failMode = false;
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      if (failMode) return { ok: false, status: 500, text: async () => "boom" };
+      return { ok: true, status: 200, json: async () => FDASH_TL };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      if (failMode) return { ok: false, status: 500, text: async () => "boom" };
+      return { ok: true, status: 200, json: async () => FDASH_SNAP };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const box = document.getElementById("factory-dashboard");
+  const text = () => _fdashAllText(box);
+  // 首次加载即失败：横幅如实提示，无旧数据可留，且无 undefined/NaN
+  failMode = true;
+  await refreshFactoryDashboard();
+  const firstFail = text().indexOf("刷新失败") >= 0
+    && text().indexOf("首次加载即失败") >= 0
+    && text().indexOf("undefined") < 0 && text().indexOf("NaN") < 0;
+  // 恢复成功 → 横幅消失、数据上板
+  failMode = false;
+  await refreshFactoryDashboard();
+  const okAfterRecover = text().indexOf("开发任务甲") >= 0
+    && text().indexOf("刷新失败") < 0;
+  // 再次失败：保留旧数据 + 「最后成功时间」；时间线旧事件不清空（先取后清）
+  failMode = true;
+  await refreshFactoryDashboard();
+  const t = text();
+  const tlText = fdash.tlHead ? _fdashAllText(fdash.tlHead) : "";
+  const kept = t.indexOf("开发任务甲") >= 0
+    && t.indexOf("刷新失败") >= 0
+    && t.indexOf("最后成功时间") >= 0
+    && t.indexOf("首次加载即失败") < 0
+    && tlText.indexOf("创建任务") >= 0
+    && t.indexOf("undefined") < 0 && t.indexOf("NaN") < 0;
+  const ok = firstFail && okAfterRecover && kept;
+  process.stdout.write(JSON.stringify({ firstFail, okAfterRecover, kept }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_refresh_failure_keeps_old_data():
+    """#168（DOM 桩 driver）：刷新失败纪律——首次加载失败横幅如实（无成功时间
+    不说谎）；恢复成功后再失败：旧数据保留在面板 + 「刷新失败，最后成功时间」
+    横幅；时间线加载失败不清空旧事件（先取后清）；失败态无 undefined/NaN。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168fail")
+    d = os.path.join(BASE, "dom-fdash-fail")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_FAIL_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "factory failure-retention check failed: " + k + " -> " + out
+
+
+_FACTORY_RACE_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  const pending = [];
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return new Promise((res) => pending.push(res));
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const mk = (repo) => Object.assign({}, FDASH_SNAP, {
+    issues: [Object.assign({}, FDASH_SNAP.issues[0], { repo_id: repo })],
+  });
+  const p1 = refreshFactoryDashboard();   // seq=1：旧响应，后到
+  const p2 = refreshFactoryDashboard();   // seq=2：新响应，先到
+  pending[1]({ ok: true, status: 200, json: async () => mk("owner/fresh") });
+  await p2;
+  pending[0]({ ok: true, status: 200, json: async () => mk("owner/stale") });
+  await p1;
+  const box = document.getElementById("factory-dashboard");
+  const t = _fdashAllText(box);
+  const fresh = t.indexOf("owner/fresh") >= 0;
+  const noStale = t.indexOf("owner/stale") < 0;
+  const ok = fresh && noStale;
+  process.stdout.write(JSON.stringify({ fresh, noStale }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_dashboard_discards_stale_response():
+    """#168（DOM 桩 driver）：竞态守卫——两次刷新并发、旧响应后到时按序号丢弃，
+    面板保持新快照数据（旧数据不得盖新）；时间线同理不踩新重建的容器。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168race")
+    d = os.path.join(BASE, "dom-fdash-race")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_RACE_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    assert rep["fresh"], "newer snapshot must win the render: " + out
+    assert rep["noStale"], "stale late response must be discarded: " + out
+
+
+_FACTORY_POLL_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return { ok: true, status: 200, json: async () => FDASH_SNAP };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const count = (from) => _fetchCalls.slice(from)
+    .filter((p) => p.indexOf("/api/factory/dashboard") === 0).length;
+  state.panel = "factory";
+  let before = _fetchCalls.length;
+  pollTick();
+  await new Promise((r) => setTimeout(r, 80));
+  const onFactory = count(before);
+  state.panel = "chat";
+  before = _fetchCalls.length;
+  pollTick();
+  await new Promise((r) => setTimeout(r, 80));
+  const offFactory = count(before);
+  const ok = onFactory >= 1 && offFactory === 0;
+  process.stdout.write(JSON.stringify({ onFactory, offFactory }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_polling_tick_refreshes_only_on_factory_panel():
+    """#168（DOM 桩 driver）：自动刷新选型=10s 轮询（pollTick）——停留在工厂页
+    随 tick 拉取监控台快照；切走后面板不再产生工厂请求（无空转高频请求）。
+    SSE 为任务域事件、无工厂事件类型，轮询零后端改动，故不选 SSE。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168poll")
+    d = os.path.join(BASE, "dom-fdash-poll")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_POLL_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    assert rep["onFactory"] >= 1, "poll tick on factory panel must refresh dashboard: " + out
+    assert rep["offFactory"] == 0, "poll tick off factory panel must not request dashboard: " + out
+
+
+# issue 详情展开保持：fdash.openIssues + detailCache——自动刷新全量重建后，
+# 已展开详情把缓存节点挂回新卡片，且不重新 fetch 详情接口。
+_FACTORY_DETAIL_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  const DETAIL = {
+    issue: { upstreams: [], retry_count: 0, pr_number: null,
+             waiting_view: null, recovery: null },
+    events: [],
+  };
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/issues/") === 0) {
+      return { ok: true, status: 200, json: async () => DETAIL };
+    }
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return { ok: true, status: 200, json: async () => FDASH_SNAP };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const box = document.getElementById("factory-dashboard");
+  await refreshFactoryDashboard();
+  const issSec = box.children.filter((x) => x.id === "fdash-issues")[0];
+  const card = issSec.children[0];                       // iss-dev（列表首项）
+  fdashToggleIssue("iss-dev", card);                     // 展开详情
+  await new Promise((r) => setTimeout(r, 30));           // 等详情 fetch 落地
+  const panel = document.getElementById("fdash-detail-iss-dev");
+  const opened = !!(panel && card.children.indexOf(panel) >= 0)
+    && _fdashAllText(panel).indexOf("上游依赖") >= 0;
+  const detailFetches = _fetchCalls
+    .filter((p) => p.indexOf("/api/factory/dashboard/issues/") === 0).length;
+  // 自动刷新全量重建：展开状态保持（缓存节点挂回新卡片），不重打详情接口
+  await refreshFactoryDashboard();
+  const issSec2 = box.children.filter((x) => x.id === "fdash-issues")[0];
+  const card2 = issSec2.children[0];
+  const panel2 = document.getElementById("fdash-detail-iss-dev");
+  const restored = !!(panel2 && card2.children.indexOf(panel2) >= 0
+    && panel2.style.display !== "none");
+  const noRefetch = _fetchCalls
+    .filter((p) => p.indexOf("/api/factory/dashboard/issues/") === 0).length
+    === detailFetches;
+  // 收起后：刷新不再恢复展开（openIssues 已移除该项）
+  fdashToggleIssue("iss-dev", card2);                     // 收起
+  await refreshFactoryDashboard();
+  const issSec3 = box.children.filter((x) => x.id === "fdash-issues")[0];
+  const card3 = issSec3.children[0];
+  const collapseOk = card3.children.indexOf(panel2) < 0
+    && !fdash.openIssues.has("iss-dev");
+  const ok = opened && restored && noRefetch && collapseOk;
+  process.stdout.write(JSON.stringify({ opened, restored, noRefetch, collapseOk }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_issue_detail_expansion_survives_refresh():
+    """#168（DOM 桩 driver）：issue 详情展开状态在自动刷新全量重建后保持——
+    fdash.openIssues 记录展开项，缓存节点直接挂回新卡片（不重打详情接口）；
+    收起后不再随刷新恢复。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168detail")
+    d = os.path.join(BASE, "dom-fdash-detail")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_DETAIL_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "issue detail expansion check failed: " + k + " -> " + out
+
+
+# ---------- #168 验证修复：title 属性引号逃逸（esc 纯字符串转义）+ 过期失败不挂横幅 ----------
+# 恶意值注入 agent_id / issue_title / 分支 / 路径：渲染后不得产生属性逃逸
+# （onmouseover=" / " onload 等事件属性形态不出现），title 值以转义形态完整保留；
+# 同时锁定 issue_number=null（「无关联 Issue」）与 issue_title=null（仅编号）两条路径。
+_FACTORY_ESC_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  const EVIL_ID = 'x" onmouseover="alert(1)';
+  const EVIL_TITLE = '标题" onload="x';
+  const EVIL_BRANCH = 'feature/x" onmouseover="alert(1)';
+  const EVIL_WT_BRANCH = 'feature/wt" onload="x';
+  const EVIL_PATH = 'D:\\ws\\" onmouseover="x';
+  const snap = Object.assign({}, FDASH_SNAP, {
+    agents: [
+      { issue_id: "iss-dev", state: "DEVELOPING", state_label: "开发中", active: true,
+        roles: [
+          { role: "dev", task_id: "t1", status: "running", status_label: "运行中",
+            agent_id: EVIL_ID, stalled: false, issue_number: 101,
+            issue_title: EVIL_TITLE, source: "factory",
+            started_at: null, updated_at: null, elapsed_seconds: null,
+            last_activity_at: null, attention: false, attention_reason: null,
+            current_action: null, last_heartbeat_at: null },
+          { role: "dev", task_id: "t2", status: "running", status_label: "运行中",
+            agent_id: "codex:plain-2", stalled: false, issue_number: null,
+            issue_title: null, source: "factory",
+            started_at: null, updated_at: null, elapsed_seconds: null,
+            last_activity_at: null, attention: false, attention_reason: null,
+            current_action: null, last_heartbeat_at: null },
+          { role: "dev", task_id: "t3", status: "running", status_label: "运行中",
+            agent_id: "codex:plain-3", stalled: false, issue_number: 202,
+            issue_title: null, source: "factory",
+            started_at: null, updated_at: null, elapsed_seconds: null,
+            last_activity_at: null, attention: false, attention_reason: null,
+            current_action: null, last_heartbeat_at: null },
+        ] },
+    ],
+    issues: [Object.assign({}, FDASH_SNAP.issues[0], {
+      dev_task: Object.assign({}, FDASH_SNAP.issues[0].dev_task, { branch: EVIL_BRANCH }),
+    })],
+    worktrees: [Object.assign({}, FDASH_SNAP.worktrees[0], {
+      branch: EVIL_WT_BRANCH, path: EVIL_PATH,
+    })],
+  });
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return { ok: true, status: 200, json: async () => snap };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const box = document.getElementById("factory-dashboard");
+  await refreshFactoryDashboard();
+  // 收集全部 innerHTML（app.js 侧已 esc 的形态）——属性逃逸检查只针对它
+  const allHtml = [];
+  const walk = (el) => {
+    if (el._html) allHtml.push(el._html);
+    (el.children || []).forEach(walk);
+  };
+  walk(box);
+  const joined = allHtml.join("\n");
+  // 注入形态不得出现：事件属性需要未转义的引号成对；转义后是 &quot;，形态被破坏
+  const noEscape = joined.indexOf('onmouseover="') < 0
+    && joined.indexOf('" onmouseover') < 0
+    && joined.indexOf('onload="') < 0
+    && joined.indexOf('" onload') < 0;
+  // title 值完整保留为原文（转义形态）：agent_id / issue_title / 分支 / worktree 分支与路径
+  const titleKept = joined.indexOf('title="x&quot; onmouseover=&quot;alert(1)"') >= 0
+    && joined.indexOf('title="标题&quot; onload=&quot;x"') >= 0
+    && joined.indexOf('title="feature/x&quot; onmouseover=&quot;alert(1)"') >= 0
+    && joined.indexOf('title="feature/wt&quot; onload=&quot;x"') >= 0
+    && joined.indexOf('title="D:\\ws\\&quot; onmouseover=&quot;x"') >= 0;
+  const text = _fdashAllText(box);
+  // NOTES-4：issue_number=null → 「无关联 Issue」；issue_title=null → 仅编号不崩
+  const noIssueCopy = text.indexOf("无关联 Issue") >= 0;
+  const numberOnlyCopy = text.indexOf("#202") >= 0;
+  const clean = text.indexOf("undefined") < 0 && text.indexOf("NaN") < 0;
+  const ok = noEscape && titleKept && noIssueCopy && numberOnlyCopy && clean;
+  process.stdout.write(JSON.stringify({ noEscape, titleKept, noIssueCopy, numberOnlyCopy, clean }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_dashboard_escapes_quotes_in_attributes():
+    """#168 验证修复（DOM 桩 driver）：esc() 纯字符串转义引号（" 与 '）后，
+    动态值进 title 属性不再可被引号逃逸——恶意 agent_id / issue_title / 分支 /
+    路径渲染后无事件属性形态（onmouseover=" / " onload 等），title 值以转义形态
+    完整保留；同时锁定 issue_number=null（「无关联 Issue」）与 issue_title=null
+    （仅编号）两条渲染路径；全程无 undefined/NaN。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168esc")
+    d = os.path.join(BASE, "dom-fdash-esc")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_ESC_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "quote-escape check failed: " + k + " -> " + out
+
+
+_FACTORY_STALE_FAIL_DRIVER_JS = r"""(async () => {
+  await ensureVocabulary();
+  const pending = [];
+  globalThis.fetch = async (path) => {
+    _fetchCalls.push(String(path));
+    const p = String(path);
+    if (p.indexOf("/api/factory/dashboard/timeline") === 0) {
+      return { ok: true, status: 200, json: async () => ({ events: [], next_cursor: null }) };
+    }
+    if (p.indexOf("/api/factory/dashboard") === 0) {
+      return new Promise((res) => pending.push(res));
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const box = document.getElementById("factory-dashboard");
+  const text = () => _fdashAllText(box);
+  // 阶段一：旧请求（seq=1）后失败，新请求（seq=2）先成功——旧失败不得挂横幅
+  const p1 = refreshFactoryDashboard();
+  const p2 = refreshFactoryDashboard();
+  pending[1]({ ok: true, status: 200, json: async () => FDASH_SNAP });
+  await p2;
+  pending[0]({ ok: false, status: 500, text: async () => "boom" });
+  await p1;
+  const t = text();
+  const dataKept = t.indexOf("开发任务甲") >= 0;
+  const staleNoBanner = t.indexOf("刷新失败") < 0 && t.indexOf("首次加载即失败") < 0;
+  // 阶段二：最新请求（seq=3）真失败——横幅必须出现（守卫不得误伤正常失败提示）
+  const p3 = refreshFactoryDashboard();
+  pending[2]({ ok: false, status: 500, text: async () => "boom" });
+  await p3;
+  const t2 = text();
+  const latestBanner = t2.indexOf("刷新失败") >= 0 && t2.indexOf("最后成功时间") >= 0;
+  const clean = t2.indexOf("undefined") < 0 && t2.indexOf("NaN") < 0;
+  const ok = dataKept && staleNoBanner && latestBanner && clean;
+  process.stdout.write(JSON.stringify({ dataKept, staleNoBanner, latestBanner, clean }));
+  process.exit(ok ? 0 : 1);
+})().catch((e) => { process.stdout.write("DRIVER_FAIL " + String(e) + " " + String(e && e.stack)); process.exit(2); });"""
+
+
+def test_factory_stale_failure_does_not_banner():
+    """#168 验证修复（DOM 桩 driver）：刷新失败横幅的序号守卫——旧请求在新请求
+    成功之后才失败时，不在新数据上挂「刷新失败」横幅（失败事实由最新一次请求的
+    结局决定）；最新请求真失败时横幅必须正常出现（守卫不误伤），旧数据保留。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable; cannot run DOM-stub regression")
+    src = Path(__file__).resolve().parents[1].joinpath("web", "app.js").read_text(encoding="utf-8")
+    manifest = _vocabulary_manifest("web168stalefail")
+    d = os.path.join(BASE, "dom-fdash-stalefail")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "driver.js"), "w", encoding="utf-8") as f:
+        f.write(_DOM_STUB_JS + "\n" + src + "\n" + _vocab_inject(manifest)
+                + "\n" + _FACTORY_FIXTURE_JS + "\n" + _FACTORY_STALE_FAIL_DRIVER_JS)
+    proc = subprocess.run([node, os.path.join(d, "driver.js")], check=False,
+                          capture_output=True, text=True, timeout=30)
+    out = (proc.stdout or "").strip()
+    assert proc.returncode == 0, f"driver failed rc={proc.returncode} out={out} err={proc.stderr}"
+    rep = json.loads(out)
+    for k, v in rep.items():
+        assert v, "stale-failure banner check failed: " + k + " -> " + out
